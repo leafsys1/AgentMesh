@@ -1,0 +1,223 @@
+import { readdir, stat, unlink } from 'node:fs/promises';
+import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import nodemailer from 'nodemailer';
+import { db, json, many, one, transaction } from '../../packages/database/index.js';
+import { taskAccess } from '../../packages/domain/access.js';
+import { job as enqueue, notify } from '../../packages/domain/journal.js';
+import { objectPath } from '../../packages/domain/artifacts.js';
+import { finishDaily,prepareDaily,scheduleDaily } from '../../packages/domain/daily.js';
+import { compileDaily } from '../../packages/knowledge/daily-compilation.js';
+import { localizeCheckpointJob } from '../../packages/domain/checkpoint-language.js';
+import { renderKnowledgePreview } from '../../packages/knowledge/office-preview.js';
+import * as memory from '../../packages/knowledge/gateway.js';
+import { recordMemoryJob } from '../../packages/knowledge/activity.js';
+import { checkpointMemory, restoreCheckpointDelivery, scheduleDeliveryRepairs } from '../../packages/domain/delivery.js';
+import { HubError } from '../../packages/domain/errors.js';
+import { scheduleGitHubSync,syncGitHub } from '../../packages/domain/github-monitor.js';
+
+const shutdown=new AbortController();
+for(const signal of ['SIGINT','SIGTERM']) process.once(signal,()=>shutdown.abort());
+const objects=path.resolve(process.env.HUB_OBJECT_DIR || '.run/objects');
+
+async function claim(lane) {
+  return transaction(cx=>one(`UPDATE jobs SET state='working',attempts=attempts+1,
+    locked_until=now()+CASE WHEN kind IN ('daily_compilation','checkpoint_localize','github_sync') THEN interval '5 minutes' ELSE interval '3 minutes' END
+    WHERE id=(SELECT id FROM jobs WHERE (CASE WHEN kind IN ('daily_compilation','knowledge_preview','checkpoint_localize','github_sync') THEN kind ELSE 'upkeep' END)=$1
+      AND run_after<=now() AND
+      (state IN('pending','retry') OR (state='working' AND locked_until<now()))
+      ORDER BY run_after,created_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *`,[lane],cx));
+}
+
+async function derive(job) {
+  return transaction(async cx=>{
+    // Take the task lock before the binding, matching checkpoint and revocation writes.
+    const task=await one(`SELECT t.id FROM checkpoints c JOIN tasks t ON t.id=c.task_id
+      WHERE c.id=$1 FOR KEY SHARE OF t`,[job.payload.checkpoint_id],cx);
+    if(!task) return {state:'skipped'};
+    const source=await one(`SELECT c.*,t.title,t.visibility,b.state AS binding_state,b.policy,t.project_id,m.active
+      FROM checkpoints c JOIN tasks t ON t.id=c.task_id JOIN bindings b ON b.id=c.binding_id
+      JOIN members m ON m.id=c.member_id WHERE c.id=$1 FOR SHARE OF b`,[job.payload.checkpoint_id],cx);
+    if(!source||source.binding_state==='revoked'||!source.active) return {state:'skipped'};
+    try { await taskAccess(cx,{id:source.member_id},source.task_id); }
+    catch(error) { if(error.status===404) return {state:'skipped'}; throw error; }
+    if(source.use_policy.allow_memory_derivation&&source.policy.allow_memory_derivation) {
+      const item=await one(`INSERT INTO knowledge(task_id,binding_id,checkpoint_id,member_id,kind,title,body,source_refs,visibility,index_state)
+        VALUES($1,$2,$3,$4,'memory',$5,$6,$7,$8,$9) ON CONFLICT(checkpoint_id,kind) DO NOTHING RETURNING id,generation`,
+        [source.task_id,source.binding_id,source.id,source.member_id,(source.title+' · '+source.body.stage).slice(0,160),
+          checkpointMemory(source.body,source.delivery_manifest),json(source.body.evidence_refs),
+          source.visibility==='private'?'private':'task',memory.configured?'pending':'not_configured'],cx);
+      if(item&&memory.configured) await enqueue(cx,'retain','retain:'+item.id+':'+item.generation,
+        {knowledge_id:item.id,generation:item.generation});
+    }
+    return {state:'done'};
+  });
+}
+
+async function sourceCurrent(cx,id,generation) {
+  const source=await one(`SELECT k.*, b.state AS binding_state,b.policy,m.active,c.delivery_manifest FROM knowledge k JOIN members m ON m.id=k.member_id
+    LEFT JOIN checkpoints c ON c.id=k.checkpoint_id
+    LEFT JOIN bindings b ON b.id=k.binding_id WHERE k.id=$1 AND k.generation=$2 AND k.state<>'withdrawn' AND
+    b.state IS DISTINCT FROM 'revoked' AND NOT EXISTS(SELECT 1 FROM artifact_versions a JOIN bindings v ON v.id=a.binding_id
+      WHERE v.state='revoked' AND a.id::text IN (SELECT jsonb_array_elements_text(k.source_refs)))`,[id,generation],cx);
+  if(!source?.active||(source.binding_id&&!source.policy?.allow_memory_derivation)) return null;
+  try { await taskAccess(cx,{id:source.member_id},source.task_id); }
+  catch(error) { if(error.status===404) return null; throw error; }
+  return source;
+}
+
+async function retain(job) {
+  const {knowledge_id:id,generation}=job.payload;
+  if(!memory.configured) return {state:'skipped'};
+  const source=await sourceCurrent(db,id,generation);
+  if(!source) return {state:'skipped'};
+  const base=memory.sourcePath(id);
+  const remoteId=job.remote_operation_id||job.id;
+  const status=await memory.hindsight(base+'/operations/'+remoteId,{missing:true});
+  const state=status?.status??status?.operation?.status;
+  if(!status||state==='not_found') {
+    const response=await memory.hindsight(base+'/memories',{method:'POST',body:{
+      async:true, operation_id:job.id,
+      items:[{
+        content:source.body,document_id:source.id,context:'用户已授权的工作摘要。结论的验证状态以来源为准。',
+        tags:['source:team-agent-hub','task:'+source.task_id],
+        metadata:{source:'team-agent-hub',task_id:source.task_id,
+          ...(source.checkpoint_id?{checkpoint_id:source.checkpoint_id}:{}),
+          ...(source.delivery_manifest?{agentmesh_delivery:json(source.delivery_manifest)}:{})},
+      }],
+    }});
+    if(response.operation_id!==job.id) {
+      if(typeof response.operation_id==='string') await db.query('UPDATE jobs SET remote_operation_id=$2 WHERE id=$1',[job.id,response.operation_id]);
+      else throw new HubError('HINDSIGHT_PROTOCOL','Hindsight 未返回可核对的操作号',503);
+    }
+    return {state:'retry',delay:20,activity:'submitted'};
+  }
+  if(['pending','processing','queued','running'].includes(state)) return {state:'retry',delay:25};
+  if(state!=='completed') {
+    await db.query("UPDATE knowledge SET index_state='failed' WHERE id=$1 AND generation=$2 AND state<>'withdrawn'",[id,generation]);
+    return {state:'failed',error:'HINDSIGHT_OPERATION_FAILED'};
+  }
+  return transaction(async cx=>{
+    const current=await sourceCurrent(cx,id,generation);
+    if(!current) return {state:'skipped'};
+    const saved=await one("UPDATE knowledge SET index_state='indexed' WHERE id=$1 AND generation=$2 AND state<>'withdrawn' RETURNING id",[id,generation],cx);
+    return saved?{state:'done',activity:'indexed'}:{state:'skipped'};
+  });
+}
+
+async function forget(job) {
+  const {knowledge_id:id,generation}=job.payload;
+  const item=await one("SELECT id FROM knowledge WHERE id=$1 AND generation=$2 AND state='withdrawn'",[id,generation]);
+  if(!item) return {state:'skipped'};
+  const base=memory.sourcePath(id);
+  const previous=await one("SELECT id,remote_operation_id,state FROM jobs WHERE kind='retain' AND payload->>'knowledge_id'=$1 ORDER BY created_at DESC LIMIT 1",[id]);
+  if(previous) {
+    if(previous.state==='working') return {state:'retry',delay:30};
+    const status=await memory.hindsight(base+'/operations/'+(previous.remote_operation_id||previous.id),{missing:true});
+    if(['pending','processing','queued','running'].includes(status?.status??status?.operation?.status)) return {state:'retry',delay:45};
+  }
+  await memory.hindsight(base,{method:'DELETE',missing:true});
+  await db.query("UPDATE knowledge SET index_state='removed' WHERE id=$1 AND generation=$2 AND state='withdrawn'",[id,generation]);
+  return {state:'done',activity:'removed'};
+}
+
+async function deliveryReconcile(job) {
+  if(!memory.configured||!await sourceCurrent(db,job.payload.knowledge_id,job.payload.generation)) return {state:'skipped'};
+  const id=job.payload.knowledge_id;
+  const document=await memory.hindsight(memory.sourcePath(id)+'/documents/'+id,{missing:true});
+  const repaired=await transaction(cx=>restoreCheckpointDelivery(cx,job.payload,document));
+  return repaired?{state:'done',activity:'recovered'}:{state:'skipped'};
+}
+
+async function mail(job) {
+  const notice=await one(`SELECT n.id,n.member_id,n.task_id,m.name,m.role,m.email FROM notifications n
+    JOIN members m ON m.id=n.member_id AND m.active WHERE n.id=$1`,[job.payload.notice_id]);
+  if(!notice||!notice.task_id) return {state:'skipped'};
+  try { await taskAccess(db,{...notice,id:notice.member_id},notice.task_id); }
+  catch(error) { if(error.status===404) return {state:'skipped'}; throw error; }
+  if(!process.env.HUB_SMTP_URL||!process.env.HUB_SMTP_FROM||!notice.email) return {state:'preview'};
+  // A previous worker may have sent the email immediately before it exited.
+  if(job.attempts>1) return {state:'delivery_unknown',error:'SMTP_OUTCOME_UNKNOWN'};
+  const transport=nodemailer.createTransport(process.env.HUB_SMTP_URL,{connectionTimeout:10000,socketTimeout:15000});
+  try {
+    await transport.sendMail({from:process.env.HUB_SMTP_FROM,to:notice.email,subject:'团队工作台有待处理事项',
+      text:'请登录团队工作台查看通知。\n'+(process.env.HUB_WEB_URL||'')+'/tasks/'+notice.task_id,
+      messageId:'<'+notice.id+'@team-agent-hub>'});
+    return {state:'sent'};
+  } catch(error) {
+    return {state:error.responseCode>=500?'failed':'delivery_unknown',error:'SMTP_'+(error.responseCode||'UNKNOWN')};
+  } finally { transport.close(); }
+}
+
+async function housekeeping() {
+  const expired=await transaction(cx=>many(`UPDATE uploads SET state='expired' WHERE state IN('open','stored') AND expires_at<=now() RETURNING id`,[],cx));
+  for(const row of expired) await unlink(objectPath(row.id)).catch(()=>{});
+  for(const entry of (await readdir(objects).catch(()=>[])).filter(name=>/^[a-f0-9-]{36}\.[a-f0-9-]{36}\.part$/.test(name))) {
+    const file=path.join(objects,entry);
+    if(Date.now()-(await stat(file).catch(()=>({mtimeMs:Date.now()}))).mtimeMs>3600000) await unlink(file).catch(()=>{});
+  }
+  await transaction(async cx=>{
+    await cx.query('DELETE FROM web_sessions WHERE expires_at<=now()');
+    for(const due of await many(`SELECT r.id,r.task_id,r.member_id,r.update_due_at FROM runs r JOIN tasks t ON t.active_run_id=r.id
+      WHERE r.released_at IS NULL AND r.update_due_at<=now() AND t.status IN('in_progress','blocked') LIMIT 100`,[],cx)) {
+      await notify(cx,due.task_id,due.member_id,'update_due','update_due:'+due.id+':'+due.update_due_at.toISOString());
+    }
+  });
+  if(memory.configured) await scheduleDeliveryRepairs(db);
+  await transaction(cx=>scheduleDaily(cx));
+}
+
+async function dailyCompilation(job) {
+  try {
+    const prepared=await prepareDaily(db,job);
+    if(prepared.skip) return {state:'skipped'};
+    if(prepared.error) return {state:'failed',error:prepared.error};
+    const {output,telemetry}=await compileDaily(prepared);
+    const applied=await transaction(cx=>finishDaily(cx,job,prepared,output,telemetry));
+    return {state:applied?'done':'skipped',...(applied?{}:{error:'DAILY_SOURCE_CHANGED',telemetry})};
+  } catch(error) {
+    return {state:'failed',error:String(error.code||error.name).slice(0,80),telemetry:error.modelRun};
+  }
+}
+const handlers={derive,retain,forget,delivery_reconcile:deliveryReconcile,email:mail,
+  report_synthesize:()=>({state:'skipped'}),daily_compilation:dailyCompilation,
+  checkpoint_localize:job=>localizeCheckpointJob(db,job),
+  github_sync:job=>syncGitHub(db,job.payload.repository,shutdown.signal),
+  knowledge_preview:job=>renderKnowledgePreview(db,job)};
+async function handle(job) {
+  let result;
+  try {
+    result=handlers[job.kind]?await handlers[job.kind](job):{state:'failed',error:'UNSUPPORTED_JOB'};
+  } catch(error) {
+    const code=error.code||error.name;
+    const delay=Math.min(900,20*2**Math.min(job.attempts,6));
+    result={state:'retry',delay,error:String(code).slice(0,80)};
+    if(job.kind==='retain'&&job.payload.knowledge_id) await db.query(`UPDATE knowledge SET index_state='pending'
+      WHERE id=$1 AND generation=$2 AND state<>'withdrawn'`,[job.payload.knowledge_id,job.payload.generation]);
+    console.error('Job delayed',job.kind,code);
+  }
+  await transaction(async cx=>{
+    const saved=await one(`UPDATE jobs SET state=$2,locked_until=NULL,error=$3,run_after=now()+$4::int*interval '1 second',
+      payload=CASE WHEN $6::jsonb IS NULL THEN payload ELSE payload||jsonb_build_object('model_run',$6::jsonb) END,
+      finished_at=CASE WHEN $2='retry' THEN NULL ELSE now() END WHERE id=$1 AND attempts=$5 AND state='working' RETURNING id`,
+    [job.id,result.state,result.error||null,result.delay||0,job.attempts,result.telemetry?json(result.telemetry):null],cx);
+    if(saved) await recordMemoryJob(cx,job,result);
+  });
+}
+
+console.log('Team Agent Hub worker listening for durable jobs');
+async function runLane(lane) {
+  let upkeep=0;
+  while(!shutdown.signal.aborted) {
+    try {
+      if(lane==='upkeep'&&Date.now()>upkeep) {upkeep=Date.now()+60000; await housekeeping();}
+      if(lane==='github_sync'&&Date.now()>upkeep) {upkeep=Date.now()+60000; await scheduleGitHubSync(db);}
+      const work=await claim(lane);
+      if(work) {await handle(work); continue;}
+    } catch(error) { console.error('Worker cycle',error.code||error.name); }
+    try {await sleep(2000,undefined,{signal:shutdown.signal});}
+    catch(error) {if(error.name!=='AbortError') throw error;}
+  }
+}
+try {await Promise.all(['upkeep','daily_compilation','knowledge_preview','checkpoint_localize','github_sync'].map(runLane));}
+finally {await db.end();}

@@ -1,0 +1,8 @@
+{
+  "level": "task_summary",
+  "allow_selected_artifacts": true,
+  "auto_archive_progress": true,
+  "allow_report_derivation": true,
+  "allow_wiki_derivation": true,
+  "allow_memory_derivation": true
+}

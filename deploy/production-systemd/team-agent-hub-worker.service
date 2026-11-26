@@ -1,0 +1,18 @@
+[Unit]
+Description=Team Agent Hub background jobs
+After=team-agent-hub-postgres.service
+Requires=team-agent-hub-postgres.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/hzzg/tiankuan/yxy/team-agent-hub/current
+ExecStart=/home/hzzg/tiankuan/yxy/team-agent-hub/deploy/node --env-file=/home/hzzg/tiankuan/yxy/team-agent-hub/state/prod/runtime.env apps/worker/index.js
+Environment=NODE_ENV=production
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+TimeoutStopSec=65
+
+[Install]
+WantedBy=default.target

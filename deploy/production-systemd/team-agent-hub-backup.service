@@ -1,0 +1,10 @@
+[Unit]
+Description=Team Agent Hub database and artifact backup
+After=team-agent-hub-postgres.service
+Requires=team-agent-hub-postgres.service
+
+[Service]
+Type=oneshot
+UMask=0077
+WorkingDirectory=/home/hzzg/tiankuan/yxy/team-agent-hub
+ExecStart=/bin/bash /home/hzzg/tiankuan/yxy/team-agent-hub/current/deploy/backup.sh /home/hzzg/tiankuan/yxy/team-agent-hub prod

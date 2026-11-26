@@ -1,0 +1,263 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { randomUUID,createHash,randomBytes } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+
+const origin=process.env.HUB_TEST_ORIGIN;
+const endpoint=origin&&new URL(origin);
+const ids=()=>randomUUID();
+const tag=randomBytes(4).toString('hex');
+const confirm={confirmed:true,method:'native_conversation',policy_version:'1.1'};
+const policy={level:'task_summary',allow_selected_artifacts:true,allow_report_derivation:true,allow_wiki_derivation:true,allow_memory_derivation:false};
+const checksum=body=>createHash('sha256').update(body).digest('hex');
+const headers={'x-workspace-request':'1','content-type':'application/json'};
+
+async function web(route,{actor,method='GET',body,expected=200}={}) {
+  const response=await fetch(origin+'/api/v1'+route,{method,headers:{...headers,...(actor?{cookie:actor.cookie}:{})},
+    ...(body!==undefined?{body:JSON.stringify(body)}:{})});
+  const data=await response.json();
+  assert.equal(response.status,expected,route+' '+JSON.stringify(data.error??{}));
+  return {data,cookie:response.headers.get('set-cookie')?.split(';')[0]};
+}
+const post=(route,actor,body,expected=200)=>web(route,{actor,method:'POST',body,expected});
+async function signIn(id,password) {
+  const {data,cookie}=await post('/login',null,{id,password});
+  assert.equal(data.member.id,id); return {id,cookie};
+}
+async function connect(actor) {
+  const {data}=await post('/tokens',actor,{scope:'mcp',days:1,label:'QA '+tag});
+  const transport=new StreamableHTTPClientTransport(new URL('/mcp',endpoint),{requestInit:{headers:{authorization:'Bearer '+data.token}}});
+  const client=new Client({name:'team-hub-workflow-test',version:'1.0.0'});
+  await client.connect(transport);
+  return {client,token:data.token,id:data.id};
+}
+async function call(client,name,args,code) {
+  const result=await client.callTool({name,arguments:args});
+  const value=result.structuredContent??JSON.parse(result.content[0].text);
+  if(code) {assert.equal(result.isError,true,name);assert.equal(value.error?.code,code,JSON.stringify(value.error));return value;}
+  assert.equal(result.isError??false,false,name+' '+JSON.stringify(value.error??{}));
+  return value.data;
+}
+const callWrite=(client,name,args,code)=>call(client,name,{client_request_id:ids(),...args},code);
+const scope=(task)=>({task_id:task.id});
+const attach=(client,task,native_session_ref)=>callWrite(client,'session_attach',{
+  ...scope(task),share_policy:policy,user_confirmation:confirm,native_session_ref,
+}).then(result=>result.binding);
+const title=name=>'合成验收 '+tag+' '+name;
+const selectedText='# 工作基线\n\n实际提交的协议测试内容。\n';
+const cp=(summary,state='working')=>({kind:'turn_end',stage:'基线核对',summary,reported_state:state});
+
+test('two members + reviewer over native-format MCP and Web', {skip:!origin,timeout:90000},async t=>{
+  const owner=await signIn('admin',(await readFile(process.env.HUB_TEST_PASSWORD_FILE,'utf8')).trim());
+  const pass=randomBytes(24).toString('base64url');
+  const {data:made}=await post('/members',owner,{id:'a-'+tag,name:'员工甲 '+tag,password:pass,role:'member'});
+  const a=await signIn(made.member.id,pass);
+  const {data:peer}=await post('/members',owner,{id:'b-'+tag,name:'员工乙 '+tag,password:pass,role:'member'});
+  const b=await signIn(peer.member.id,pass);
+  const {data:viewer}=await post('/members',owner,{id:'v-'+tag,name:'查看者 '+tag,password:pass,role:'viewer'});
+  const v=await signIn(viewer.member.id,pass);
+  const pa=await connect(a),pb=await connect(b),pv=await connect(v);
+  t.after(async()=>{await Promise.allSettled([pa,pb,pv].map(x=>x.client.close()));});
+  const ca=pa.client,cb=pb.client,cv=pv.client;
+  const tools=(await ca.listTools()).tools;
+  assert.equal(tools.length,29);
+  for(const name of ['task_handoff','artifact_manage','task_discuss']) {
+    const fields=tools.find(tool=>tool.name===name).inputSchema.properties;
+    assert.ok(fields.action||fields.kind,name+' must expose the branch selector to native clients');
+  }
+  assert.match(ca.getInstructions(),/当前任务获授权/);
+  assert.equal((await fetch(origin+'/mcp',{method:'POST',headers:{accept:'application/json,text/event-stream','content-type':'application/json'},body:'{}'})).status,401);
+  await web('/tasks',{expected:401});
+  const context=await call(ca,'org_context',{});
+  assert.ok(context.projects.every(p=>!p.personal));
+  const shared=context.projects.find(p=>p.name==='部门共享项目');
+  assert.ok(shared);
+  const catalog=await call(ca,'project_list',{});
+  assert.equal(catalog.default_team_project.id,shared.id);
+  assert.equal(catalog.writable_team_count,1);
+  assert.equal(catalog.task_form.presentation,'single_question_batch');
+  const formFields=catalog.task_form.questions;
+  assert.equal(new Set(formFields.map(q=>q.id)).size,formFields.length);
+  assert.deepEqual(formFields.filter(q=>q.type==='text').map(q=>q.id),['title','goal','acceptance','allowed_members']);
+  assert.equal(formFields.at(-1).id,'publish');
+  assert.ok(formFields.at(-1).options.some(o=>o.label==='只整理草稿'));
+  assert.deepEqual((await call(ca,'project_list',{query:shared.name})).projects.map(p=>p.id),[shared.id]);
+  for(const wrongFilter of [ids(),'误把任务名写成项目']){
+    const recovered=await call(ca,'org_context',{project_id:wrongFilter});
+    assert.equal(recovered.project_filter,'unavailable');
+    assert.ok(recovered.projects.some(p=>p.id===shared.id&&p.can_create_task));
+  }
+  assert.equal((await call(ca,'org_context',{project_id:shared.id})).project_filter,'matched');
+  const draft={title:title('按项目名称发布'),goal:'验证按名称发布',acceptance:['读取正式回执'],
+    visibility:'project',sharing_intent:'user_confirmed'};
+  const drafted=await callWrite(ca,'task_create',{...draft,project_name:shared.name});
+  assert.equal(drafted.task.project_id,shared.id);
+  const defaulted=await callWrite(ca,'task_create',{...draft,title:title('唯一团队项目')});
+  assert.equal(defaulted.task.project_id,shared.id);
+  await callWrite(ca,'task_create',{...draft,project_name:'不存在的项目'},'PROJECT_UNAVAILABLE');
+  await callWrite(ca,'task_create',{...draft,project_name:shared.name,project_id:ids()},'PROJECT_UNAVAILABLE');
+  await callWrite(cv,'task_create',draft,'NO_WRITABLE_PROJECT');
+  assert.equal((await post('/projects',owner,{client_request_id:ids(),name:title('项目'),goal:''},403)).data.error.code,'PROJECT_CREATION_DISABLED');
+  assert.equal((await post('/tasks',a,{...draft,visibility:'private',client_request_id:ids()},400)).data.error.code,'INVALID_INPUT');
+  assert.equal((await post('/tasks',a,{...draft,visibility:'restricted',client_request_id:ids()},400)).data.error.code,'INVALID_VISIBILITY');
+  assert.deepEqual(tools.find(tool=>tool.name==='task_create').inputSchema.properties.visibility.enum,['project','restricted']);
+  const create=(client,project,visibility,extra={})=>callWrite(client,'task_create',{
+    project_id:project.id,title:title(visibility),goal:'验证端到端记录与权限',acceptance:['下载 SHA-256 完全一致'],
+    visibility,sharing_intent:'user_confirmed',...extra}).then(r=>r.task);
+  const limitedTask=await create(ca,shared,'restricted',{allowed_members:[owner.id]});
+  const nativeRef='qa-restricted-'+tag;
+  assert.deepEqual(await call(ca,'session_status',{native_session_ref:nativeRef}),{linked:false,bindings:[],member_id:a.id});
+  const limitedBinding=await attach(ca,limitedTask,nativeRef);
+  const limitedSession=await call(ca,'session_status',{native_session_ref:nativeRef});
+  assert.equal(limitedSession.bindings[0].id,limitedBinding.id);
+  assert.equal(limitedSession.bindings[0].scope,'team');
+  assert.deepEqual(await call(cb,'session_status',{native_session_ref:nativeRef}),{linked:false,bindings:[],member_id:b.id});
+  assert.equal(limitedBinding.assurance,'agent_attested');
+  const priv=await callWrite(ca,'document_save',{...scope(limitedTask),binding_id:limitedBinding.id,title:'专属文档',format:'text',content:'仅本人可见 '+tag});
+  await call(cb,'document_read',{artifact_version_id:priv.artifact.id},'NOT_FOUND_OR_NOT_VISIBLE');
+  await call(cb,'task_get',scope(limitedTask),'NOT_FOUND_OR_NOT_VISIBLE');
+  assert.equal((await fetch(origin+priv.artifact.download_url,{headers:{cookie:b.cookie}})).status,404);
+  const task=await create(ca,shared,'project',{reviewer_id:owner.id});
+  const teamRef='qa-team-'+tag;
+  const aGrant=await attach(ca,task,teamRef),bGrant=await attach(cb,task,teamRef);
+  await callWrite(cb,'task_discuss',{...scope(task),binding_id:aGrant.id,kind:'comment',body:'未授权绑定'},'NOT_FOUND_OR_NOT_VISIBLE');
+  const discussion=await callWrite(ca,'task_discuss',{...scope(task),binding_id:aGrant.id,kind:'question',body:'请确认阶段材料',target_id:b.id});
+  await callWrite(cb,'task_discuss',{...scope(task),binding_id:bGrant.id,kind:'answer',question_id:discussion.question.id,body:'确认收到'});
+  await callWrite(cb,'knowledge_propose',{...scope(task),sharing_intent:'user_confirmed',kind:'wiki',
+    title:'未关联的团队提交',body:'用于验证服务端拒绝无关联写入',visibility:'task'},'CONSENT_REQUIRED');
+  const draftInput={...scope(task),binding_id:bGrant.id,kind:'wiki',title:title('任务知识'),body:'发布权限回归 '+tag};
+  const teamWiki=await callWrite(cb,'knowledge_propose',{...draftInput,visibility:'task'});
+  const teamWikiId=teamWiki.knowledge.id;
+  const findKnowledge=async(actor,id)=>(await web('/knowledge',{actor})).data.items.find(row=>row.id===id);
+  assert.equal((await findKnowledge(b,teamWikiId)).can_publish,true);
+  assert.equal(await findKnowledge(a,teamWikiId),undefined);
+  await callWrite(ca,'knowledge_publish',{knowledge_id:teamWikiId},'FORBIDDEN');
+  await callWrite(cv,'knowledge_publish',{knowledge_id:teamWikiId},'FORBIDDEN');
+  assert.equal((await post('/knowledge/'+teamWikiId+'/publish',b,{client_request_id:ids()})).data.state,'published');
+  assert.equal((await findKnowledge(a,teamWikiId)).state,'published');
+  assert.equal((await findKnowledge(a,teamWikiId)).can_publish,false);
+  const ownWiki=await callWrite(cb,'knowledge_propose',{...draftInput,visibility:'private'});
+  assert.equal((await findKnowledge(b,ownWiki.knowledge.id)).can_publish,false);
+  await callWrite(cb,'knowledge_publish',{knowledge_id:ownWiki.knowledge.id},'FORBIDDEN');
+  assert.equal(await findKnowledge(a,ownWiki.knowledge.id),undefined);
+
+  const taskScope='project_id='+shared.id+'&q='+encodeURIComponent(tag);
+  assert.equal((await web('/tasks?mine=1&status=blocked&'+taskScope,{actor:a})).data.items.length,0);
+  const firstPage=(await web('/tasks?mine=1&limit=1&'+taskScope,{actor:a})).data;
+  assert.ok(firstPage.next_cursor);
+  assert.equal((await web('/tasks/status-counts?'+taskScope,{actor:a})).data.counts.ready,4);
+  assert.deepEqual((await web('/tasks/status-counts?'+taskScope,{actor:b})).data.counts,{});
+  assert.equal((await call(cb,'task_get',scope(task))).questions.find(x=>x.id===discussion.question.id).answer,'确认收到');
+  const sameRef=await call(cb,'session_status',{task_id:task.id,native_session_ref:teamRef});
+  assert.equal(sameRef.bindings.length,1);
+  assert.equal(sameRef.bindings[0].id,bGrant.id);
+  assert.equal(sameRef.bindings[0].scope,'team');
+  await callWrite(cb,'session_attach',{...scope(task),native_session_ref:'qa-wrong-'+tag,
+    share_policy:policy,user_confirmation:confirm,existing_binding_id:bGrant.id,expected_generation:bGrant.generation},'SESSION_MISMATCH');
+  const ownerBindings=(await call(ca,'session_status',scope(task))).bindings;
+  assert.equal(ownerBindings.length,2);
+  assert.ok(ownerBindings.some(item=>item.id===aGrant.id));
+  await callWrite(cv,'session_attach',{...scope(task),share_policy:policy,user_confirmation:confirm},'FORBIDDEN');
+  const key=ids();
+  const base={...scope(task),expected_version:task.version};
+  const [ar,br]=await Promise.all([
+    ca.callTool({name:'task_claim',arguments:{...base,binding_id:aGrant.id,client_request_id:key}}),
+    cb.callTool({name:'task_claim',arguments:{...base,binding_id:bGrant.id,client_request_id:key}}),
+  ]);
+  assert.equal([ar,br].filter(r=>!r.isError).length,1);
+  const won=ar.isError?{c:cb,actor:b,binding:bGrant}:{c:ca,actor:a,binding:aGrant};
+  const lost=ar.isError?{c:ca,actor:a,binding:aGrant}:{c:cb,actor:b,binding:bGrant};
+  const acquired=(ar.isError?br:ar).structuredContent.data;
+  assert.equal(acquired.run.epoch,1);
+  assert.equal((await call(won.c,'operation_get',{operation_kind:'task_claim',client_request_id:key})).operation_id,acquired.operation_id);
+  await call(won.c,'task_claim',{...base,binding_id:won.binding.id,client_request_id:key,expected_version:2},'IDEMPOTENCY_CONFLICT');
+  const runArgs={binding_id:won.binding.id,run_id:acquired.run.id,epoch:1};
+  const rejected=await callWrite(won.c,'run_report',{...runArgs,checkpoint:cp('事务完整性'),
+    selected_documents:[{title:'合格',format:'text',content:'data'},{title:'不合格',format:'json',content:'{'}]},'INVALID_JSON');
+  assert(rejected.error);
+  await callWrite(won.c,'run_report',{...runArgs,checkpoint:{...cp('凭据隔离验证'),
+    execution_context:{access_ref:'密码：synthetic-test-secret'}}},'SUSPECTED_CREDENTIAL');
+  assert.equal((await call(won.c,'task_get',scope(task))).checkpoints.length,0);
+  const checkpointKey=ids();
+  const turn={mode:'goal',number:2,occurred_at:new Date().toISOString(),task_point:'确认基线结果与证据',goal_ref:'qa-goal-'+tag};
+  const continuation={collaboration:'暂无，由当前执行者继续',execution_context:{
+    target:'qa-910c',access_ref:'合成入口 OPS-QA',container:'qa-runner',workdir:'/workspace/qa',
+    evidence_dir:'/qa/evidence',devices:'宿主卡 4 对应容器内卡 0',reservation:'QA-RES',
+  }};
+  const memo={...runArgs,client_request_id:checkpointKey,checkpoint:{...cp('记录了可核对的性能基线','paused'),turn,...continuation},
+    selected_documents:[{title:'基线结果',format:'markdown',content:selectedText}]};
+  const first=await call(won.c,'run_report',memo),again=await call(won.c,'run_report',memo);
+  assert.equal(first.artifacts[0].id,again.artifacts[0].id);
+  const art=first.artifacts[0];
+  const read=await call(lost.c,'document_read',{artifact_version_id:art.id});
+  assert.equal(read.content,selectedText);
+  assert.equal(read.sha256,art.sha256);
+  const downloaded=await fetch(origin+art.download_url,{headers:{cookie:lost.actor.cookie}});
+  assert.equal(checksum(Buffer.from(await downloaded.arrayBuffer())),art.sha256);
+  let detail=await call(lost.c,'task_get',scope(task));
+  assert.equal(detail.checkpoints.length,1);
+  assert.deepEqual(detail.checkpoints[0].body.turn,turn);
+  assert.deepEqual(detail.checkpoints[0].body.execution_context,continuation.execution_context);
+  assert.equal(detail.checkpoints[0].body.collaboration,continuation.collaboration);
+  assert.equal(detail.task.status,'in_progress');
+  const proposed=await callWrite(won.c,'task_handoff',{action:'propose',...scope(task),binding_id:won.binding.id,
+    to_member:lost.actor.id,expected_version:detail.task.version,reconciled:true,
+    capsule:{...continuation,collaboration:'请接手人核对上传文件',summary:'基线完成，核对交接',evidence_refs:[art.id],next_actions:['核对上传文件']}});
+  assert((await call(lost.c,'org_context',{})).pending_handoffs.some(h=>h.id===proposed.handoff.id&&h.task_id===task.id));
+  assert(!(await call(won.c,'org_context',{})).pending_handoffs.some(h=>h.id===proposed.handoff.id));
+  const next=await callWrite(lost.c,'task_handoff',{action:'accept',handoff_id:proposed.handoff.id,
+    binding_id:lost.binding.id,expected_version:proposed.task_version});
+  assert.equal(next.run.epoch,2);
+  assert.deepEqual((await call(lost.c,'task_get',scope(task))).handoffs[0].capsule.execution_context,continuation.execution_context);
+  assert(!(await call(lost.c,'org_context',{})).pending_handoffs.some(h=>h.id===proposed.handoff.id));
+  await callWrite(won.c,'run_report',{...runArgs,checkpoint:cp('迟到上报')},'STALE_EPOCH');
+  const payload=Buffer.from('合成 NPU 报告\n验证文件字节。');
+  const prepare=await callWrite(lost.c,'artifact_manage',{action:'prepare',...scope(task),binding_id:lost.binding.id,
+    filename:'report.txt',bytes:payload.length,mime:'text/plain',sha256:checksum(payload),run_id:next.run.id});
+  const upload=await fetch(origin+prepare.upload.upload_url,{method:'PUT',headers:{
+    'content-type':'application/octet-stream','x-workspace-request':'1',authorization:'Bearer '+prepare.upload.ticket},body:payload});
+  assert.equal(upload.status,200,await upload.text());
+  const commit=await callWrite(lost.c,'artifact_manage',{action:'commit',upload_id:prepare.upload.id});
+  assert.equal(commit.artifact.sha256,checksum(payload));
+  const newDoc=await callWrite(lost.c,'document_save',{...scope(task),binding_id:lost.binding.id,run_id:next.run.id,
+    title:'追加制品',format:'json',content:'{"accuracy":1}'});
+  assert.equal(newDoc.artifact.version,1);
+  const revised=await callWrite(lost.c,'document_save',{...scope(task),binding_id:lost.binding.id,run_id:next.run.id,
+    title:'追加制品',format:'json',content:'{"accuracy":2}',document_id:newDoc.artifact.document_id,expected_version:1});
+  assert.equal(revised.artifact.version,2);
+  const original=await fetch(origin+newDoc.artifact.download_url,{headers:{cookie:owner.cookie}});
+  assert.equal(await original.text(),'{"accuracy":1}');
+  const submitParams={...scope(task),binding_id:lost.binding.id,run_id:next.run.id,epoch:2,expected_version:next.task_version,
+    summary:'提交协议验证后的基线',artifact_versions:[commit.artifact.id],
+    acceptance_results:[{criterion_id:task.acceptance[0].id,result:'pass',evidence_refs:[commit.artifact.id]}]};
+  const submit=await callWrite(lost.c,'task_submit',submitParams);
+  assert.equal(submit.task_status,'in_review');
+  const reviewPath='/submissions/'+submit.submission.id+'/reviews';
+  const accept={client_request_id:ids(),decision:'accepted',expected_version:submit.submission.task_version,note:'已验证真实文件字节与校验和。'};
+  await call(lost.c,'task_review',{...accept,submission_id:submit.submission.id},'FORBIDDEN');
+  await post(reviewPath,lost.actor,accept,403);
+  assert.equal((await post(reviewPath,owner,accept)).data.task_status,'done');
+  assert.equal((await call(lost.c,'task_get',scope(task))).task.status,'done');
+  await callWrite(won.c,'session_detach',{binding_id:won.binding.id,mode:'revoke_sharing',expected_generation:won.binding.generation});
+  await call(lost.c,'document_read',{artifact_version_id:art.id},'NOT_FOUND_OR_NOT_VISIBLE');
+  assert.equal((await fetch(origin+art.download_url,{headers:{cookie:owner.cookie}})).status,404);
+  await call(won.c,'operation_get',{operation_kind:'run_report',client_request_id:checkpointKey},'CONSENT_REVOKED');
+  const wiki=await callWrite(ca,'knowledge_propose',{...scope(limitedTask),binding_id:limitedBinding.id,sharing_intent:'user_confirmed',kind:'memory',
+    title:'仅允许选中条目',body:'选中资料 '+tag,visibility:'private',source_refs:[priv.artifact.id]});
+  const search=await call(cb,'knowledge_search',{query:'选中资料 '+tag});
+  assert.equal(search.items.length,0);
+  const share=(await post('/sharing-collections',a,{client_request_id:ids(),name:'选中资料 '+tag,items:[wiki.knowledge.id],members:[b.id]})).data.collection;
+  const allowed=await call(cb,'knowledge_search',{query:'选中资料 '+tag,scope_selector:'shared'});
+  assert.equal(allowed.items.length,1);
+  assert.equal(allowed.items[0].task_id,null);
+  assert.deepEqual(allowed.items[0].source_refs,[]);
+  await post('/sharing-collections/'+share.id+'/revoke',a,{client_request_id:ids()});
+  assert.equal((await call(cb,'knowledge_search',{query:'选中资料 '+tag})).items.length,0);
+  await web('/members/'+b.id,{actor:owner,method:'PATCH',body:{active:false}});
+  const old=await fetch(origin+'/mcp',{method:'POST',headers:{...headers,authorization:'Bearer '+pb.token},body:'{}'});
+  assert.equal(old.status,401);
+  await web('/tasks',{actor:b,expected:401});
+  console.log('Verified MCP 29 tools, project/ownership ACL, check/revoke, concurrency, handoff, idempotency, document read, upload, bytes, review and selected collections');
+});

@@ -1,0 +1,53 @@
+/* AgentMesh sign-in and its animated connection map. */
+.login{min-height:100dvh;display:grid;place-items:center;padding:clamp(13px,3vw,46px);
+  background:radial-gradient(ellipse at 6% -10%,#e7e2ff,#f7f6fb 52%,#f1eff8)}
+.login-content{width:min(1220px,100%);min-height:min(700px,89dvh);display:grid;grid-template-columns:minmax(0,1.62fr) minmax(325px,1fr);
+  border:1px solid #ded9f1;border-radius:24px;overflow:hidden;background:#fff;box-shadow:0 22px 78px #2c235523}
+.login-identity{position:relative;isolation:isolate;min-width:0;display:flex;flex-direction:column;padding:clamp(24px,3.2vw,45px);
+  overflow:hidden;color:#183653;background:
+  radial-gradient(ellipse at 48% 67%,#f8fcffba,transparent 62%),
+  linear-gradient(145deg,#f1faff 4%,#d9efff 48%,#b8ddfa 100%)}
+.login-identity::before{position:absolute;inset:0;z-index:-1;content:"";opacity:.75;
+  background:radial-gradient(circle,#4b82b249 .6px,transparent 1px) 0 0/19px 19px;
+  mask-image:radial-gradient(ellipse at 49% 59%,black 0%,black 35%,transparent 82%)}
+.login-identity .brand{align-self:flex-start;padding:0;color:inherit;gap:10px;font-size:1.2rem}
+.login-identity .brand-mark{background:#ffffffb8;border:1px solid #a7c9e895}
+.mesh-intro{z-index:1;margin-top:clamp(22px,3.1vw,50px)}
+.mesh-intro h1{font-size:clamp(2rem,4.15vw,4.05rem);letter-spacing:-.055em;line-height:1.12;font-weight:740}
+.mesh-intro p{color:#425f79;margin-top:10px;font-size:clamp(.92rem,1.15vw,1.12rem)}
+.mesh-stage{position:relative;z-index:1;min-height:340px;flex:1;margin:6px -12px -12px}
+.mesh-stage canvas{position:absolute;inset:0;width:100%;height:100%}
+.mesh-hub,.mesh-node{position:absolute;display:flex;align-items:center;justify-content:center;transform:translate(-50%,-50%)}
+.mesh-hub{left:50%;top:47%;width:104px;height:104px;border-radius:50%;background:
+  radial-gradient(circle at 40% 32%,#fff,#e1f1ff 78%);
+  border:1px solid #86b3db;box-shadow:0 0 0 9px #5e9ed228,0 0 0 20px #5e9ed214,0 0 50px #6aadeb57}
+.mesh-hub .brand-mark{width:76px;height:76px;background:none;border:0}
+.mesh-node{gap:8px;padding:9px 13px;background:#f7fcfff5;border:1px solid color-mix(in srgb,currentColor 36%,transparent);
+  border-radius:10px;box-shadow:0 5px 15px #477eaf20;font-size:.83rem;font-weight:650;white-space:nowrap}
+.mesh-node span{color:#1c3855}
+.mesh-node .icon{width:17px;height:17px;flex:none}
+.mesh-board{gap:9px;border-radius:11px;padding:11px 16px;background:#eaf5ff}
+.login-form{display:grid;place-items:center;padding:clamp(24px,3.3vw,52px);background:#fff}
+.login-fields{width:min(100%,345px)}
+.login-fields h2{font-size:clamp(1.55rem,2.2vw,2.05rem);font-weight:730;color:#24243a}
+.login-fields>p{margin:9px 0 27px;color:var(--muted);font-size:.96rem}
+.login-fields .field{margin-bottom:17px}
+.login-fields .field input{min-height:47px;border-radius:10px;background:#fcfbff}
+.login-fields .primary{width:100%;min-height:47px;margin-top:5px;border-radius:10px;font-size:.98rem;
+  background:linear-gradient(115deg,#6c5cdd,#5548bd);box-shadow:0 7px 17px #6a55cd2d}
+.login-fields .primary:hover{background:#5144bd}
+@media(max-width:860px){
+  .login-content{grid-template-columns:minmax(0,1.2fr) minmax(270px,1fr);min-height:600px}
+  .mesh-stage{min-height:350px}.mesh-node{padding:7px 9px;gap:5px}.mesh-hub{width:83px;height:83px}
+  .mesh-hub .brand-mark{width:66px;height:66px}
+}
+@media(max-width:640px){
+  .login{padding:12px}.login-content{width:min(490px,100%);grid-template-columns:1fr;min-height:0;border-radius:18px}
+  .login-identity{padding:19px 18px 12px}.login-identity .brand{font-size:1rem}
+  .login-identity .brand-mark{width:30px;height:30px}.mesh-intro{margin-top:13px}
+  .mesh-intro h1{font-size:1.75rem}.mesh-intro p{margin-top:5px;font-size:.82rem}
+  .mesh-stage{min-height:210px;margin:0 -5px 0}.mesh-node{padding:5px 7px;gap:4px;font-size:.72rem}
+  .mesh-node .icon{width:13px;height:13px}.mesh-hub{width:67px;height:67px}
+  .mesh-hub .brand-mark{width:54px;height:54px}.login-form{padding:22px 23px 26px}
+  .login-fields>p{margin:5px 0 16px}.login-fields h2{font-size:1.45rem}
+}

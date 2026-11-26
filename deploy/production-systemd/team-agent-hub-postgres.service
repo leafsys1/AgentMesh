@@ -1,0 +1,14 @@
+[Unit]
+Description=Team Agent Hub PostgreSQL
+
+[Service]
+Type=simple
+WorkingDirectory=/home/hzzg/tiankuan/yxy/team-agent-hub
+Environment=LD_LIBRARY_PATH=/home/hzzg/tiankuan/yxy/team-agent-hub/deploy/ubuntu-pg/root/usr/lib/x86_64-linux-gnu
+ExecStart=/home/hzzg/tiankuan/yxy/team-agent-hub/deploy/ubuntu-pg/root/usr/lib/postgresql/16/bin/postgres -D /home/hzzg/tiankuan/yxy/team-agent-hub/state/postgres
+Restart=on-failure
+RestartSec=3
+UMask=0077
+
+[Install]
+WantedBy=default.target

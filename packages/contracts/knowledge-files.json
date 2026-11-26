@@ -1,0 +1,15 @@
+{
+  "maxFileBytes": 16777216,
+  "maxMarkdownBytes": 524288,
+  "formats": {
+    ".md": "markdown",
+    ".markdown": "markdown",
+    ".html": "html",
+    ".htm": "html",
+    ".pdf": "pdf",
+    ".doc": "word",
+    ".docx": "word",
+    ".ppt": "powerpoint",
+    ".pptx": "powerpoint"
+  }
+}

@@ -1,0 +1,14 @@
+[Unit]
+Description=Team Agent Hub PostgreSQL
+
+[Service]
+Type=simple
+WorkingDirectory=@ROOT@
+Environment=LD_LIBRARY_PATH=@ROOT@/deploy/ubuntu-pg/root/usr/lib/x86_64-linux-gnu
+ExecStart=@ROOT@/deploy/ubuntu-pg/root/usr/lib/postgresql/16/bin/postgres -D @ROOT@/state/postgres
+Restart=on-failure
+RestartSec=3
+UMask=0077
+
+[Install]
+WantedBy=default.target

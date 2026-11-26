@@ -1,0 +1,2359 @@
+{
+  "schema_version": 1,
+  "workflow_version": "1.1",
+  "instructions": "私人或与团队任务无关的对话留在本地。用户明确要求团队工作后，直接调用只读工具查看授权项目、派发和交接；查询无需另问是否加入组织，也不会提交对话。创建团队任务先调用 project_list({})。项目是任务的归属，项目名和任务标题分别填写。只有一个可写团队项目时将它作为拟发布位置；多个时显示项目名称供选择，同名时附负责人和目标，用户选中后由 Agent 使用工具返回的 ID；没有时告知需由项目维护者授权，并保留草稿。任何情况都不要要求员工提供 UUID。需要补齐信息时用一次原生提问调用，把所有缺失字段分别作为 questions 数组的条目。每个字段有独立 ID 和填空或选项。已提供的内容直接带入，禁止把多个字段塞到同一个文本框或逐个弹窗。发布确认也可以作为本表单的一项，员工明确选择按完整表单发布即可。跳过或取消不发布。优先使用当前客户端的原生交互提问。任务选项展示编号和标题。发布确认展示归属项目、可见范围和标准工作关联。标准用途包括选定产物、阶段进展与交接归档、日报、Wiki 草稿、工作记忆。当前客户端或会话模式无法使用交互提问时，在聊天中询问并等待用户回答。只询问缺失或冲突的信息。用户已经给出明确选择和授权时，直接按授权办理。员工明确发布、认领或接手任务时，直接调用对应工具，服务端自动建立本人工作关联，无需逐项确认用途。使用客户端提供的稳定会话标识。显式加入已有工作会话时使用 session_attach，按情况接续执行。员工指定接续自己在网页认领的 TASK-编号时，查任务的现有执行和检查点，调用 run_join 获取当前会话的上报关联，同一执行无需再次认领。有实质进展、阻塞或本轮结论时由 Agent 提交检查点。查看有无待接新任务：先调用 org_context({})，按 claimable_tasks 和 pending_handoffs 分开列出待领取、待接手；两个列表为空才表示当前范围无待办。分页用 task_search 的 filters.claimable 与原游标。若工具失败，说明查询失败及错误，不把失败当作空清单。员工说「看看有没有活」「接下分给我的工作」时，先用 org_context 的待办清单找候选。可选参数没有真实值时省略或传 null，不构造项目 ID、绑定 ID 或分页游标。只上传当前任务获授权的摘要与选定成果，不带入其他会话内容。关键进展、阻塞或准备回复本轮成果时用 run_report；达到整体验收要求才用 task_submit。中文任务的检查点使用简体中文撰写阶段标题、摘要、决策、阻塞和下一步。保留技术名词、指标、阶段编号、提交号和证据路径原文。会话回复和检查点分别撰写，上报时也须核对语言。用户提到当前任务已推送 GitHub，或 Agent 核对完成推送时，立即取得仓库、完整 SHA、带时区的 Git 提交时间，提交 run_report.git_commits。已验证的节点、容器、宿主卡号和证据目录写 checkpoint.execution_context。成果和任务用一次上报，工作记忆由后台派生。缺证据只记待核对项，无人值守时保留阻塞并继续独立阶段。每个实质阶段直接上报，收到回执后再推进下一阶段。阶段总结、换人交接和成果送审沿用各工具说明中的统一总结格式。完整模板见 hub://templates/task-summary/1。交接前写清接手后第一步和验收条件。写操作超时用原请求键查 operation_get。恢复上下文先用稳定会话标识查 session_status。原会话已有可上报绑定时继续用原 binding_id、run_id、epoch 和 generation，无需重新认领。换终端可用 knowledge_search 找任务线索，再用 task_get 核对最新状态。",
+  "transport": "Streamable HTTP",
+  "tools": [
+    {
+      "name": "org_context",
+      "description": "只读入口。员工问「看看有没有待接的新任务」「有什么任务可领」时直接调用 org_context({})，用 claimable_tasks 回答，逐项给出 TASK 编号、标题和项目。claimable_tasks 由服务端按当前账号和领取规则筛选，含指派给本人及未指派的可领任务。已有项目 ID 时才用项目过滤。查看清单不会关联或领取。",
+      "readOnly": true,
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "description": "可选过滤，通常省略或传 null。使用项目工具返回的 ID。",
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 0,
+                "maxLength": 160
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "project_list",
+      "description": "列出当前员工有权访问的项目、可否创建任务及唯一可写的团队项目。新建团队任务时先用 {} 获取项目和结构化 task_form。把缺失字段分别作为同一次客户端提问的 questions 数组项，每个字段一个独立填空或选项。也可按项目名搜索。",
+      "readOnly": true,
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160,
+            "description": "可选项目名称关键词。未指定项目时省略。"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "task_search",
+      "description": "按标题关键词或 TASK-编号查找授权任务。列出可领取任务传 filters:{claimable:true}，省略 query 和 mine，除非员工明确给出标题、编号或只看本人相关范围。自然问句、状态词和项目名不填入 query。查询不会建立会话关联。",
+      "readOnly": true,
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "minLength": 0,
+            "maxLength": 120
+          },
+          "filters": {
+            "type": "object",
+            "properties": {
+              "project_id": {
+                "description": "可选，只有从当前工具回执取得实际 ID 时才填写，否则省略或传 null。",
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "enum": [
+                      "draft",
+                      "ready",
+                      "in_progress",
+                      "blocked",
+                      "in_review",
+                      "done",
+                      "cancelled"
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "mine": {
+                "type": "boolean"
+              },
+              "claimable": {
+                "description": "只返回当前账号有权限领取的待领任务，包括未指派的任务。",
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": false
+          },
+          "cursor": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^\\d{1,16}$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "limit": {
+            "default": 20,
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "task_get",
+      "description": "读取任务目标、验收项、检查点、产物清单、交接及材料包。要读列表中某个文本成果的正文，使用 document_read。",
+      "readOnly": true,
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "task_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "sections": {
+            "maxItems": 10,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "overview",
+                "progress",
+                "runs",
+                "artifacts",
+                "collaboration",
+                "knowledge",
+                "sharing",
+                "submissions",
+                "repositories",
+                "capsule"
+              ]
+            }
+          }
+        },
+        "required": [
+          "task_id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "task_create",
+      "description": "发布团队待领取任务并自动为创建者建立工作关联。可见范围为项目成员或指定成员。私人工作留在客户端。先调用 project_list，员工可按名称选项目。仅一个可写团队项目时经用户确认可省略项目字段。按 task_form 一次补齐缺项并确认发布。已知当前会话稳定标识时传 native_session_ref。回执返回任务和 binding，需要开始执行时按用户要求调用 task_claim。",
+      "readOnly": false,
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "client_request_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "description": "Agent 为本次发布生成的请求键。重试使用同一个值，无需用户提供。"
+          },
+          "project_id": {
+            "description": "可选，使用项目工具返回的 ID。按 project_name 指定时可省略或传 null。",
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "project_name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160,
+            "description": "可选，项目工具返回的完整项目名。任务标题填 title。"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160
+          },
+          "goal": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 8000
+          },
+          "constraints": {
+            "default": [],
+            "maxItems": 20,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 600
+            }
+          },
+          "acceptance": {
+            "minItems": 1,
+            "maxItems": 20,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 600
+            }
+          },
+          "visibility": {
+            "type": "string",
+            "enum": [
+              "project",
+              "restricted"
+            ]
+          },
+          "sharing_intent": {
+            "type": "string",
+            "const": "user_confirmed"
+          },
+          "allowed_members": {
+            "default": [],
+            "maxItems": 40,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{0,31}$"
+            }
+          },
+          "assignee_id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,31}$"
+          },
+          "reviewer_id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,31}$"
+          },
+          "template": {
+            "default": "general",
+            "type": "string",
+            "enum": [
+              "general",
+              "deployment",
+              "benchmark",
+              "accuracy",
+              "incident",
+              "handoff"
+            ]
+          },
+          "native_session_ref": {
+            "description": "客户端提供的本会话稳定标识，已知时填写。",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          }
+        },
+        "required": [
+          "client_request_id",
+          "title",
+          "goal",
+          "acceptance",
+          "visibility",
+          "sharing_intent"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "task_assign",
+      "description": "按任务创建者或项目维护者要求指派待领取任务。先用 task_search 和 task_get 取任务和版本。没有填写清楚接收人时确认其账号。已有执行责任的任务通过 task_handoff 交接。",
+      "readOnly": false,
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "client_request_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "task_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "expected_version": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          },
+          "assignee_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9-]{0,31}$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "client_request_id",
+          "task_id",
+          "expected_version",
+          "assignee_id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "task_discuss",
+      "description": "向已授权关联的团队任务发留言、提问或答复。只发送用户明确同意共享的当前任务内容。",
+      "readOnly": false,
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "client_request_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "task_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "binding_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "comment",
+              "question",
+              "answer"
+            ]
+          },
+          "body": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 5000
+          },
+          "target_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9-]{0,31}$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "question_id": {
+            "description": "可选，只有从当前工具回执取得实际 ID 时才填写，否则省略或传 null。",
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "client_request_id",
+          "task_id",
+          "binding_id",
+          "kind",
+          "body"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "session_attach",
+      "description": "用于用户明确要求把工作会话加入已有任务。统一启用选定产物、阶段和交接归档、日报、Wiki 草稿、工作记忆。已知时填写当前会话稳定标识 native_session_ref。新建任务和认领待办时会自动建立关联。",
+      "readOnly": false,
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "client_request_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "task_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "share_policy": {
+            "description": "兼容旧客户端，当前关联采用统一任务提交用途。",
+            "type": "object",
+            "properties": {
+              "level": {
+                "default": "task_summary",
+                "type": "string",
+                "const": "task_summary"
+              },
+              "allow_selected_artifacts": {
+                "default": true,
+                "type": "boolean"
+              },
+              "auto_archive_progress": {
+                "description": "经用户同意后，将后续阶段进展、交接检查点自动归档为 Markdown 产物。需要同时允许提交产物。",
+                "type": "boolean"
+              },
+              "allow_report_derivation": {
+                "default": true,
+                "type": "boolean"
+              },
+              "allow_wiki_derivation": {
+                "default": false,
+                "type": "boolean"
+              },
+              "allow_memory_derivation": {
+                "default": false,
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": false
+          },
+          "user_confirmation": {
+            "type": "object",
+            "properties": {
+              "confirmed": {
+                "type": "boolean",
+                "const": true
+              },
+              "method": {
+                "type": "string",
+                "const": "native_conversation"
+              },
+              "policy_version": {
+                "type": "string",
+                "const": "1.1"
+              }
+            },
+            "required": [
+              "confirmed",
+              "method",
+              "policy_version"
+            ],
+            "additionalProperties": false
+          },
+          "native_session_ref": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "existing_binding_id": {
+            "description": "可选，只有从当前工具回执取得实际 ID 时才填写，否则省略或传 null。",
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "expected_generation": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "client_request_id",
+          "task_id",
+          "user_confirmation"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "session_status",
+      "description": "按本人绑定、指定任务或当前会话的稳定标识查已有协作状态，查询不会附着新会话。按会话查询会返回最近检查点及 can_report。提供 binding_id 时读取该绑定，若同时提供会话标识则核对其是否一致。原会话恢复时沿用有效的 binding_id、run_id、epoch 和 generation。",
+      "readOnly": true,
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "binding_id": {
+            "description": "可选，只有从当前工具回执取得实际 ID 时才填写，否则省略或传 null。",
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "task_id": {
+            "description": "可选，只有从当前工具回执取得实际 ID 时才填写，否则省略或传 null。",
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "native_session_ref": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "task_claim",
+      "description": "按用户明确要求认领任务。先用 org_context 的 claimable_tasks 找待办。传真实任务 ID、最新版本和固定请求键。新会话有 native_session_ref 就填写，此时 binding_id 省略或传 null，服务端自动关联。多个匹配时按编号请用户选定。仅查看时用只读工具。",
+      "readOnly": false,
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "client_request_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "task_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "binding_id": {
+            "description": "可选，只有从当前工具回执取得实际 ID 时才填写，否则省略或传 null。",
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "native_session_ref": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "expected_version": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "client_request_id",
+          "task_id",
+          "expected_version"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "run_join",
+      "description": "员工要求继续自己在网页认领的任务时，用 task_search 和 task_get 找当前执行，调用本工具，requested_role=reporter，省略网页 binding_id。已知时传当前 native_session_ref。会自动关联员工的 Agent 并保留同一 run_id 和 epoch。读取回执中的 binding.id 和 generation，用 run_report 提交。已有其他 Agent 上报时，先核对旧会话及远端作业，再用 replace_binding_id 与 reconciled 转移。旁观使用本人已有 binding_id。",
+      "readOnly": false,
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "client_request_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "run_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "requested_role": {
+            "type": "string",
+            "enum": [
+              "observer",
+              "reporter"
+            ]
+          },
+          "expected_epoch": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          },
+          "binding_id": {
+            "description": "当前 Agent 已关联时传真实 binding_id。接续网页认领时省略或传 null。",
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "native_session_ref": {
+            "description": "当前 Agent 会话的稳定标识。若同时传 binding_id，两者必须一致。",
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "replace_binding_id": {
+            "description": "可选，只有从当前工具回执取得实际 ID 时才填写，否则省略或传 null。",
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reconciled": {
+            "anyOf": [
+              {
+                "type": "boolean",
+                "const": true
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "client_request_id",
+          "run_id",
+          "requested_role",
+          "expected_epoch"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "run_report",
+      "description": "有实质进展、阻塞或准备结束本轮时保存已授权的检查点。中文任务的检查点使用简体中文撰写阶段标题、摘要、决策、阻塞和下一步。保留技术名词、指标、阶段编号、提交号和证据路径原文。会话回复和检查点分别撰写，上报时也须核对语言。按统一总结格式记录任务 / 轮次 / 时间、本轮已验证、证据与成果、执行环境与位置、当前状态、下一步、需要谁协作。详细模板 hub://templates/task-summary/1。执行位置填 checkpoint.execution_context，已知宿主计算卡时填写 card_ids，访问入口只填引用。自己继续时 checkpoint.collaboration 填「暂无，由当前执行者继续」。已知轮次写入 checkpoint.turn。可附选定小文本。若有新需求，将员工已授权共享的业务要点写入 checkpoint.user_context。用户允许同步代码版本时，将与任务有关、已推送到 GitHub 的提交填入 git_commits，使用真实仓库名、完整 SHA 和 Git 提交时间。员工可在仓库看板打开该提交。超时用原请求键查回执。",
+      "readOnly": false,
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "client_request_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "binding_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "run_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "epoch": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          },
+          "expected_generation": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          },
+          "preserve_state": {
+            "description": "续传补交旧轮末摘要时才设 true。记录当前状态（尤其暂停交接）时省略或设 false。",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "checkpoint": {
+            "type": "object",
+            "properties": {
+              "collaboration": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 500
+              },
+              "execution_context": {
+                "type": "object",
+                "properties": {
+                  "target": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 160
+                  },
+                  "access_ref": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 240
+                  },
+                  "container": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200
+                  },
+                  "workdir": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 400
+                  },
+                  "evidence_dir": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 400
+                  },
+                  "devices": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 240
+                  },
+                  "card_ids": {
+                    "description": "已知宿主卡号时按独立项填写，供计算资源页面核对；设备映射继续填 devices。",
+                    "minItems": 1,
+                    "maxItems": 64,
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[a-zA-Z\\d][a-zA-Z\\d_.-]{0,23}$"
+                    }
+                  },
+                  "reservation": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 160
+                  }
+                },
+                "additionalProperties": false
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "progress",
+                  "blocked",
+                  "turn_end",
+                  "handoff",
+                  "correction"
+                ]
+              },
+              "stage": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120
+              },
+              "summary": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 8000
+              },
+              "user_context": {
+                "description": "仅填写本任务经员工授权可共享的需求摘要，省略凭据、聊天原文和私人内容。",
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 600
+              },
+              "decisions": {
+                "default": [],
+                "maxItems": 20,
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 600
+                }
+              },
+              "blockers": {
+                "default": [],
+                "maxItems": 20,
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 600
+                }
+              },
+              "next_actions": {
+                "default": [],
+                "maxItems": 20,
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 600
+                }
+              },
+              "evidence_refs": {
+                "default": [],
+                "maxItems": 25,
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "format": "uuid",
+                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                }
+              },
+              "corrects_checkpoint_id": {
+                "description": "可选，只有从当前工具回执取得实际 ID 时才填写，否则省略或传 null。",
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reported_state": {
+                "default": "working",
+                "type": "string",
+                "enum": [
+                  "working",
+                  "waiting_input",
+                  "waiting_resource",
+                  "waiting_external",
+                  "paused",
+                  "completed",
+                  "failed",
+                  "cancelled"
+                ]
+              },
+              "update_due_at": {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+              },
+              "turn": {
+                "type": "object",
+                "properties": {
+                  "mode": {
+                    "type": "string",
+                    "enum": [
+                      "conversation",
+                      "goal"
+                    ]
+                  },
+                  "number": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "occurred_at": {
+                    "type": "string",
+                    "format": "date-time",
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+                  },
+                  "task_point": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 240
+                  },
+                  "goal_ref": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 120
+                  }
+                },
+                "required": [
+                  "mode",
+                  "number",
+                  "occurred_at",
+                  "task_point"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "kind",
+              "stage",
+              "summary"
+            ],
+            "additionalProperties": false
+          },
+          "selected_documents": {
+            "maxItems": 5,
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "title": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 160
+                },
+                "format": {
+                  "type": "string",
+                  "enum": [
+                    "markdown",
+                    "text",
+                    "json",
+                    "csv"
+                  ]
+                },
+                "content": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 65536
+                },
+                "source_refs": {
+                  "default": [],
+                  "maxItems": 25,
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                  }
+                },
+                "document_id": {
+                  "description": "可选，只有从当前工具回执取得实际 ID 时才填写，否则省略或传 null。",
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "format": "uuid",
+                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "expected_version": {
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991
+                }
+              },
+              "required": [
+                "title",
+                "format",
+                "content"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "git_commits": {
+            "maxItems": 10,
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "repository": {
+                  "description": "GitHub 仓库的 owner/repo 或 HTTPS 仓库地址。",
+                  "type": "string",
+                  "maxLength": 256
+                },
+                "sha": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{40}$",
+                  "description": "已推送的完整 40 位 commit SHA。"
+                },
+                "branch": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 160
+                },
+                "committed_at": {
+                  "type": "string",
+                  "format": "date-time",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$",
+                  "description": "Git 提交时间（含时区，可用 git log -1 --format=%cI）。"
+                },
+                "note": {
+                  "type": "string",
+                  "maxLength": 500
+                }
+              },
+              "required": [
+                "repository",
+                "sha",
+                "committed_at"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "client_request_id",
+          "binding_id",
+          "run_id",
+          "epoch",
+          "checkpoint"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "document_save",
+      "description": "直接保存明确选定的 Markdown、文本、JSON 或 CSV 正文，UTF-8 最大 64 KiB。修订新建版本，路径不视为内容。",
+      "readOnly": false,
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "client_request_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "task_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "binding_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "run_id": {
+            "description": "可选，只有从当前工具回执取得实际 ID 时才填写，否则省略或传 null。",
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160
+          },
+          "format": {
+            "type": "string",
+            "enum": [
+              "markdown",
+              "text",
+              "json",
+              "csv"
+            ]
+          },
+          "content": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 65536
+          },
+          "source_refs": {
+            "default": [],
+            "maxItems": 25,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+            }
+          },
+          "document_id": {
+            "description": "可选，只有从当前工具回执取得实际 ID 时才填写，否则省略或传 null。",
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "expected_version": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "client_request_id",
+          "task_id",
+          "binding_id",
+          "title",
+          "format",
+          "content"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "document_read",
+      "description": "读取有权查看的 Markdown、文本、JSON 或 CSV 成果正文。artifact_version_id 使用 task_get 的 artifacts 列表中该版本的 id。",
+      "readOnly": true,
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "artifact_version_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          }
+        },
+        "required": [
+          "artifact_version_id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "artifact_manage",
+      "description": "prepare 使用任务、绑定、文件名、类型、字节数取得短期上传票据。上传正确字节后使用 commit 和 upload_id 提交。register_link 传任务、绑定、标题、引用类型和地址，外部链接或本地路径表示引用。与当前操作无关的可选字段省略或传 null。",
+      "readOnly": false,
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "client_request_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "prepare",
+              "commit",
+              "register_link"
+            ]
+          },
+          "task_id": {
+            "description": "可选，只有从当前工具回执取得实际 ID 时才填写，否则省略或传 null。",
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "binding_id": {
+            "description": "可选，只有从当前工具回执取得实际 ID 时才填写，否则省略或传 null。",
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "run_id": {
+            "description": "可选，只有从当前工具回执取得实际 ID 时才填写，否则省略或传 null。",
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "upload_id": {
+            "description": "可选，只有从当前工具回执取得实际 ID 时才填写，否则省略或传 null。",
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "filename": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 180
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "mime": {
+            "anyOf": [
+              {
+                "default": "application/octet-stream",
+                "type": "string",
+                "maxLength": 120,
+                "pattern": "^[\\w.+-]+\\/[\\w.+-]+$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "bytes": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 52428800
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sha256": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 160
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reference_kind": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "external_link",
+                  "local_reference"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reference": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1000
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "client_request_id",
+          "action"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "task_submit",
+      "description": "达到任务验收要求后提交审核快照。按统一总结格式记录任务 / 轮次 / 时间、本轮已验证、证据与成果、执行环境与位置、当前状态、下一步、需要谁协作。详细模板 hub://templates/task-summary/1。使用当前任务版本、本人绑定和执行代次。acceptance_results 逐项填 criterion_id、result=pass 和成果版本 ID。artifact_versions 列出这些已提交版本。可用 git_commits 补登用户允许共享的已推送 GitHub 提交。需要上报本轮进展时先保存检查点，送审成功后省略轮末补传标记。",
+      "readOnly": false,
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "client_request_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "task_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "binding_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "run_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "epoch": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          },
+          "expected_version": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          },
+          "summary": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 8000
+          },
+          "acceptance_results": {
+            "minItems": 1,
+            "maxItems": 20,
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "criterion_id": {
+                  "type": "string",
+                  "format": "uuid",
+                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                },
+                "result": {
+                  "type": "string",
+                  "enum": [
+                    "pass",
+                    "fail",
+                    "pending"
+                  ]
+                },
+                "note": {
+                  "default": "",
+                  "type": "string",
+                  "minLength": 0,
+                  "maxLength": 2000
+                },
+                "evidence_refs": {
+                  "default": [],
+                  "maxItems": 25,
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                  }
+                }
+              },
+              "required": [
+                "criterion_id",
+                "result"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "artifact_versions": {
+            "minItems": 1,
+            "maxItems": 25,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+            }
+          },
+          "environment": {
+            "default": "",
+            "type": "string",
+            "minLength": 0,
+            "maxLength": 1600
+          },
+          "source_revision": {
+            "default": "",
+            "type": "string",
+            "minLength": 0,
+            "maxLength": 160
+          },
+          "limitations": {
+            "default": [],
+            "maxItems": 20,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 600
+            }
+          },
+          "next_actions": {
+            "default": [],
+            "maxItems": 20,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 600
+            }
+          },
+          "git_commits": {
+            "maxItems": 10,
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "repository": {
+                  "description": "GitHub 仓库的 owner/repo 或 HTTPS 仓库地址。",
+                  "type": "string",
+                  "maxLength": 256
+                },
+                "sha": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{40}$",
+                  "description": "已推送的完整 40 位 commit SHA。"
+                },
+                "branch": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 160
+                },
+                "committed_at": {
+                  "type": "string",
+                  "format": "date-time",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$",
+                  "description": "Git 提交时间（含时区，可用 git log -1 --format=%cI）。"
+                },
+                "note": {
+                  "type": "string",
+                  "maxLength": 500
+                }
+              },
+              "required": [
+                "repository",
+                "sha",
+                "committed_at"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "client_request_id",
+          "task_id",
+          "binding_id",
+          "run_id",
+          "epoch",
+          "expected_version",
+          "summary",
+          "acceptance_results",
+          "artifact_versions"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "task_review",
+      "description": "授权审核者处理已提交的成果。先读任务验收项和最近的提交记录。",
+      "readOnly": false,
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "client_request_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "submission_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "decision": {
+            "type": "string",
+            "enum": [
+              "accepted",
+              "changes_requested",
+              "rejected"
+            ]
+          },
+          "expected_version": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          },
+          "note": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4000
+          }
+        },
+        "required": [
+          "client_request_id",
+          "submission_id",
+          "decision",
+          "expected_version",
+          "note"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "operation_get",
+      "description": "用回执 ID，或发生超时时原请求键和动作名，检查已确认写操作。始终校验当前可见性。",
+      "readOnly": true,
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "operation_id": {
+            "description": "可选，只有从当前工具回执取得实际 ID 时才填写，否则省略或传 null。",
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "client_request_id": {
+            "description": "可选，只有从当前工具回执取得实际 ID 时才填写，否则省略或传 null。",
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "operation_kind": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "knowledge_search",
+      "description": "检索有权查看的工作知识。历史接续用结果的 task_id 或任务编号，再用 task_get 读最新检查点和执行状态。语义召回仅提供候选。可查个人、项目、任务及共享集合。",
+      "readOnly": true,
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 140
+          },
+          "project_id": {
+            "description": "可选，只有从当前工具回执取得实际 ID 时才填写，否则省略或传 null。",
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "author_filter": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,31}$"
+          },
+          "scope_selector": {
+            "default": "authorized",
+            "type": "string",
+            "enum": [
+              "authorized",
+              "personal",
+              "project",
+              "task",
+              "shared"
+            ]
+          },
+          "task_id": {
+            "description": "可选，只有从当前工具回执取得实际 ID 时才填写，否则省略或传 null。",
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "limit": {
+            "default": 15,
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 30
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "knowledge_propose",
+      "description": "提交 Wiki 草稿、复盘或记忆候选。必须有当前绑定或用户对发布的明确确认，且来源引用可验证。",
+      "readOnly": false,
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "client_request_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "task_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "binding_id": {
+            "description": "可选，只有从当前工具回执取得实际 ID 时才填写，否则省略或传 null。",
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sharing_intent": {
+            "type": "string",
+            "const": "user_confirmed"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "wiki",
+              "memory",
+              "retrospective"
+            ]
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160
+          },
+          "body": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 8000
+          },
+          "visibility": {
+            "default": "private",
+            "type": "string",
+            "enum": [
+              "private",
+              "task"
+            ]
+          },
+          "source_refs": {
+            "default": [],
+            "maxItems": 25,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+            }
+          }
+        },
+        "required": [
+          "client_request_id",
+          "task_id",
+          "kind",
+          "title",
+          "body"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "knowledge_publish",
+      "description": "按用户明确同意发布指定知识草稿。作者可发布本人已选任务受众的草稿，审核者和维护者也可按权限发布。服务端核对来源许可和任务可见范围。",
+      "readOnly": false,
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "client_request_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "knowledge_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          }
+        },
+        "required": [
+          "client_request_id",
+          "knowledge_id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "report_generate",
+      "description": "让 Codex 按北京时间指定日期整理一份日报草稿。来源包括当日授权的 Agent 上报和工作记忆。没有来源时返回失败说明并记录日志。同人同日重复请求沿用生成记录。",
+      "readOnly": false,
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "client_request_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "day": {
+            "type": "string",
+            "format": "date",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))$"
+          },
+          "project_id": {
+            "description": "可选，只有从当前工具回执取得实际 ID 时才填写，否则省略或传 null。",
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "mode": {
+            "default": "codex",
+            "type": "string",
+            "enum": [
+              "codex",
+              "template",
+              "dsh",
+              "hindsight"
+            ]
+          }
+        },
+        "required": [
+          "client_request_id",
+          "day"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "report_list",
+      "description": "查看可以读取的日报及生成状态。先用空参数列出日期、版本和状态，指定 report_id 后读该份正文。",
+      "readOnly": true,
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "report_id": {
+            "description": "可选，只有从当前工具回执取得实际 ID 时才填写，否则省略或传 null。",
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "report_update",
+      "description": "员工明确要求时编辑、发布或删除自己的日报。先用 report_list 核对目标版本。发布时传 confirm=true，编辑和删除传当前正文 expected_body 以拦截冲突。无人值守时可生成草稿，有事先明确的发布授权才发布。",
+      "readOnly": false,
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "client_request_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "report_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "edit",
+              "publish",
+              "delete"
+            ]
+          },
+          "body": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 0,
+                "maxLength": 64000
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "expected_body": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64000
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "confirm": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "client_request_id",
+          "report_id",
+          "action"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "resource_register",
+      "description": "组织管理员按明确授权在计算资源目录登记节点和卡号。仅登记台账，无需连接节点，也不执行预约；登记后为待核对。员工只需上报实际任务资源时，使用 run_report 的 execution_context。",
+      "readOnly": false,
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "client_request_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "node": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160
+          },
+          "cards": {
+            "minItems": 1,
+            "maxItems": 64,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 24
+            }
+          },
+          "tags": {
+            "default": [],
+            "maxItems": 20,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32
+            }
+          },
+          "sharing_intent": {
+            "type": "string",
+            "const": "user_confirmed"
+          }
+        },
+        "required": [
+          "client_request_id",
+          "label",
+          "node",
+          "cards",
+          "sharing_intent"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "resource_list",
+      "description": "查计算资源台账、卡位预约和可见任务的观察记录。用户按节点或名称预约时先查目录，自行使用工具返回的 ID。",
+      "readOnly": true,
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "reservation_manage",
+      "description": "按员工明确要求登记或释放计算卡预约。reserve 填任务、资源、卡号、含时区的起止时间。release 填 reservation_id 和核对实际已释放的 evidence。缺字段时用一次交互补齐，预约台账与机器上的作业分别核对。",
+      "readOnly": false,
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "client_request_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "reserve",
+              "release"
+            ]
+          },
+          "task_id": {
+            "description": "可选，只有从当前工具回执取得实际 ID 时才填写，否则省略或传 null。",
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "resource_id": {
+            "description": "可选，只有从当前工具回执取得实际 ID 时才填写，否则省略或传 null。",
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reservation_id": {
+            "description": "可选，只有从当前工具回执取得实际 ID 时才填写，否则省略或传 null。",
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "cards": {
+            "anyOf": [
+              {
+                "minItems": 1,
+                "maxItems": 64,
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 24
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "start_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "end_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "evidence": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2000
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "client_request_id",
+          "action"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "session_detach",
+      "description": "员工明确要求停止本会话同步或撤回共享时才使用。停止同步保留已有记录，撤回阻止读取和派生。暂停执行并交接时，用 run_report 记录暂停，保留工作关联供 task_handoff 使用。",
+      "readOnly": false,
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "client_request_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "binding_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "stop_sync",
+              "revoke_sharing"
+            ]
+          },
+          "expected_generation": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "client_request_id",
+          "binding_id",
+          "mode",
+          "expected_generation"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "task_handoff",
+      "description": "发起交接前核对旧执行与外部作业。用户确认暂停后，若执行尚未上报暂停或结束，先用 run_report 记录 reported_state=paused。发起交接用 action=propose，传 task_id、本人 binding_id、最新 expected_version、to_member、reconciled 和 capsule。按统一总结格式记录任务 / 轮次 / 时间、本轮已验证、证据与成果、执行环境与位置、当前状态、下一步、需要谁协作。详细模板 hub://templates/task-summary/1。用 capsule.summary、execution_context、next_actions、evidence_refs 和 open_questions 记录接手材料。接收人用 org_context 的 pending_handoffs 找到交接，再用 action=accept、handoff_id 和任务版本接手。可提供已有 binding_id 或本会话稳定标识。",
+      "readOnly": false,
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "client_request_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "propose",
+              "accept",
+              "reject",
+              "cancel"
+            ]
+          },
+          "expected_version": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          },
+          "task_id": {
+            "description": "可选，只有从当前工具回执取得实际 ID 时才填写，否则省略或传 null。",
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "binding_id": {
+            "description": "可选，只有从当前工具回执取得实际 ID 时才填写，否则省略或传 null。",
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "handoff_id": {
+            "description": "可选，只有从当前工具回执取得实际 ID 时才填写，否则省略或传 null。",
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "to_member": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9-]{0,31}$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "native_session_ref": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reconciled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "capsule": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "collaboration": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 500
+                  },
+                  "execution_context": {
+                    "type": "object",
+                    "properties": {
+                      "target": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 160
+                      },
+                      "access_ref": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 240
+                      },
+                      "container": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      },
+                      "workdir": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 400
+                      },
+                      "evidence_dir": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 400
+                      },
+                      "devices": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 240
+                      },
+                      "card_ids": {
+                        "description": "已知宿主卡号时按独立项填写，供计算资源页面核对；设备映射继续填 devices。",
+                        "minItems": 1,
+                        "maxItems": 64,
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "pattern": "^[a-zA-Z\\d][a-zA-Z\\d_.-]{0,23}$"
+                        }
+                      },
+                      "reservation": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 160
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "summary": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 4000
+                  },
+                  "next_actions": {
+                    "default": [],
+                    "maxItems": 20,
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 600
+                    }
+                  },
+                  "evidence_refs": {
+                    "default": [],
+                    "maxItems": 25,
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "format": "uuid",
+                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                    }
+                  },
+                  "open_questions": {
+                    "default": [],
+                    "maxItems": 20,
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 600
+                    }
+                  }
+                },
+                "required": [
+                  "summary"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "client_request_id",
+          "action",
+          "expected_version"
+        ],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

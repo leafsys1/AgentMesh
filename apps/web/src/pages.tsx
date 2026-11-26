@@ -1,0 +1,737 @@
+import {onboardingPrompt} from './onboarding';
+import {useDailyRuns} from './daily-status';
+import {fileAccept,KnowledgeReader,uploadKnowledge} from './knowledge-content';
+import {FolderField,FolderOverview,KnowledgeTree,MoveFolderForm,folderPath,type FilePosition,type Folder,type FolderPlacement} from './knowledge-folders';
+import { Fragment, useEffect, useState, type ReactNode } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
+import accountLimits from '../../../packages/contracts/account-limits.json';
+import { ActionForm, Badge, Empty, ErrorMessage, Field, Icon, Link, Loading, MemberSelect, Panel,
+  api, chineseDate, copy, parts, pretty, today, uid, useData, useRoute, val, write, type Identity, type Row } from './core';
+import {ArtifactTable} from './tasks';
+import {Preview} from './artifact-preview';
+import {PublicationAudience} from './publication-audience';
+import {defaultLogPageSize,LogPager,LogPageSize,LogRefresh,ReadingHeader,ReadingPager,ReadingTabs,ReaderSplit,type LogPagination} from './reading-workspace';
+
+const passwordBounds={minLength:accountLimits.passwordMinLength,maxLength:accountLimits.passwordMaxLength};
+const passwordMinLabel='至少 '+accountLimits.passwordMinLength+' 个字符';
+
+function PasswordForm({close}:{close:()=>void}){
+  return <ActionForm title="修改组织密码" close={close}
+    action={async values=>{
+      const next=val(values,'next');
+      if(next!==val(values,'repeat'))throw new Error('两次输入的新密码不同');
+      await api('/password','POST',{current:val(values,'current'),next});
+    }}>
+    <Field label="当前密码"><input type="password" name="current" autoComplete="current-password" required/></Field>
+    <Field label="新密码" hint={passwordMinLabel}><input type="password" name="next" autoComplete="new-password" {...passwordBounds} required/></Field>
+    <Field label="再次输入新密码"><input type="password" name="repeat" autoComplete="new-password" {...passwordBounds} required/></Field>
+  </ActionForm>;
+}
+
+function TokenValidityField(){
+  return <Field label="有效期（天）" hint={'1–'+accountLimits.tokenMaxDays.toLocaleString('zh-CN')+' 天'}>
+    <input type="number" name="days" min={1} max={accountLimits.tokenMaxDays} defaultValue={accountLimits.tokenDefaultDays} required/>
+  </Field>;
+}
+
+export function CopyBlock({text,label='复制',prepare}:{text:string;label?:string;prepare?:()=>void}){
+  const [message,setMessage]=useState('');
+  return <div className="copy-block"><button type="button" className="button small" onClick={()=>{prepare?.();void copy(text).then(()=>setMessage('已复制')).catch(e=>setMessage(e.message));}}><Icon name="copy"/> {label}</button>
+    <pre>{text}</pre>{message&&<small role="status">{message}</small>}</div>;
+}
+function dshMcpConfig(url:string){
+  return `- insert:
+    - id: agentmesh-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: agentmesh
+        transport: streamable-http
+        url: ${JSON.stringify(url)}`;
+}
+function downloadSetupCredential(memory:Row,filename:string,mcp?:Row){
+  const contents={member_id:memory.member_id,...(mcp?{mcp_url:mcp.mcp_url}:{}),
+    memory:{recall_url:memory.memory_recall_url,token:memory.token}};
+  const url=URL.createObjectURL(new Blob([JSON.stringify(contents,null,2)+'\n'],{type:'application/json'}));
+  const link=document.createElement('a');link.href=url;link.download=filename;link.click();
+  setTimeout(()=>URL.revokeObjectURL(url),60000);
+}
+
+function McpInstall({url,memberId}:{url:string;memberId:string}){
+  const [choice,setChoice]=useState<'agent'|'codex'|'dsh'|'url'>('agent');
+  const options={
+    agent:{tab:'交给 Agent 安装',label:'复制安装提示词',hint:'将整段私下交给员工。Agent 会接入 MCP、配置会话续传，并在日常入口的新会话里验证。',text:onboardingPrompt({mcpUrl:url,memberId})},
+    codex:{tab:'Codex CLI',label:'复制安装命令',hint:'首次接入可运行此命令。已有 team_hub 时，用安装提示词迁移原配置。',text:
+      `codex mcp add agentmesh --url '${url.replaceAll("'", "'\\''")}'`},
+    dsh:{tab:'DeepSeek Harness',label:'复制 DSH 配置',hint:'合并到员工现有的 DSH profile 或 patch。',text:dshMcpConfig(url)},
+    url:{tab:'仅地址',label:'复制完整地址',hint:'粘贴到客户端的 Streamable HTTP URL 栏，也可以在浏览器验证员工身份。',text:url},
+  } as const;
+  const selected=options[choice];
+  return <>
+    <div className="segmented standalone mcp-install-options" role="group" aria-label="MCP 安装方式">
+      {(Object.keys(options) as (keyof typeof options)[]).map(key=><button key={key} type="button"
+        aria-pressed={key===choice} onClick={()=>setChoice(key)}>{options[key].tab}</button>)}
+    </div>
+    <p className="muted">{selected.hint}</p>
+    <CopyBlock key={choice} text={selected.text} label={selected.label}/>
+    <p className="muted">完整地址包含员工凭据，仅在本次签发时显示。</p>
+  </>;
+}
+function SavedCredential({credential,close}:{credential:Row;close:()=>void}){
+  const mcp=credential.scope==='mcp'?credential:credential.mcp;
+  const memory=credential.scope==='memory'?credential:credential.memory;
+  const bundled=Boolean(mcp&&memory);
+  const filename=memory?'agentmesh-'+(bundled?'onboarding':'work-memory')+'-'+memory.member_id+'-'+memory.id.slice(0,8)+'.json':'';
+  const title=bundled?'AgentMesh 一键接入':memory?'工作记忆召回配置':'MCP 安装配置';
+  return <ActionForm title={title} close={close} label="完成" action={async()=>{}} wide>
+    {memory?<>
+      <p>请在准备接入的电脑上下载凭据，然后把复制的安装提示词发给正在使用的 Agent。</p>
+      <CopyBlock label="下载凭据并复制安装提示词"
+        text={onboardingPrompt({memberId:memory.member_id,credentialFile:filename,bundledMcp:bundled})}
+        prepare={()=>downloadSetupCredential(memory,filename,mcp)}/>
+      <details className="section-separator"><summary>手动召回接口</summary>
+        <CopyBlock label="复制召回配置" text={JSON.stringify({
+          url:memory.memory_recall_url,
+          method:'POST',
+          headers:{Authorization:'Bearer '+memory.token,'Content-Type':'application/json','x-hub-memory-member':memory.member_id},
+          body:{query:'继续上次的任务'},
+        },null,2)}/>
+        <p className="muted">Hindsight 风格召回路径</p>
+        <CopyBlock text={memory.memory_compatible_url}/>
+      </details>
+    </>:<McpInstall url={mcp.mcp_url} memberId={mcp.member_id}/>}
+  </ActionForm>;
+}
+function TokenDeleteDialog({token,path,close}:{token:Row;path:string;close:()=>void}){
+  return <ActionForm title="删除已撤回令牌" close={close} label="确认删除" action={()=>api(path+'/'+token.id,'DELETE')}>
+    <p>删除「{token.label}」后，它会从令牌列表移除。历史接入日志和审计记录仍可查询。</p>
+  </ActionForm>;
+}
+export function AccessPage(){
+  const caps=useData('/capabilities'),tokens=useData('/tokens');
+  const [modal,setModal]=useState(false),[password,setPassword]=useState(false),[client,setClient]=useState('codex'),[credential,setCredential]=useState<Row|null>(null),[error,setError]=useState<unknown>(null);
+  const [scope,setScope]=useState('mcp');
+  const [resumePrompt,setResumePrompt]=useState(false);
+  const [deleting,setDeleting]=useState<Row|null>(null);
+  const cache=useQueryClient();
+  const mcp=caps.data?.mcp_url||'https://mcp.leafs.dpdns.org:8899/mcp';
+  const mem=caps.data?.memory_url||new URL(mcp).origin;
+  const snippet=client==='codex'?`[mcp_servers.agentmesh]\nurl = "${mcp}/<员工令牌>"`:
+      dshMcpConfig(mcp+'/<员工令牌>');
+  return <>
+    <ReadingHeader description="让现有 Agent 认领任务、报告进展、提交选定产物和检索授权资料。"
+      actions={<><button className="button" onClick={()=>setPassword(true)}>修改组织密码</button>
+        <button className="button primary" onClick={()=>{setScope('mcp');setModal(true);}}><Icon name="plus"/> 签发组织令牌</button></>}/>
+    <div className="two-panels">
+      <Panel title="原生客户端配置" aside={caps.data?.tools&&<span className="chip">{caps.data.tools.length} 个工具</span>}>
+        <div className="segmented standalone"><button aria-pressed={client==='codex'} onClick={()=>setClient('codex')}>Codex CLI</button><button aria-pressed={client==='dsh'} onClick={()=>setClient('dsh')}>DeepSeek Harness</button></div>
+        <p className="muted">以下为配置示例。签发后可直接复制已填好个人 URL 的安装内容。</p>
+        <CopyBlock text={snippet}/>
+        <div className="section-separator"><h3>对话中的接入提示</h3><CopyBlock text="这次工作要接入团队工作台。请先查授权项目和任务，按我确认的目标创建或认领，并启用任务的标准提交用途。"/></div>
+        <p className="muted">工具由原生客户端加载。任务关联和上报以服务端回执为准。</p>
+      </Panel>
+      <Panel title="入口与诊断">
+        <dl className="facts stacked"><dt>组织 MCP</dt><dd className="mono">{mcp}</dd><dt>授权记忆 API</dt><dd className="mono">{mem}/api/v1/memory/recall</dd>
+          <dt>记忆后端</dt><dd><Badge value={caps.data?.memory?.state||'unknown'}/></dd><dt>授权方式</dt><dd>个人组织访问令牌</dd></dl>
+        <p className="muted">工作台通过独立的员工令牌确认身份，按任务及共享授权筛选可召回的资料。获准写入的工作摘要在 Hindsight 中按知识条目分库。</p>
+        <button className="button" onClick={()=>void caps.refetch()}>刷新平台能力</button>
+        <p className="muted">已接入 MCP 的员工可以复用现有令牌，补装会话续传或排查工具不可见。</p>
+        <button type="button" className="button" onClick={()=>setResumePrompt(true)}>会话续传适配提示词</button>
+      </Panel>
+    </div>
+    <Panel title="我的组织令牌">
+      <ErrorMessage error={error||caps.error||tokens.error}/>
+      {tokens.data?.tokens.length?<div className="table-scroll"><table className="table"><thead><tr><th>标签</th><th>用途</th><th>有效期</th><th>最后成功连接</th><th>操作</th></tr></thead>
+      <tbody>{tokens.data.tokens.map((t:Row)=><Fragment key={t.id}><tr><td><strong>{t.label}</strong></td><td>{t.scope==='mcp'?'上报 MCP':'授权记忆'}</td><td>{chineseDate(t.expires_at,true)}</td>
+        <td>{chineseDate(t.last_used_at)}</td><td><div className="row-actions">
+          {t.scope==='mcp'&&<Link className="button small" to={'/logs/mcp?token_id='+t.id}>接入日志</Link>}
+          {t.revoked_at?<><Badge value="revoked"/><button className="button small danger" onClick={()=>setDeleting(t)}>删除</button></>:<button className="button small danger" onClick={async()=>{try{await api('/tokens/'+t.id+'/revoke','POST',{});await cache.invalidateQueries({queryKey:['hub','/tokens']});}catch(e){setError(e);}}}>撤销</button>}
+        </div></td></tr>
+      </Fragment>)}</tbody></table></div>:
+        <Empty title="暂无组织令牌" description="选择用途和有效期，签发后在现有 Agent 配置对应入口。"/>}
+    </Panel>
+    {modal&&<ActionForm title="签发组织访问令牌" close={()=>setModal(false)} label="签发" action={async v=>{
+      const primary=val(v,'scope'),paired=v.pair==='on';
+      setCredential(await api('/tokens','POST',{label:val(v,'label'),scope:primary,days:Number(val(v,'days')),
+        ...(primary==='mcp'?{with_memory:paired}:{with_mcp:paired})}));
+    }}>
+      <Field label="设备或用途标签"><input name="label" required maxLength={80} placeholder="例如 办公电脑 Codex"/></Field>
+      <Field label="授权范围"><select name="scope" value={scope} onChange={e=>setScope(e.target.value)}><option value="mcp">组织 MCP 工具</option><option value="memory">工作记忆召回</option></select></Field>
+      <label className="checkline"><input type="checkbox" name="pair" defaultChecked/>一并签发{scope==='mcp'?'工作记忆召回令牌':' MCP 令牌'}，复制一份提示词完成首次接入</label>
+      <TokenValidityField/>
+    </ActionForm>}
+    {resumePrompt&&<ActionForm title="会话续传适配提示词" close={()=>setResumePrompt(false)} label="完成" action={async()=>{}} wide>
+      <p>将提示词发给已经接入团队 MCP 的 Agent，完成配置和新会话验收。</p>
+      <CopyBlock text={onboardingPrompt({mcpUrl:mcp,existingMcp:true})} label="复制提示词"/>
+    </ActionForm>}
+    {credential&&!modal&&<SavedCredential credential={credential} close={()=>setCredential(null)}/>}
+    {deleting&&<TokenDeleteDialog token={deleting} path="/tokens" close={()=>setDeleting(null)}/>}
+    {password&&<PasswordForm close={()=>setPassword(false)}/>}
+  </>;
+}
+
+export function ArtifactsPage({tabs}:{tabs:ReactNode}){
+  const data=useData('/artifacts');
+  const [preview,setPreview]=useState(''),[query,setQuery]=useState('');
+  const normalized=query.toLocaleLowerCase();
+  return <><ReadingHeader
+    controls={<div className="filters">{tabs}<label className="search"><Icon name="search"/><input aria-label="筛选产物" value={query} onChange={e=>setQuery(e.target.value)} placeholder="筛选文件名或任务名称"/></label></div>}/>
+    <div className="reading-table" key={query}>
+      <Panel title="产物目录"><ErrorMessage error={data.error}/>{data.isPending?<Loading/>:<ArtifactTable rows={(data.data?.artifacts||[]).filter((a:Row)=>[a.filename,a.task_title].some(v=>String(v).toLowerCase().includes(normalized)))} preview={setPreview}/>}</Panel>
+    </div>
+    {preview&&<Preview id={preview} close={()=>setPreview('')}/>}</>;
+}
+
+function KnowledgeDraftForm({id,close}:{id:string;close:()=>void}){
+  const draft=useData('/knowledge/'+id+'/draft');
+  if(!draft.data)return <ActionForm title="编辑知识草稿" close={close} label="关闭" action={async()=>{}}>
+    <ErrorMessage error={draft.error}/>{draft.isPending&&<Loading/>}
+  </ActionForm>;
+  const {title,body,generation}=draft.data;
+  return <ActionForm title="编辑知识草稿" close={close} wide action={(v,key)=>write('/knowledge/'+id+'/draft',{
+    title:val(v,'title'),body:val(v,'body'),expected_generation:generation,
+  },'PATCH',key)}>
+    <Field label="标题"><input name="title" defaultValue={title} maxLength={160} required/></Field>
+    <Field label="正文"><textarea name="body" rows={10} defaultValue={body} maxLength={8000} required/></Field>
+  </ActionForm>;
+}
+
+function NewKnowledgeForm({serverDay,folders,initialFolder,close,onDraft,onCompile}:{
+  serverDay?:string;folders:Folder[];initialFolder:string;close:()=>void;onDraft:(id:string,folder:string)=>void;onCompile:()=>void;
+}){
+  const [mode,setMode]=useState('manual'),[title,setTitle]=useState(''),[body,setBody]=useState('');
+  const [file,setFile]=useState<File|null>(null),[fileKey,setFileKey]=useState('');
+  return <ActionForm title="新建知识" close={close} wide label={mode==='codex'?'提交整理':mode==='upload'?'上传并保存':'保存草稿'}
+    action={async(v,key)=>{
+      const day=val(v,'day'),folderId=val(v,'folder_id')||undefined;
+      if(mode==='manual'){
+        const receipt=await write('/knowledge/manual',{day,title:val(v,'title'),body:val(v,'body'),folder_id:folderId},'POST',key);
+        onDraft(receipt.knowledge.id,folderId||'root');
+        return;
+      }
+      if(mode==='upload'){
+        if(!file)throw new Error('请选择要上传的附件');
+        const receipt=await uploadKnowledge(file,day,val(v,'title'),key,folderId);
+        onDraft(receipt.knowledge.id,folderId||'root');
+        return;
+      }
+      const receipt=await write('/knowledge/compile',{day},'POST',key);
+      onCompile();
+      if(receipt.generation?.message)throw new Error(receipt.generation.message);
+    }}>
+    <div className="form-grid">
+      <Field label="日期（北京时间）"><input name="day" type="date" defaultValue={serverDay||today()} required/></Field>
+      <Field label="编写方式"><select name="mode" value={mode} onChange={e=>setMode(e.target.value)}>
+        <option value="manual">手工编写</option><option value="codex">智能整理</option><option value="upload">上传附件</option>
+      </select></Field>
+    </div>
+    {mode!=='codex'&&<FolderField folders={folders} initial={initialFolder}/>}
+    {mode==='manual'?<>
+      <Field label="标题"><input name="title" maxLength={160} value={title} onChange={e=>setTitle(e.target.value)} required/></Field>
+      <Field label="知识正文"><textarea name="body" rows={12} maxLength={8000} value={body} onChange={e=>setBody(e.target.value)} placeholder="支持 Markdown" required/></Field>
+    </>:mode==='upload'?<>
+      <Field label="附件" hint="支持 Markdown、HTML、PDF、Word、PowerPoint。单件上限 16 MiB，Markdown 上限 512 KiB。">
+        <input type="file" accept={fileAccept} required onChange={e=>{
+          const next=e.target.files?.[0]||null;
+          setFile(next);setFileKey(uid());
+          if(next)setTitle(next.name.replace(/\.[^.]+$/,'').slice(0,160));
+        }}/>
+      </Field>
+      <input type="hidden" name="file_key" value={fileKey}/>
+      <Field label="标题"><input name="title" maxLength={160} value={title} onChange={e=>setTitle(e.target.value)} required/></Field>
+      <p className="muted">HTML 请上传内置脚本、样式及所需资源的单文件。</p>
+    </>:<p className="muted">根据所选日期的授权任务记录与工作记忆整理草稿，保存到「团队任务」。</p>}
+  </ActionForm>;
+}
+
+function SharedKnowledgeItems({id}:{id:string}){
+  const [open,setOpen]=useState(false);
+  const result=useData<{items:Row[]}>('/sharing-collections/'+id+'/items',open);
+  return <details onToggle={event=>setOpen(event.currentTarget.open)}><summary>查看条目</summary>
+    {open&&<><ErrorMessage error={result.error}/>{result.isPending?<Loading/>:
+      result.data?.items.length?<ul>{result.data.items.map(item=><li key={item.id}>
+        <Link to={'/knowledge?item='+item.id}>{item.title}</Link></li>)}</ul>:<p className="muted">暂无可查看条目</p>}</>}
+  </details>;
+}
+
+export function KnowledgePage({me}:{me:Identity}){
+  const [query,setQuery]=useState(''),[value,setValue]=useState(''),[scope,setScope]=useState('authorized'),
+    [modal,setModal]=useState(false),[selected,setSelected]=useState<string[]>([]),[error,setError]=useState<unknown>(null),[draft,setDraft]=useState('');
+  const [tab,setTab]=useState<'knowledge'|'collections'>('knowledge'),[current,setCurrent]=useState('');
+  const [history,setHistory]=useState<string[]>([]),[folder,setFolder]=useState('root');
+  const [creatingFolder,setCreatingFolder]=useState(false),[moving,setMoving]=useState<Row|null>(null);
+  const [deletingFolder,setDeletingFolder]=useState<Folder|null>(null);
+  const [renamingFolder,setRenamingFolder]=useState<Folder|null>(null),[movingFolder,setMovingFolder]=useState<Folder|null>(null);
+  const [movePending,setMovePending]=useState(false);
+  const directories=useData<{folders:Folder[]}>('/knowledge/folders');
+  const folders=directories.data?.folders||[];
+  const before=history.at(-1);
+  const filter=new URLSearchParams({scope_selector:scope,folder,...(before?{before}:{})});
+  const list=useData<{items:Row[];next_cursor:string|null;hindsight:Row}>('/knowledge?'+filter,!value);
+  const search=useData<{items:Row[];documents:Row[];hindsight:Row}>('/knowledge/search?q='+encodeURIComponent(value)+'&scope_selector='+scope,Boolean(value));
+  const sets=useData('/sharing-collections'),body=value?search:list,cache=useQueryClient();
+  const {runs}=useDailyRuns('knowledge'),serverDate=useData('/daily-date');
+  const [creating,setCreating]=useState(false),[publishing,setPublishing]=useState<Row|null>(null);
+  const route=useRoute(),linked=new URLSearchParams(route.split('?')[1]).get('item')||'';
+  const [linkedItem,setLinkedItem]=useState(linked);
+  const focused=linkedItem||(value&&!current?search.data?.items[0]?.id:'')||'';
+  const detail=useData('/knowledge/'+focused,Boolean(focused));
+  useEffect(()=>{
+    setLinkedItem(linked);
+    if(linked){setTab('knowledge');setValue('');setQuery('');setCurrent(linked);setHistory([]);}
+  },[linked]);
+  useEffect(()=>{
+    if(linked&&detail.data?.id===linked)setFolder(detail.data.folder_id||'root');
+  },[linked,detail.data?.id,detail.data?.folder_id]);
+  const action=async(path:string)=>{
+    setError(null);
+    try{await write(path,{});await cache.invalidateQueries({queryKey:['hub']});}catch(error){setError(error);}
+  };
+  const reset=()=>{setCurrent('');setLinkedItem('');setHistory([]);};
+  const selectFolder=(id:string)=>{reset();setFolder(id);};
+  const moveInTree=async(path:string,input:Row,onMoved:()=>void)=>{
+    setMovePending(true);setError(null);
+    try{
+      await write(path,input,'PATCH');
+      await cache.invalidateQueries({queryKey:['hub'],predicate:({queryKey})=>String(queryKey[1]).startsWith('/knowledge')});
+      onMoved();
+    }catch(error){setError(error);}
+    finally{setMovePending(false);}
+  };
+  const moveFolder=(id:string,destination:FolderPlacement)=>
+    moveInTree('/knowledge/folders/'+id,{destination},()=>selectFolder(id));
+  const moveFile=(id:string,target:string|null,position:FilePosition)=>
+    moveInTree('/knowledge/'+id+'/folder',{folder_id:target,position},()=>{setHistory([]);selectItem(id,target||'root');});
+  const selectItem=(id:string,path=folder)=>{
+    if(path!==folder){setFolder(path);setHistory([]);}
+    setCurrent(id);
+    setLinkedItem(!value||listed.some(item=>item.id===id)?id:'');
+  };
+  const next=!value?list.data?.next_cursor:null;
+  const listed=body.data?.items||[];
+  const entries=[
+    ...listed.map(row=>({id:row.id,title:row.title,
+      meta:[row.authored_on||row.compiled_on||chineseDate(row.created_at,true),row.author_name,pretty(row.state)].filter(Boolean).join(' · ')})),
+    ...(value?search.data?.documents||[]:[]).map(row=>({id:row.id,title:row.title,meta:'产物 · '+chineseDate(row.created_at,true)})),
+  ];
+  const active=current||(value?entries[0]?.id:undefined);
+  const row=!detail.error&&detail.data?.id===active?detail.data:undefined;
+  const document=value?search.data?.documents.find(item=>item.id===active):undefined;
+  const details=row&&[
+    row.author_name,row.authored_on||row.compiled_on||chineseDate(row.created_at,true),
+    row.group_name||(row.authored_on&&row.state==='draft'?'本人草稿':null),
+    row.folder_id?folderPath(folders,row.folder_id):null,
+    row.compiled_on?'整理自 '+row.source_count+' 条授权记录':null,
+  ].filter(Boolean).join(' · ');
+  return <>
+    <ReadingHeader description="Wiki 与工作摘要"
+      controls={<div className="knowledge-controls">
+        {tab==='knowledge'&&<form className="filters" onSubmit={e=>{e.preventDefault();reset();setValue(query.trim());}}>
+          <label className="search"><Icon name="search"/><input aria-label="知识关键词" placeholder="搜索知识或产物" value={query} onChange={e=>setQuery(e.target.value)}/></label>
+          <select aria-label="知识范围" value={scope} onChange={e=>{reset();setScope(e.target.value);}}><option value="authorized">全部授权知识</option><option value="manual">手工新建</option><option value="project">项目知识</option></select>
+          <button className="button">搜索</button>
+          {value&&<button type="button" className="button" onClick={()=>{reset();setValue('');setQuery('');}}>清除搜索</button>}
+        </form>}
+        <ReadingTabs label="知识视图" tabs={ [['knowledge','近期知识'],['collections','我的共享']] } value={tab} onChange={setTab}/>
+        {selected.length>0&&<button className="button small" onClick={()=>setModal(true)}>分享所选条目（{selected.length}）</button>}
+      </div>}
+      actions={<><Badge value={body.data?.hindsight?.state||'unknown'}/>
+        {me.member.role!=='viewer'&&<button type="button" className="button primary" onClick={()=>setCreating(true)}>新建知识</button>}</>}/>
+    <ErrorMessage error={error||(tab==='knowledge'?detail.error||body.error||directories.error:sets.error)}/>
+    {tab==='knowledge'?<ReaderSplit key={value+'|'+scope}
+      label={value?'搜索结果':'知识目录'} entries={entries} active={active||(!value?folder+'|'+(before||''):undefined)} onSelect={selectItem}
+      directoryContent={!value&&<KnowledgeTree folders={folders} folder={folder} scope={scope} current={current}
+        entries={listed} memberId={me.member.role==='viewer'?'':me.member.id} selectFolder={selectFolder} selectItem={selectItem}
+        onMove={moveFolder} onMoveFile={moveFile} movePending={movePending}/>}
+      directoryAction={!value&&(folder!=='root'||current||me.member.role!=='viewer')?<div className="row-actions">
+        {(folder!=='root'||current)&&<button type="button" className="button small icon-button"
+          aria-label="返回目录首页" title="返回目录首页" onClick={()=>selectFolder('root')}><Icon name="home"/></button>}
+        {me.member.role!=='viewer'&&<button type="button" className="button small icon-button"
+          aria-label="新建目录" title="新建目录" onClick={()=>setCreatingFolder(true)}><Icon name="plus"/></button>}
+      </div>:undefined}
+      emptyTitle="暂无匹配知识" footer={!value&&<ReadingPager
+        previous={history.length?()=>{setCurrent('');setLinkedItem('');setHistory(history.slice(0,-1));}:undefined}
+        next={next?()=>{setCurrent('');setLinkedItem('');setHistory([...history,next]);}:undefined}/>}>
+      {body.isPending||focused&&detail.isPending?<Loading/>:row?<KnowledgeReader key={row.id} row={row}
+        header={<Badge value={row.state}/>} details={details} actions={<>
+        {row.member_id===me.member.id&&<label className="checkline"><input type="checkbox" aria-label="加入共享选择"
+          checked={selected.includes(row.id)} onChange={e=>setSelected(e.target.checked?[...selected,row.id]:selected.filter(v=>v!==row.id))}/>
+          <span>共享</span></label>}
+        {row.member_id===me.member.id&&me.member.role!=='viewer'&&<button className="button small icon-button" type="button"
+          aria-label="移动目录" title="移动目录" onClick={()=>setMoving(row)}><Icon name="files"/></button>}
+        {row.can_publish&&<button className="button small primary"
+          onClick={()=>row.publish_scope==='group'?setPublishing(row):void action('/knowledge/'+row.id+'/publish')}>发布</button>}
+      </>}
+      footer={<div className="row-actions report-footer">
+        {row.task_id&&<Link className="button small" to={'/tasks/'+row.task_id}>查看来源</Link>}
+        {me.member.role!=='viewer'&&row.member_id===me.member.id&&row.state==='draft'&&row.kind!=='memory'&&!row.attachment&&
+          <button className="button small" onClick={()=>setDraft(row.id)}>编辑草稿</button>}
+        {row.member_id===me.member.id&&<button className="button small danger" onClick={()=>void action('/knowledge/'+row.id+'/withdraw')}>撤回</button>}
+      </div>}/>:document?<KnowledgeReader key={document.id} row={{...document,body:document.snippet}}
+        footer={<Link to={'/tasks/'+document.task_id}>查看来源</Link>}/>:
+        !value&&<FolderOverview folders={folders} folder={folder} items={listed} selectFolder={selectFolder} selectItem={selectItem}
+          onRename={setRenamingFolder} onMove={setMovingFolder} onDelete={setDeletingFolder}/>}
+    </ReaderSplit>:<section className="panel reading-scroll reading-collection-list" aria-label="我的共享">
+      {sets.isPending?<Loading/>:sets.data?.collections.length?sets.data.collections.map((set:Row)=><article className="summary" key={set.id}><strong>{set.name}</strong>
+        <p className="muted">{set.items.length} 条 · {set.revoked_at?'已撤回':set.member_id===me.member.id?'我发出的共享':'同事分享给我'}</p>
+        {!set.revoked_at&&<SharedKnowledgeItems id={set.id}/>}
+        {set.member_id===me.member.id&&!set.revoked_at&&<button className="button small danger" onClick={()=>void action('/sharing-collections/'+set.id+'/revoke')}>撤回访问</button>}
+      </article>):<Empty title="暂无共享" description="选中自己的知识条目，就能授予指定同事访问。"/>}
+    </section>}
+    {creating&&<NewKnowledgeForm serverDay={serverDate.data?.day} folders={folders} initialFolder={folder} close={()=>setCreating(false)}
+      onDraft={(id,path)=>{setTab('knowledge');setQuery('');setValue('');setScope('authorized');setHistory([]);setFolder(path);setLinkedItem(id);setCurrent(id);}}
+      onCompile={()=>void runs.refetch()}/>}
+    {modal&&<ActionForm title="共享所选知识条目" close={()=>setModal(false)} label="授予访问" action={async(v,key)=>{
+      await write('/sharing-collections',{name:val(v,'name'),items:selected,members:parts(val(v,'members'))},'POST',key);setSelected([]);
+    }}>
+      <Field label="集合名称"><input name="name" required/></Field><Field label="接收者账号（逗号分隔）"><input name="members" required/></Field>
+      <p className="muted">本次共享 {selected.length} 条知识及其上传附件。任务与任务产物继续按任务权限访问。</p>
+    </ActionForm>}
+    {publishing&&<ActionForm title="发布知识" close={()=>setPublishing(null)} label="确认发布"
+      action={(v,key)=>write('/knowledge/'+publishing.id+'/publish',{group_id:val(v,'group_id'),confirm:true},'POST',key)}>
+      <p>发布《{publishing.title}》。所选受众可以查看正文、预览附件和下载原件。</p>
+      <PublicationAudience/>
+    </ActionForm>}
+    {creatingFolder&&<ActionForm title="新建目录" label="创建目录" close={()=>setCreatingFolder(false)}
+      action={async(v,key)=>{
+        const saved=await write('/knowledge/folders',{name:val(v,'name'),parent_id:val(v,'parent_id')||null},'POST',key);
+        selectFolder(saved.folder.id);
+      }}>
+      <FolderField folders={folders} initial={folder} name="parent_id" label="上级目录"/>
+      <Field label="目录名称"><input name="name" required maxLength={80}/></Field>
+      <p className="muted">自建目录用于个人整理。共享和发布权限由知识条目决定。</p>
+    </ActionForm>}
+    {renamingFolder&&<ActionForm title="重命名目录" close={()=>setRenamingFolder(null)}
+      action={(v,key)=>write('/knowledge/folders/'+renamingFolder.id,{name:val(v,'name')},'PATCH',key)}>
+      <Field label="目录名称"><input name="name" defaultValue={renamingFolder.name} required maxLength={80}/></Field>
+    </ActionForm>}
+    {movingFolder&&<MoveFolderForm folders={folders} folder={movingFolder} close={()=>setMovingFolder(null)}/>}
+    {deletingFolder&&<ActionForm title="删除空目录" label="确认删除" close={()=>setDeletingFolder(null)}
+      action={async(_,key)=>{
+        const result=await write('/knowledge/folders/'+deletingFolder.id,{},'DELETE',key);
+        selectFolder(result.folder.parent_id||'root');
+      }}>
+      <p>删除「{folderPath(folders,deletingFolder.id)}」？</p>
+    </ActionForm>}
+    {moving&&<ActionForm title="移动知识" label="移动" close={()=>setMoving(null)}
+      action={async(v,key)=>{
+        const target=val(v,'folder_id')||null;
+        await write('/knowledge/'+moving.id+'/folder',{folder_id:target},'PATCH',key);
+        setFolder(target||'root');setHistory([]);setValue('');setQuery('');
+        setCurrent(moving.id);setLinkedItem(moving.id);
+      }}>
+      <p>{moving.title}</p><FolderField folders={folders} initial={moving.folder_id||'root'}/>
+    </ActionForm>}
+    {draft&&<KnowledgeDraftForm key={draft} id={draft} close={()=>setDraft('')}/>}
+  </>;
+}
+
+function localLeaseTime(value?:string) {
+  if(!value)return '';
+  const date=new Date(value);
+  return new Date(date.getTime()-date.getTimezoneOffset()*60000).toISOString().slice(0,19);
+}
+
+function ResourcePassword({resource,close}:{resource:Row;close:()=>void}){
+  const [result,setResult]=useState<{password:string|null}|null>(null),[error,setError]=useState<unknown>(null);
+  useEffect(()=>{
+    const abort=new AbortController();
+    void api<{password:string|null}>('/resources/'+resource.id+'/credentials','POST',{}, {signal:abort.signal})
+      .then(setResult).catch(error=>{if(!abort.signal.aborted)setError(error);});
+    return ()=>abort.abort();
+  },[resource.id]);
+  return <ActionForm title={'资源密码 · '+resource.label} close={close} label="关闭" action={async()=>{}}>
+    {error?<ErrorMessage error={error}/>:!result?<Loading/>:
+      result.password?<CopyBlock text={result.password} label="复制密码"/>:<p>尚未保存密码。</p>}
+  </ActionForm>;
+}
+
+function reservationStatus(row:Row){
+  if(row.released_at)return '已释放';
+  const now=Date.now();
+  if(new Date(row.end_at).getTime()<=now)return '已到期 · 待核对释放';
+  return new Date(row.start_at).getTime()>now?'待开始':'预约有效';
+}
+
+function reservationWindow(row:Row){
+  return chineseDate(row.start_at,true)+' 至 '+chineseDate(row.end_at,true);
+}
+
+export function ResourcesPage({me}:{me:Identity}){
+  const data=useData('/resources',true,15000),tasks=useData<{items:Row[]}>('/tasks?limit=50');
+  const [modal,setModal]=useState<{kind:string;row?:Row}|null>(null);
+  const canManage=['owner','admin'].includes(me.member.role);
+  const [view,setView]=useState<'nodes'|'reservations'|'observations'>('nodes');
+  const [pages,setPages]=useState<string[]>([]);
+  const history=useData<{reservations:Row[];next_cursor:string|null}>(
+    '/reservations'+(pages.length?'?before='+pages.at(-1):''),view==='reservations',15000);
+  const nextReservationPage=history.data?.next_cursor;
+  const bookings=new Map<string,Row[]>();
+  for(const row of data.data?.reservations||[]){
+    const existing=bookings.get(row.resource_id);
+    if(existing)existing.push(row);else bookings.set(row.resource_id,[row]);
+  }
+  return <><ReadingHeader controls={<div className="resource-tabs"><ReadingTabs label="计算资源视图"
+    tabs={ [['nodes','节点与卡'],['reservations','预约记录'],['observations','任务上报线索']] } value={view} onChange={setView}/></div>}
+    actions={canManage&&<button className="button primary" onClick={()=>setModal({kind:'create'})}>登记资源</button>}/>
+    <ErrorMessage error={data.error}/>
+    <div className="reading-scroll" key={view}>{data.isPending?<Loading/>:view==='nodes'?(
+      data.data?.resources.length?<div className="resource-grid">{data.data.resources.map((r:Row)=><article className="panel resource-card" key={r.id}>
+        <div className="resource-card-title"><h3>{r.label}</h3>
+          <span className="chip">{r.verification==='verified'?'已人工核对':'待核对'}</span>
+          {r.lease_status==='reclaimed'&&<Badge value="reclaimed"/>}
+        </div>
+        <p>{r.node} · 卡号 {r.cards.join('、')}</p><p className="muted">{r.tags.join(' · ')||'无标签'} {r.checked_at&&' · 核对于 '+chineseDate(r.checked_at,true)}</p>
+        {(r.customer||r.lease_expires_at)&&<p className="muted">{[r.customer&&'归属客户 '+r.customer,
+          r.lease_expires_at&&'租赁到期 '+chineseDate(r.lease_expires_at,true)].filter(Boolean).join(' · ')}</p>}
+        {canManage&&(r.ip_address||r.account_name)&&<p className="muted">{[r.ip_address&&'IP '+r.ip_address,
+          r.account_name&&'账户 '+r.account_name].filter(Boolean).join(' · ')}</p>}
+        {r.notes&&<p>{r.notes}</p>}
+        {bookings.get(r.id)?.map(booking=><div className="resource-reservation" key={booking.id}>
+          <strong>{booking.member_name}</strong> · 卡 {booking.cards.join('、')} · {reservationStatus(booking)}
+          <small className="sub">有效期 {reservationWindow(booking)}</small>
+        </div>)}
+        <div className="row-actions">
+          {me.member.role!=='viewer'&&r.lease_status!=='reclaimed'&&<button className="button small" onClick={()=>setModal({kind:'reserve',row:r})}>预约计算卡</button>}
+          {canManage&&<button className="button small" onClick={()=>setModal({kind:'edit',row:r})}>编辑资源</button>}
+          {canManage&&r.has_password&&<button className="button small" onClick={()=>setModal({kind:'credentials',row:r})}>查看密码</button>}
+        </div></article>)}</div>:<Panel><Empty title="暂无登记节点"/></Panel>
+      ):view==='reservations'?<Panel>
+        <ErrorMessage error={history.error}/>
+        {history.isPending?<Loading/>:history.data?.reservations.length?<div className="table-scroll"><table className="table">
+          <thead><tr><th>资源与卡号</th><th>预约人</th><th>有效期</th><th>状态</th><th>任务与操作</th></tr></thead>
+          <tbody>{history.data.reservations.map(r=><tr key={r.id}><td><strong>{r.resource_label}</strong><small className="sub">卡 {r.cards.join('、')}</small></td>
+            <td>{r.member_name}</td><td>{reservationWindow(r)}</td><td>{reservationStatus(r)}
+              {r.released_at&&<small className="sub">{chineseDate(r.released_at,true)}</small>}</td>
+            <td><div className="row-actions">
+              {r.task_id&&<Link to={'/tasks/'+r.task_id}>关联任务</Link>}
+              {r.task_id&&!r.released_at&&r.member_id===me.member.id&&me.member.role!=='viewer'&&
+                <button className="button small" onClick={()=>setModal({kind:'release',row:r})}>确认释放</button>}
+            </div></td></tr>)}</tbody></table></div>:!history.error&&<Empty title="暂无预约记录"/>}
+        <ReadingPager previous={pages.length?()=>setPages(pages.slice(0,-1)):undefined}
+          next={nextReservationPage?()=>setPages([...pages,nextReservationPage]):undefined}/>
+      </Panel>:<Panel>
+      {data.data?.observations.length?data.data.observations.map((r:Row)=>{
+        const existing=data.data.resources.find((resource:Row)=>resource.node.toLowerCase()===r.node.toLowerCase());
+        return <article className="summary" key={r.id}><strong>{r.node}</strong><small className="sub">{r.member_name} · {chineseDate(r.created_at,true)}</small>
+          <p>{[r.card_ids?.join('、'),r.devices].filter(Boolean).join(' · ')||'暂未上报卡号'}</p>
+          <div className="row-actions"><Link to={'/tasks/'+r.task_id+'?tab=progress'}>{r.task_title}</Link>
+            {canManage&&<button className="button small" onClick={()=>setModal(existing?{kind:'edit',row:existing}:{kind:'create',row:{node:r.node,cards:r.card_ids||[]}})}>
+              {existing?'核对已登记资源':'核对并登记'}</button>}</div>
+        </article>;
+      }):<Empty title="暂无资源线索" description="员工在授权检查点中填写目标机和卡位后，这里会显示可核对的线索。"/>}
+    </Panel>}</div>
+    {modal?.kind==='credentials'&&modal.row&&<ResourcePassword resource={modal.row} close={()=>setModal(null)}/>}
+    {(modal?.kind==='create'||modal?.kind==='edit')&&<ActionForm title={modal.kind==='edit'?'编辑计算资源':'登记计算资源'} close={()=>setModal(null)} wide
+      action={(v,key)=>{
+        const lease=val(v,'lease_expires_at'),password=val(v,'password'),clear=v.clear_password==='on';
+        if(clear&&password)throw new Error('请在清除密码和设置新密码之间选择一项。');
+        const fields={label:val(v,'label'),node:val(v,'node'),cards:parts(val(v,'cards')),tags:parts(val(v,'tags')),verified:v.verified==='on',
+          ip_address:val(v,'ip_address').trim()||null,account_name:val(v,'account_name').trim()||null,
+          customer:val(v,'customer').trim()||null,notes:val(v,'notes').trim()||null,
+          lease_expires_at:lease?new Date(lease).toISOString():null,password:clear?null:password||undefined};
+        return modal.kind==='edit'?write('/resources/'+modal.row?.id,{...fields,expected_version:modal.row?.version},'PATCH',key):write('/resources',fields,'POST',key);
+      }}>
+      <div className="form-grid">
+        <Field label="资源名称"><input name="label" required maxLength={120} defaultValue={modal.row?.label||modal.row?.node||''}/></Field>
+        <Field label="节点标识"><input name="node" required maxLength={160} defaultValue={modal.row?.node||''}/></Field>
+        <Field label="IP 地址"><input name="ip_address" maxLength={45} spellCheck={false} defaultValue={modal.row?.ip_address||''}/></Field>
+        <Field label="账户"><input name="account_name" autoComplete="off" maxLength={128} defaultValue={modal.row?.account_name||''}/></Field>
+        <Field label="密码" hint={modal.row?.has_password?'留空保留原密码，仅管理员可查看。':'仅管理员可查看。'}>
+          <input name="password" type="password" autoComplete="new-password" maxLength={1024}/></Field>
+        <Field label="归属客户"><input name="customer" maxLength={160} defaultValue={modal.row?.customer||''}/></Field>
+        <Field label="租赁到期时间（本机时区）"><input name="lease_expires_at" type="datetime-local" step="1" defaultValue={localLeaseTime(modal.row?.lease_expires_at)}/></Field>
+        <Field label="卡号（逗号分隔）"><input name="cards" required defaultValue={modal.row?.cards?.join(',')||''}/></Field>
+      </div>
+      {modal.row?.has_password&&<label className="checkline"><input type="checkbox" name="clear_password"/>清除已保存密码</label>}
+      <Field label="标签（逗号分隔）"><input name="tags" defaultValue={modal.row?.tags?.join(',')||''}/></Field>
+      <Field label="备注"><textarea name="notes" rows={3} maxLength={2000} defaultValue={modal.row?.notes||''}/></Field>
+      <label className="checkline"><input type="checkbox" name="verified" defaultChecked={modal.row?.verification==='verified'}/>已人工核对节点和卡号</label>
+    </ActionForm>}
+    {modal?.kind==='reserve'&&<ActionForm title={'预约 '+modal.row?.label} close={()=>setModal(null)} action={(v,key)=>write('/reservations',{
+      resource_id:modal.row?.id,task_id:val(v,'task_id'),cards:parts(val(v,'cards')),
+      start_at:new Date(val(v,'start_at')).toISOString(),end_at:new Date(val(v,'end_at')).toISOString()},'POST',key)}>
+      <Field label="卡号（逗号分隔）"><input name="cards" defaultValue={modal.row?.cards.join(',')} required/></Field>
+      <Field label="关联任务"><select name="task_id" required><option value="">选择任务</option>{tasks.data?.items.map(t=><option key={t.id} value={t.id}>{t.title}</option>)}</select></Field>
+      <Field label="开始时间"><input name="start_at" type="datetime-local" required/></Field><Field label="结束时间"><input name="end_at" type="datetime-local" required/></Field>
+    </ActionForm>}
+    {modal?.kind==='release'&&<ActionForm title="核对并释放预约" close={()=>setModal(null)} action={(v,key)=>write('/reservations/'+modal.row?.id+'/release',{evidence:val(v,'evidence')},'POST',key)}>
+      <Field label="人工核对的实际状态与证据"><textarea name="evidence" rows={4} required/></Field></ActionForm>}
+  </>;
+}
+
+function MemberMcpTokens({member,close,onIssue}:{member:Row;close:()=>void;onIssue:(credential:Row)=>void}){
+  const url='/members/'+member.id+'/mcp-tokens';
+  const records=useData<{tokens:Row[]}>(url);
+  const [error,setError]=useState<unknown>(null);
+  const [revoking,setRevoking]=useState<string|null>(null);
+  const [deleting,setDeleting]=useState<Row|null>(null);
+  return <><ActionForm title={member.name+' 的 MCP 令牌'} close={close} label="签发地址" wide
+    action={async v=>onIssue(await api(url,'POST',{label:val(v,'label'),days:Number(val(v,'days'))}))}>
+    <ErrorMessage error={error||records.error}/>
+    {records.isPending?<Loading/>:Boolean(records.data?.tokens.length)&&<div className="table-scroll"><table className="table">
+      <thead><tr><th>标签</th><th>到期时间</th><th>操作</th></tr></thead>
+      <tbody>{records.data?.tokens.map(t=><Fragment key={t.id}><tr><td>{t.label}</td><td>{chineseDate(t.expires_at,true)}</td>
+        <td><div className="row-actions"><Link className="button small" to={'/logs/mcp?token_id='+t.id}>接入日志</Link>
+          {t.revoked_at?<><Badge value="revoked"/><button type="button" className="button small danger" onClick={()=>setDeleting(t)}>删除</button></>:<button type="button" className="button small danger" disabled={revoking!==null}
+          onClick={async()=>{setError(null);setRevoking(t.id);try{await api(url+'/'+t.id+'/revoke','POST',{});await records.refetch();}
+            catch(e){setError(e);}finally{setRevoking(null);}}}>撤销</button>}</div></td></tr>
+      </Fragment>)}</tbody>
+    </table></div>}
+    <Field label="设备或用途标签"><input name="label" required maxLength={80} placeholder="例如 办公电脑 Codex"/></Field>
+    <TokenValidityField/>
+  </ActionForm>{deleting&&<TokenDeleteDialog token={deleting} path={url} close={()=>setDeleting(null)}/>}</>;
+}
+function MemberSettingsForm({member,canSetAdmin,canSendMail,close,onSaved}:{
+  member:Row;canSetAdmin:boolean;canSendMail:boolean;close:()=>void;onSaved:(result:Row)=>void;
+}){
+  const [mode,setMode]=useState('keep'),[email,setEmail]=useState(member.email??''),[send,setSend]=useState(false);
+  const canEmail=canSendMail&&member.active&&Boolean(email.trim());
+  return <ActionForm title={'编辑成员 · '+member.name} close={close} label={mode==='random'&&canEmail&&send?'保存并发送密码':'保存账号设置'}
+    action={async values=>{
+      const next=val(values,'next');
+      if(mode==='manual'&&next!==val(values,'repeat'))throw new Error('两次输入的新密码不同');
+      const result=await api('/members/'+member.id+'/settings','PATCH',{
+        role:val(values,'role'),email:email.trim()||null,
+        password:mode==='random'?{kind:'random',send_email:canEmail&&send}:mode==='manual'?{kind:'manual',next}:undefined,
+      });
+      onSaved(result);
+    }}>
+    <Field label="组织角色"><select name="role" defaultValue={member.role}>
+      <option value="member">成员</option><option value="viewer">查看者</option>{canSetAdmin&&<option value="admin">管理员</option>}
+    </select></Field>
+    <Field label="成员邮箱"><input name="email" type="email" value={email} maxLength={150} onChange={event=>{setEmail(event.target.value);setSend(false);}}/></Field>
+    <Field label="密码设置"><select value={mode} onChange={event=>{setMode(event.target.value);setSend(false);}}>
+      <option value="keep">保留现有密码</option><option value="manual">手动设置新密码</option><option value="random">生成随机密码</option>
+    </select></Field>
+    {mode==='manual'&&<>
+      <Field label="新密码" hint={passwordMinLabel}><input type="password" name="next" autoComplete="new-password" {...passwordBounds} required/></Field>
+      <Field label="再次输入新密码"><input type="password" name="repeat" autoComplete="new-password" {...passwordBounds} required/></Field>
+    </>}
+    {mode==='random'&&<>
+      <label className="checkline"><input type="checkbox" checked={canEmail&&send} disabled={!canEmail}
+        onChange={event=>setSend(event.target.checked)}/>将随机密码发送至成员邮箱</label>
+      <p className="muted">{!canSendMail?'管理员发件服务尚未配置。':!member.active?'恢复成员账号后可发送邮件。':!email.trim()?'填写成员邮箱后可发送邮件。':
+        send?'发件服务器接受后，成员可用新密码登录。':'保存后可在本页复制一次生成的密码。'}</p>
+    </>}
+    {mode!=='keep'&&<p className="muted">重置密码会使该成员的现有网页会话退出。</p>}
+  </ActionForm>;
+}
+
+export function MembersPage({me}:{me:Identity}){
+  const system=useData('/system',true,30000),groups=useData('/groups');const cache=useQueryClient();
+  const model=system.data?.knowledge_model;
+  const [modal,setModal]=useState<{kind:string;row?:Row}|null>(null),[error,setError]=useState<unknown>(null);
+  const [credential,setCredential]=useState<Row|null>(null);
+  const [savedSettings,setSavedSettings]=useState<Row|null>(null);
+  const ops=async(id:string,active:boolean)=>{
+    try{await api('/members/'+id,'PATCH',{active});await cache.invalidateQueries({queryKey:['hub']});}catch(e){setError(e);}
+  };
+  return <><ReadingHeader description="管理组织身份、项目授权群组与服务器作业。"
+    actions={<button className="button primary" onClick={()=>setModal({kind:'member'})}>添加成员</button>}/>
+    <ErrorMessage error={error||system.error||groups.error}/>
+    {savedSettings&&<Panel title={savedSettings.email_sent?'密码邮件已发送':'账号设置已保存'}
+      aside={<button className="button small" onClick={()=>setSavedSettings(null)}>关闭提示</button>}>
+      <p role="status">{savedSettings.email_sent?'收件邮箱 '+savedSettings.member.email:'成员 '+savedSettings.member.name}</p>
+      {savedSettings.generated_password&&<CopyBlock text={savedSettings.generated_password} label="复制随机密码"/>}
+    </Panel>}
+    <div className="two-panels">
+      <Panel title="成员">
+        <div className="table-scroll"><table className="table"><thead><tr><th>姓名和账号</th><th>组织角色</th><th>状态</th><th>管理</th></tr></thead>
+          <tbody>{system.data?.members.map((m:Row)=><tr key={m.id}><td><strong>{m.name}</strong><small className="sub">{m.id}</small></td><td>{m.role}</td>
+            <td><Badge value={m.active?'active':'stopped'}/></td><td>{m.id===me.member.id?
+              <button className="button small" onClick={()=>setModal({kind:'password'})}>修改密码</button>:
+              m.role!=='owner'&&(m.role!=='admin'||me.member.role==='owner')&&
+              <div className="row-actions"><button className="button small" onClick={()=>{setSavedSettings(null);setModal({kind:'settings',row:m});}}>编辑成员</button>
+                {m.active&&<button className="button small" onClick={()=>setModal({kind:'mcp',row:m})}>MCP 令牌</button>}
+                <button className="button small" onClick={()=>void ops(m.id,!m.active)}>{m.active?'停用':'恢复使用'}</button>
+                <button className="button small danger" onClick={()=>setModal({kind:'delete',row:m})}>删除</button></div>}</td></tr>)}</tbody></table></div>
+      </Panel>
+      <Panel title="群组" aside={<button className="button small" onClick={()=>setModal({kind:'group'})}>新建群组</button>}>
+        {groups.data?.groups.map((g:Row)=><article className="summary" key={g.id}><strong>{g.name}</strong><p className="muted">{g.all_members?'当前全部有效成员':g.members.join('、')||'暂无成员'}</p>
+          {!g.all_members&&<button className="button small" onClick={()=>setModal({kind:'group',row:g})}>编辑群组</button>}</article>)}
+      </Panel>
+    </div>
+    <Panel title="后台状态" aside={<Link className="button small" to="/audit">查看审计</Link>}>
+      <div className="facts stacked"><span>Hindsight <Badge value={system.data?.hindsight?.state||'unknown'}/></span>
+        <span>通知邮件 <Badge value={system.data?.mail||'unknown'}/></span>
+        <span>成员密码邮件 <Badge value={system.data?system.data.member_password_mail?'available':'not_configured':'unknown'}/></span>
+        <span>存储 <strong>PostgreSQL · 产物卷</strong></span></div>
+      <section className="summary" aria-label="知识大模型">
+        <div className="row-actions"><strong>知识大模型</strong><Badge value={model?.state||'unknown'}/></div>
+        {model&&<>
+          <p className="muted">{model.agent}{model.provider?' · '+model.provider.replace(/^custom:/,''):''}{model.model?' · '+model.model:''}</p>
+          {model.fallbacks?.length>0&&<p className="muted">备用顺序 · {model.fallbacks.map((entry:Row)=>entry.model).join(' → ')}</p>}
+          {model.recent?.length>0?<div className="table-scroll"><table className="table">
+            <thead><tr><th>最近整理</th><th>实际模型</th><th>结果</th><th>耗时</th><th>输入 / 输出 token</th><th>完成时间</th></tr></thead>
+            <tbody>{model.recent.map((item:Row)=><tr key={item.kind}>
+              <td>{item.kind==='report'?'日报':'知识'}</td><td>{item.run.model||'—'}{item.run.fallback?' · 备用':''}</td>
+              <td title={item.error||undefined}>{item.state==='done'?'完成':item.state==='failed'?'失败':'已跳过'}</td>
+              <td>{Number.isFinite(item.run.latency_ms)?(item.run.latency_ms/1000).toFixed(1)+' 秒':'—'}</td>
+              <td>{item.run.input_tokens??'—'} / {item.run.output_tokens??'—'}</td><td>{chineseDate(item.finished_at,true)}</td>
+            </tr>)}</tbody>
+          </table></div>:<p className="muted">暂无 Hermes 整理记录。</p>}
+        </>}
+      </section>
+      {system.data?.jobs.length?<div className="chip-list">{system.data.jobs.map((j:Row)=><span className="chip" key={j.kind+j.state}>{pretty(j.kind)} · {pretty(j.state)} · {j.count}</span>)}</div>:<p className="muted">后台暂未收到作业。</p>}
+    </Panel>
+    {modal?.kind==='member'&&<ActionForm title="添加组织成员" close={()=>setModal(null)} label="创建账户" action={(v)=>api('/members','POST',{
+      id:val(v,'id'),name:val(v,'name'),email:val(v,'email')||undefined,role:val(v,'role'),password:val(v,'password')})}>
+      <Field label="账号 ID"><input name="id" required pattern={String.raw`[a-z][a-z0-9\-]{0,31}`} placeholder="小写字母开头"/></Field><Field label="姓名"><input name="name" required maxLength={30}/></Field>
+      <Field label="角色"><select name="role"><option value="member">成员</option><option value="viewer">查看者</option>{me.member.role==='owner'&&<option value="admin">管理员</option>}</select></Field>
+      <Field label="邮件（选填）"><input name="email" type="email"/></Field><Field label="组织登录密码" hint={passwordMinLabel}><input name="password" type="password" {...passwordBounds} required autoComplete="new-password"/></Field>
+    </ActionForm>}
+    {modal?.kind==='mcp'&&modal.row&&<MemberMcpTokens member={modal.row} close={()=>setModal(null)} onIssue={setCredential}/>}
+    {credential&&!modal&&<SavedCredential credential={credential} close={()=>setCredential(null)}/>}
+    {modal?.kind==='password'&&<PasswordForm close={()=>setModal(null)}/>}
+    {modal?.kind==='delete'&&modal.row&&<ActionForm title={'删除 '+modal.row.name} close={()=>setModal(null)} label="确认删除"
+      action={()=>api('/members/'+modal.row?.id,'DELETE')}>
+      <p>账号 <strong>{modal.row.id}</strong> 将从成员列表移除，登录会话和令牌随即失效。已有任务和审计记录会保留。</p>
+    </ActionForm>}
+    {modal?.kind==='settings'&&modal.row&&<MemberSettingsForm member={modal.row} canSetAdmin={me.member.role==='owner'}
+      canSendMail={system.data?.member_password_mail===true} close={()=>setModal(null)} onSaved={setSavedSettings}/>}
+    {modal?.kind==='group'&&<ActionForm title={modal.row?'编辑群组':'新建组织群组'} close={()=>setModal(null)}
+      action={(v,key)=>write('/groups',{group_id:modal.row?.id,name:val(v,'name'),members:parts(val(v,'members'))},'POST',key)}>
+      <Field label="名称"><input name="name" defaultValue={modal.row?.name} required/></Field>
+      <Field label="成员账号（逗号分隔）"><textarea name="members" defaultValue={modal.row?.members.join(', ')} rows={4}/></Field>
+    </ActionForm>}
+  </>;
+}
+export function NotificationsPage(){
+  const data=useData('/notifications'),cache=useQueryClient();
+  const [error,setError]=useState<unknown>(null);
+  async function mark(id:string){
+    setError(null);
+    try{await api('/notifications/'+id+'/read','POST',{});await cache.invalidateQueries({queryKey:['hub','/notifications']});}
+    catch(error){setError(error);}
+  }
+  return <><ReadingHeader description="任务提醒和知识、日报生成结果"/>
+    <div className="reading-scroll"><Panel title="我的通知"><ErrorMessage error={data.error||error}/>
+      {data.data?.notifications.length?data.data.notifications.map((item:Row)=><article className="summary notification" key={item.id}>
+        {item.kind==='daily_generation'?<div>
+          <Link to={(item.target==='report'?'/reports':'/knowledge')+(item.item_id?'?item='+item.item_id:'')}>
+            <strong>{item.title}</strong></Link>
+          <small className="sub">{item.day} · {chineseDate(item.created_at,true)}</small>
+          {item.message&&<p className="muted">{item.message}</p>}
+        </div>:<div><Badge value={item.kind}/><Link to={'/tasks/'+item.task_id}><strong>{item.title}</strong></Link>
+          <small className="sub">{chineseDate(item.created_at)} · {pretty(item.mail_state)}</small></div>}
+        {!item.read_at&&<button className="button small" onClick={()=>void mark(item.id)}>标为已读</button>}
+      </article>):!data.isPending&&<Empty title="暂无站内通知"/>}
+    </Panel></div></>;
+}
+export function AuditPage(){
+  const [page,setPage]=useState(1),[limit,setLimit]=useState(defaultLogPageSize);
+  const data=useData<{events:Row[];pagination:LogPagination}>('/audit-events?'+new URLSearchParams({page:String(page),limit:String(limit)}));
+  const events=data.data?.events||[];
+  return <><ReadingHeader controls={<div className="filters"><LogPageSize value={limit} onChange={size=>{setLimit(size);setPage(1);}}/></div>}
+    actions={<><LogRefresh busy={data.isFetching} onRefresh={()=>void data.refetch()}/>
+      <LogPager pagination={data.data?.pagination} busy={data.isFetching} onPage={setPage}/></>}/>
+    <ErrorMessage error={data.error}/>
+    <div className="reading-table log-results" key={page+':'+limit}><Panel>
+      {data.isPending?<Loading/>:!data.error&&(events.length?
+        <div className="table-scroll" aria-label="操作审计记录" tabIndex={0}>
+          <table className="table"><thead><tr><th>时间</th><th>操作者</th><th>操作</th><th>结果</th></tr></thead>
+            <tbody>{events.map(row=><tr key={row.id}><td>{chineseDate(row.created_at,true)}</td><td>{row.actor||'—'}</td>
+              <td><code>{row.action}</code></td><td>{row.result}</td></tr>)}</tbody></table>
+        </div>:<Empty title="暂无审计记录"/>)}
+    </Panel></div></>;
+}

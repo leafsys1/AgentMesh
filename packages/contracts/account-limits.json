@@ -1,0 +1,6 @@
+{
+  "passwordMinLength": 7,
+  "passwordMaxLength": 128,
+  "tokenDefaultDays": 10000,
+  "tokenMaxDays": 10000
+}

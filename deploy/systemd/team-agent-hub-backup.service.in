@@ -1,0 +1,10 @@
+[Unit]
+Description=Team Agent Hub database and artifact backup
+After=team-agent-hub-postgres.service
+Requires=team-agent-hub-postgres.service
+
+[Service]
+Type=oneshot
+UMask=0077
+WorkingDirectory=@ROOT@
+ExecStart=/bin/bash @ROOT@/current/deploy/backup.sh @ROOT@ prod
