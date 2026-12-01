@@ -9,7 +9,6 @@ import { ActionForm, Badge, Empty, ErrorMessage, Field, Icon, Link, Loading, Mem
   api, chineseDate, copy, parts, pretty, today, uid, useData, useRoute, val, write, type Identity, type Row } from './core';
 import {ArtifactTable} from './tasks';
 import {Preview} from './artifact-preview';
-import {PublicationAudience} from './publication-audience';
 import {defaultLogPageSize,LogPager,LogPageSize,LogRefresh,ReadingHeader,ReadingPager,ReadingTabs,ReaderSplit,type LogPagination} from './reading-workspace';
 
 const passwordBounds={minLength:accountLimits.passwordMinLength,maxLength:accountLimits.passwordMaxLength};
@@ -134,8 +133,8 @@ export function AccessPage(){
           <dt>记忆后端</dt><dd><Badge value={caps.data?.memory?.state||'unknown'}/></dd><dt>授权方式</dt><dd>个人组织访问令牌</dd></dl>
         <p className="muted">工作台通过独立的员工令牌确认身份，按任务及共享授权筛选可召回的资料。获准写入的工作摘要在 Hindsight 中按知识条目分库。</p>
         <button className="button" onClick={()=>void caps.refetch()}>刷新平台能力</button>
-        <p className="muted">已接入 MCP 的员工可以复用现有令牌，补装会话续传或排查工具不可见。</p>
-        <button type="button" className="button" onClick={()=>setResumePrompt(true)}>会话续传适配提示词</button>
+        <p className="muted">已接入的员工可复用现有令牌，原位升级或补装会话续传适配。</p>
+        <button type="button" className="button" onClick={()=>setResumePrompt(true)}>升级或补装续传适配</button>
       </Panel>
     </div>
     <Panel title="我的组织令牌">
@@ -159,9 +158,9 @@ export function AccessPage(){
       <label className="checkline"><input type="checkbox" name="pair" defaultChecked/>一并签发{scope==='mcp'?'工作记忆召回令牌':' MCP 令牌'}，复制一份提示词完成首次接入</label>
       <TokenValidityField/>
     </ActionForm>}
-    {resumePrompt&&<ActionForm title="会话续传适配提示词" close={()=>setResumePrompt(false)} label="完成" action={async()=>{}} wide>
-      <p>将提示词发给已经接入团队 MCP 的 Agent，完成配置和新会话验收。</p>
-      <CopyBlock text={onboardingPrompt({mcpUrl:mcp,existingMcp:true})} label="复制提示词"/>
+    {resumePrompt&&<ActionForm title="升级或补装续传适配" close={()=>setResumePrompt(false)} label="完成" action={async()=>{}} wide>
+      <p>把提示词交给原来接入团队 MCP 的 Agent。升级沿用现有令牌、配置、会话关联和本机补报队列。</p>
+      <CopyBlock text={onboardingPrompt({mcpUrl:mcp,existingMcp:true})} label="复制升级提示词"/>
     </ActionForm>}
     {credential&&!modal&&<SavedCredential credential={credential} close={()=>setCredential(null)}/>}
     {deleting&&<TokenDeleteDialog token={deleting} path="/tokens" close={()=>setDeleting(null)}/>}
@@ -254,9 +253,9 @@ function SharedKnowledgeItems({id}:{id:string}){
 }
 
 export function KnowledgePage({me}:{me:Identity}){
-  const [query,setQuery]=useState(''),[value,setValue]=useState(''),[scope,setScope]=useState('authorized'),
-    [modal,setModal]=useState(false),[selected,setSelected]=useState<string[]>([]),[error,setError]=useState<unknown>(null),[draft,setDraft]=useState('');
-  const [tab,setTab]=useState<'knowledge'|'collections'>('knowledge'),[current,setCurrent]=useState('');
+  const [query,setQuery]=useState(''),[value,setValue]=useState(''),
+    [error,setError]=useState<unknown>(null),[draft,setDraft]=useState('');
+  const [tab,setTab]=useState<'knowledge'|'drafts'|'collections'>('knowledge'),[current,setCurrent]=useState('');
   const [history,setHistory]=useState<string[]>([]),[folder,setFolder]=useState('root');
   const [creatingFolder,setCreatingFolder]=useState(false),[moving,setMoving]=useState<Row|null>(null);
   const [deletingFolder,setDeletingFolder]=useState<Folder|null>(null);
@@ -265,23 +264,28 @@ export function KnowledgePage({me}:{me:Identity}){
   const directories=useData<{folders:Folder[]}>('/knowledge/folders');
   const folders=directories.data?.folders||[];
   const before=history.at(-1);
-  const filter=new URLSearchParams({scope_selector:scope,folder,...(before?{before}:{})});
-  const list=useData<{items:Row[];next_cursor:string|null;hindsight:Row}>('/knowledge?'+filter,!value);
-  const search=useData<{items:Row[];documents:Row[];hindsight:Row}>('/knowledge/search?q='+encodeURIComponent(value)+'&scope_selector='+scope,Boolean(value));
-  const sets=useData('/sharing-collections'),body=value?search:list,cache=useQueryClient();
+  const library=tab==='knowledge',reading=tab!=='collections',searching=library&&Boolean(value);
+  const scope=library?'library':'drafts';
+  const filter=new URLSearchParams({scope_selector:scope,...(library?{folder}:{}),...(before?{before}:{})});
+  const list=useData<{items:Row[];next_cursor:string|null;hindsight:Row}>('/knowledge?'+filter,reading&&!searching);
+  const search=useData<{items:Row[];hindsight:Row}>('/knowledge/search?q='+encodeURIComponent(value)+'&scope_selector=library',searching);
+  const sets=useData('/sharing-collections',!reading),body=searching?search:list,cache=useQueryClient();
   const {runs}=useDailyRuns('knowledge'),serverDate=useData('/daily-date');
   const [creating,setCreating]=useState(false),[publishing,setPublishing]=useState<Row|null>(null);
   const route=useRoute(),linked=new URLSearchParams(route.split('?')[1]).get('item')||'';
   const [linkedItem,setLinkedItem]=useState(linked);
-  const focused=linkedItem||(value&&!current?search.data?.items[0]?.id:'')||'';
+  const focused=linkedItem||(searching&&!current?search.data?.items[0]?.id:'')||'';
   const detail=useData('/knowledge/'+focused,Boolean(focused));
   useEffect(()=>{
     setLinkedItem(linked);
     if(linked){setTab('knowledge');setValue('');setQuery('');setCurrent(linked);setHistory([]);}
   },[linked]);
   useEffect(()=>{
-    if(linked&&detail.data?.id===linked)setFolder(detail.data.folder_id||'root');
-  },[linked,detail.data?.id,detail.data?.folder_id]);
+    if(linked&&detail.data?.id===linked){
+      setFolder(detail.data.folder_id||'root');
+      if(['draft','in_review'].includes(detail.data.state)&&detail.data.member_id===me.member.id)setTab('drafts');
+    }
+  },[linked,detail.data?.id,detail.data?.folder_id,detail.data?.state,detail.data?.member_id,me.member.id]);
   const action=async(path:string)=>{
     setError(null);
     try{await write(path,{});await cache.invalidateQueries({queryKey:['hub']});}catch(error){setError(error);}
@@ -304,18 +308,16 @@ export function KnowledgePage({me}:{me:Identity}){
   const selectItem=(id:string,path=folder)=>{
     if(path!==folder){setFolder(path);setHistory([]);}
     setCurrent(id);
-    setLinkedItem(!value||listed.some(item=>item.id===id)?id:'');
+    setLinkedItem(id);
   };
-  const next=!value?list.data?.next_cursor:null;
+  const next=!searching?list.data?.next_cursor:null;
   const listed=body.data?.items||[];
   const entries=[
     ...listed.map(row=>({id:row.id,title:row.title,
       meta:[row.authored_on||row.compiled_on||chineseDate(row.created_at,true),row.author_name,pretty(row.state)].filter(Boolean).join(' · ')})),
-    ...(value?search.data?.documents||[]:[]).map(row=>({id:row.id,title:row.title,meta:'产物 · '+chineseDate(row.created_at,true)})),
   ];
-  const active=current||(value?entries[0]?.id:undefined);
+  const active=current||(searching?entries[0]?.id:undefined);
   const row=!detail.error&&detail.data?.id===active?detail.data:undefined;
-  const document=value?search.data?.documents.find(item=>item.id===active):undefined;
   const details=row&&[
     row.author_name,row.authored_on||row.compiled_on||chineseDate(row.created_at,true),
     row.group_name||(row.authored_on&&row.state==='draft'?'本人草稿':null),
@@ -326,70 +328,62 @@ export function KnowledgePage({me}:{me:Identity}){
     <ReadingHeader description="Wiki 与工作摘要"
       controls={<div className="knowledge-controls">
         {tab==='knowledge'&&<form className="filters" onSubmit={e=>{e.preventDefault();reset();setValue(query.trim());}}>
-          <label className="search"><Icon name="search"/><input aria-label="知识关键词" placeholder="搜索知识或产物" value={query} onChange={e=>setQuery(e.target.value)}/></label>
-          <select aria-label="知识范围" value={scope} onChange={e=>{reset();setScope(e.target.value);}}><option value="authorized">全部授权知识</option><option value="manual">手工新建</option><option value="project">项目知识</option></select>
+          <label className="search"><Icon name="search"/><input aria-label="知识关键词" placeholder="搜索已发布知识" value={query} onChange={e=>setQuery(e.target.value)}/></label>
           <button className="button">搜索</button>
           {value&&<button type="button" className="button" onClick={()=>{reset();setValue('');setQuery('');}}>清除搜索</button>}
         </form>}
-        <ReadingTabs label="知识视图" tabs={ [['knowledge','近期知识'],['collections','我的共享']] } value={tab} onChange={setTab}/>
-        {selected.length>0&&<button className="button small" onClick={()=>setModal(true)}>分享所选条目（{selected.length}）</button>}
+        <ReadingTabs label="知识视图" tabs={ [['knowledge','组织知识'],['drafts','待发布草稿'],['collections','共享记录']] } value={tab}
+          onChange={view=>{setTab(view);reset();setValue('');setQuery('');}}/>
       </div>}
       actions={<><Badge value={body.data?.hindsight?.state||'unknown'}/>
         {me.member.role!=='viewer'&&<button type="button" className="button primary" onClick={()=>setCreating(true)}>新建知识</button>}</>}/>
-    <ErrorMessage error={error||(tab==='knowledge'?detail.error||body.error||directories.error:sets.error)}/>
-    {tab==='knowledge'?<ReaderSplit key={value+'|'+scope}
-      label={value?'搜索结果':'知识目录'} entries={entries} active={active||(!value?folder+'|'+(before||''):undefined)} onSelect={selectItem}
-      directoryContent={!value&&<KnowledgeTree folders={folders} folder={folder} scope={scope} current={current}
-        entries={listed} memberId={me.member.role==='viewer'?'':me.member.id} selectFolder={selectFolder} selectItem={selectItem}
-        onMove={moveFolder} onMoveFile={moveFile} movePending={movePending}/>}
-      directoryAction={!value&&(folder!=='root'||current||me.member.role!=='viewer')?<div className="row-actions">
+    <ErrorMessage error={error||(reading?detail.error||body.error||directories.error:sets.error)}/>
+    {reading?<ReaderSplit key={value+'|'+scope}
+      label={searching?'搜索结果':library?'知识目录':'待发布草稿'} entries={entries}
+      active={active||(library&&!searching?folder+'|'+(before||''):undefined)} onSelect={selectItem}
+      directoryContent={library&&!searching?<KnowledgeTree folders={folders} folder={folder} scope={scope} current={current}
+        entries={listed} selectFolder={selectFolder} selectItem={selectItem}
+        onMove={moveFolder} onMoveFile={moveFile} movePending={movePending}/>:undefined}
+      directoryAction={library&&!searching&&(folder!=='root'||current||me.member.role!=='viewer')?<div className="row-actions">
         {(folder!=='root'||current)&&<button type="button" className="button small icon-button"
           aria-label="返回目录首页" title="返回目录首页" onClick={()=>selectFolder('root')}><Icon name="home"/></button>}
         {me.member.role!=='viewer'&&<button type="button" className="button small icon-button"
           aria-label="新建目录" title="新建目录" onClick={()=>setCreatingFolder(true)}><Icon name="plus"/></button>}
       </div>:undefined}
-      emptyTitle="暂无匹配知识" footer={!value&&<ReadingPager
+      emptyTitle={library?'暂无匹配知识':'暂无待发布草稿'} footer={!searching&&<ReadingPager
         previous={history.length?()=>{setCurrent('');setLinkedItem('');setHistory(history.slice(0,-1));}:undefined}
         next={next?()=>{setCurrent('');setLinkedItem('');setHistory([...history,next]);}:undefined}/>}>
       {body.isPending||focused&&detail.isPending?<Loading/>:row?<KnowledgeReader key={row.id} row={row}
         header={<Badge value={row.state}/>} details={details} actions={<>
-        {row.member_id===me.member.id&&<label className="checkline"><input type="checkbox" aria-label="加入共享选择"
-          checked={selected.includes(row.id)} onChange={e=>setSelected(e.target.checked?[...selected,row.id]:selected.filter(v=>v!==row.id))}/>
-          <span>共享</span></label>}
-        {row.member_id===me.member.id&&me.member.role!=='viewer'&&<button className="button small icon-button" type="button"
+        {row.can_move&&<button className="button small icon-button" type="button"
           aria-label="移动目录" title="移动目录" onClick={()=>setMoving(row)}><Icon name="files"/></button>}
         {row.can_publish&&<button className="button small primary"
-          onClick={()=>row.publish_scope==='group'?setPublishing(row):void action('/knowledge/'+row.id+'/publish')}>发布</button>}
+          onClick={()=>row.publish_scope==='organization'?setPublishing(row):void action('/knowledge/'+row.id+'/publish')}>发布</button>}
       </>}
       footer={<div className="row-actions report-footer">
         {row.task_id&&<Link className="button small" to={'/tasks/'+row.task_id}>查看来源</Link>}
         {me.member.role!=='viewer'&&row.member_id===me.member.id&&row.state==='draft'&&row.kind!=='memory'&&!row.attachment&&
           <button className="button small" onClick={()=>setDraft(row.id)}>编辑草稿</button>}
         {row.member_id===me.member.id&&<button className="button small danger" onClick={()=>void action('/knowledge/'+row.id+'/withdraw')}>撤回</button>}
-      </div>}/>:document?<KnowledgeReader key={document.id} row={{...document,body:document.snippet}}
-        footer={<Link to={'/tasks/'+document.task_id}>查看来源</Link>}/>:
-        !value&&<FolderOverview folders={folders} folder={folder} items={listed} selectFolder={selectFolder} selectItem={selectItem}
+      </div>}/>:library&&!searching&&<FolderOverview folders={folders} folder={folder} items={listed} selectFolder={selectFolder} selectItem={selectItem}
           onRename={setRenamingFolder} onMove={setMovingFolder} onDelete={setDeletingFolder}/>}
-    </ReaderSplit>:<section className="panel reading-scroll reading-collection-list" aria-label="我的共享">
+    </ReaderSplit>:<section className="panel reading-scroll reading-collection-list" aria-label="共享记录">
       {sets.isPending?<Loading/>:sets.data?.collections.length?sets.data.collections.map((set:Row)=><article className="summary" key={set.id}><strong>{set.name}</strong>
         <p className="muted">{set.items.length} 条 · {set.revoked_at?'已撤回':set.member_id===me.member.id?'我发出的共享':'同事分享给我'}</p>
         {!set.revoked_at&&<SharedKnowledgeItems id={set.id}/>}
-        {set.member_id===me.member.id&&!set.revoked_at&&<button className="button small danger" onClick={()=>void action('/sharing-collections/'+set.id+'/revoke')}>撤回访问</button>}
-      </article>):<Empty title="暂无共享" description="选中自己的知识条目，就能授予指定同事访问。"/>}
+        {set.member_id===me.member.id&&!set.revoked_at&&<button className="button small danger" onClick={()=>void action('/sharing-collections/'+set.id+'/revoke')}>撤回集合共享</button>}
+      </article>):<Empty title="暂无共享记录"/>}
     </section>}
     {creating&&<NewKnowledgeForm serverDay={serverDate.data?.day} folders={folders} initialFolder={folder} close={()=>setCreating(false)}
-      onDraft={(id,path)=>{setTab('knowledge');setQuery('');setValue('');setScope('authorized');setHistory([]);setFolder(path);setLinkedItem(id);setCurrent(id);}}
+      onDraft={(id,path)=>{setTab('drafts');setQuery('');setValue('');setHistory([]);setFolder(path);setLinkedItem(id);setCurrent(id);}}
       onCompile={()=>void runs.refetch()}/>}
-    {modal&&<ActionForm title="共享所选知识条目" close={()=>setModal(false)} label="授予访问" action={async(v,key)=>{
-      await write('/sharing-collections',{name:val(v,'name'),items:selected,members:parts(val(v,'members'))},'POST',key);setSelected([]);
-    }}>
-      <Field label="集合名称"><input name="name" required/></Field><Field label="接收者账号（逗号分隔）"><input name="members" required/></Field>
-      <p className="muted">本次共享 {selected.length} 条知识及其上传附件。任务与任务产物继续按任务权限访问。</p>
-    </ActionForm>}
     {publishing&&<ActionForm title="发布知识" close={()=>setPublishing(null)} label="确认发布"
-      action={(v,key)=>write('/knowledge/'+publishing.id+'/publish',{group_id:val(v,'group_id'),confirm:true},'POST',key)}>
-      <p>发布《{publishing.title}》。所选受众可以查看正文、预览附件和下载原件。</p>
-      <PublicationAudience/>
+      action={async(_,key)=>{
+        await write('/knowledge/'+publishing.id+'/publish',{confirm:true},'POST',key);
+        reset();setFolder(publishing.folder_id||'root');setTab('knowledge');
+        setCurrent(publishing.id);setLinkedItem(publishing.id);
+      }}>
+      <p>发布《{publishing.title}》后，部门全员可以查看正文、预览附件和下载原件。</p>
     </ActionForm>}
     {creatingFolder&&<ActionForm title="新建目录" label="创建目录" close={()=>setCreatingFolder(false)}
       action={async(v,key)=>{
@@ -398,7 +392,7 @@ export function KnowledgePage({me}:{me:Identity}){
       }}>
       <FolderField folders={folders} initial={folder} name="parent_id" label="上级目录"/>
       <Field label="目录名称"><input name="name" required maxLength={80}/></Field>
-      <p className="muted">自建目录用于个人整理。共享和发布权限由知识条目决定。</p>
+      <p className="muted">新目录会出现在部门全员的知识目录中。</p>
     </ActionForm>}
     {renamingFolder&&<ActionForm title="重命名目录" close={()=>setRenamingFolder(null)}
       action={(v,key)=>write('/knowledge/folders/'+renamingFolder.id,{name:val(v,'name')},'PATCH',key)}>

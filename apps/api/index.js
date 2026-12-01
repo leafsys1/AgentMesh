@@ -1,3 +1,6 @@
+import * as agents from '../../packages/domain/agents.js';
+import { agentLoopbackIngress, mountAgentGateway } from './agent-gateway.js';
+import {excelContentPolicy} from '../../packages/knowledge/office-preview.js';
 import Fastify from 'fastify';
 import { z } from 'zod';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
@@ -9,6 +12,8 @@ import { fileURLToPath } from 'node:url';
 import { db, many, one, transaction } from '../../packages/database/index.js';
 import { account, id, text, tools } from '../../packages/contracts/index.js';
 import { githubCommit, githubRepository } from '../../packages/contracts/repositories.js';
+import { resultCreateSchema,resultEditSchema,resultLimits } from '../../packages/contracts/results.js';
+import * as results from '../../packages/domain/results.js';
 import accountLimits from '../../packages/contracts/account-limits.json' with {type:'json'};
 import { adminMailConfigured, browserActor, changePassword, createToken, deleteMember, deleteToken, login, orgAdmin, resetMemberPassword, revokeToken, setMember, sha, tokenActor, tokenMcpActivity, tokens, updateMemberSettings } from '../../packages/auth/index.js';
 import { invoke } from '../../packages/domain/service.js';
@@ -85,7 +90,8 @@ const timer=setInterval(()=>{for(const [key,value] of slots) if(value.until<Date
 timer.unref();
 
 function cookie(request) {
-  return new RegExp('(?:^|;\\s*)'+sessionCookie+'=([^;]+)').exec(request.headers.cookie||'')?.[1];
+  const name=agents.managedEnabled&&(secure(request)||browserPreview(request))?'__Host-'+sessionCookie:sessionCookie;
+  return new RegExp('(?:^|;\\s*)'+name+'=([^;]+)').exec(request.headers.cookie||'')?.[1];
 }
 function routeHost(request) {return String(request.headers.host||'').toLowerCase();}
 function peer(request) {return request.socket.remoteAddress||'';}
@@ -140,7 +146,8 @@ async function apiToken(request,scope,access) {
   return actor;
 }
 function setCookie(reply,request,value,maxAge) {
-  reply.header('set-cookie',sessionCookie+'='+value+'; Path=/; HttpOnly; SameSite=Strict; Max-Age='+maxAge+(secure(request)||browserPreview(request)?'; Secure':''));
+  const name=agents.managedEnabled&&(secure(request)||browserPreview(request))?'__Host-'+sessionCookie:sessionCookie;
+  reply.header('set-cookie',name+'='+value+'; Path=/; HttpOnly; SameSite=Strict; Max-Age='+maxAge+(secure(request)||browserPreview(request)?'; Secure':''));
 }
 async function operation(request,name,fn,schema,input=fromRequest(request)) {
   const actor=await browser(request);
@@ -166,6 +173,7 @@ function mountCalls(entries) {
     app.route({method,url:'/api/v1'+url,handler:request=>call(request,tool,adjust?adjust(request):fromRequest(request))});
   }
 }
+mountAgentGateway(app,{routeHost,sameServer,secure,loopback});
 app.addHook('onRequest',(req,reply,done)=>{
   reply.header('x-content-type-options','nosniff');
   reply.header('referrer-policy','no-referrer');
@@ -258,6 +266,24 @@ app.post('/v1/default/banks/:scope/memories/recall',async request=>{
     document_id:row.id,metadata:{source:'team-agent-hub',author:row.member_id,task_id:row.task_id,task_number:row.task_number,checkpoint_id:row.checkpoint_id,source_refs:row.source_refs}})),
     hindsight:result.hindsight};
 });
+
+const agentName=text(80);
+const agentUrl=z.string().trim().min(1).max(2048);
+const agentKey=z.string().trim().min(1).max(512);
+const agentAdd=z.discriminatedUnion('kind',[
+  shape({...req,name:agentName,kind:z.literal('managed')}),
+  shape({...req,name:agentName,kind:z.literal('external'),url:agentUrl,access_key:agentKey}),
+]);
+app.get('/api/v1/agents',async r=>agents.agents(await browser(r)));
+app.post('/api/v1/agents',async r=>executeWrite(await browser(r),'agent_create',agentAdd.parse(r.body),
+  agents.addAgent,agents.agentInputFingerprint));
+app.put('/api/v1/agents/:id',async r=>executeWrite(await browser(r),'agent_external_update',
+  shape({...req,id,name:agentName,url:agentUrl,access_key:agentKey.optional()}).parse({...fromRequest(r),id:pathId(r)}),
+  agents.updateExternal,agents.agentInputFingerprint));
+app.post('/api/v1/agents/:id/retry',async r=>operation(r,'agent_retry',agents.retryAgent,shape({...req,id}),
+  {...fromRequest(r),id:pathId(r)}));
+app.post('/api/v1/agents/:id/key',async r=>agents.externalKey(await browser(r),pathId(r)));
+app.post('/api/v1/agents/:id/launch',async r=>agents.launchAgent(await browser(r),pathId(r)));
 
 app.get('/api/v1/tokens',async r=>({tokens:await tokens(await browser(r))}));
 function connectionDetails({mcp,memory,...credential}) {
@@ -385,6 +411,33 @@ const queryTask=r=>{
   const q=r.query||{};
   return {query:q.q,filters:{project_id:q.project_id,status:q.status,mine:q.mine==='1'},cursor:q.cursor,limit:q.limit===undefined?undefined:Number(q.limit)};
 };
+app.get('/api/v1/results',async r=>results.resultCards(db,await browser(r),shape({
+  query:text(160,0).optional(),limit:z.coerce.number().int().min(1).max(48).optional(),
+  offset:z.coerce.number().int().min(0).optional(),
+}).parse(r.query)));
+app.get('/api/v1/results/:id',async r=>results.resultDetail(db,await browser(r),pathId(r)));
+app.post('/api/v1/results',r=>operation(r,'result_create',results.createResult,resultCreateSchema));
+app.patch('/api/v1/results/:id',r=>operation(r,'result_edit',results.editResult,
+  resultEditSchema.extend({result_id:id}),{...r.body,result_id:pathId(r)}));
+app.patch('/api/v1/results/:id/visibility',r=>operation(r,'result_visibility',results.setResultVisibility,
+  shape({...req,result_id:id,expected_version:z.number().int().positive(),organization_visible:z.boolean()}),
+  {...r.body,result_id:pathId(r)}));
+app.post('/api/v1/results/:id/compile',r=>operation(r,'result_compile',results.queueResult,
+  shape({...req,result_id:id}),{...r.body,result_id:pathId(r)}));
+app.put('/api/v1/results/:id/files/:file', {bodyLimit:resultLimits.fileBytes},async r=>{
+  const actor=await browser(r),resultId=pathId(r),fileId=id.parse(r.params.file);
+  rate('result-upload:'+actor.id,24,60000);
+  ensure(r.headers['content-type']==='application/octet-stream','INVALID_INPUT','请上传原始文件字节',415);
+  const info=await results.resultUploadInfo(db,actor,resultId,fileId);
+  const buffer=await results.readResultUpload(r.body,info.bytes);
+  return transaction(cx=>results.saveResultFile(cx,actor,resultId,fileId,buffer));
+});
+app.get('/api/v1/results/:id/files/:file',async (r,reply)=>{
+  const file=await results.downloadResultFile(db,await browser(r),pathId(r),id.parse(r.params.file));
+  const name=encodeURIComponent(file.filename).replace(/['()*]/g,c=>'%'+c.charCodeAt(0).toString(16).toUpperCase());
+  return reply.type('application/octet-stream').header('content-disposition',"attachment; filename*=UTF-8''"+name)
+    .header('x-content-type-options','nosniff').header('cache-control','private, no-store').send(file.content);
+});
 app.get('/api/v1/tasks/status-counts',async r=>myTaskStatusCounts(db,await browser(r),
   shape({q:text(120,0).optional(),project_id:id.optional()}).parse(r.query)));
 mountCalls([
@@ -438,8 +491,9 @@ app.get('/api/v1/artifact-versions/:id/download',async(request,reply)=>{
   return reply.type('application/octet-stream').header('content-length',String(row.bytes))
     .header('content-disposition',"attachment; filename*=UTF-8''"+encoded).send(body);
 });
-function sendInlinePreview(reply,mime,body) {
+function sendInlinePreview(reply,mime,body,{allowScripts=true}={}) {
   const policy=mime.startsWith('text/html')?
+    !allowScripts?`sandbox; ${excelContentPolicy}; frame-ancestors 'self'`:
     "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' blob:; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; object-src 'none'; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'":
     "frame-ancestors 'self'";
   return reply.type(mime).header('content-security-policy',policy)
@@ -447,8 +501,16 @@ function sendInlinePreview(reply,mime,body) {
 }
 app.get('/api/v1/artifact-versions/:id/preview',async r=>artifactPreview(db,await browser(r),pathId(r)));
 app.get('/api/v1/artifact-versions/:id/preview/content',async (r,reply)=>{
-  const {mime,body}=await artifactPreview(db,await browser(r),pathId(r),true);
-  return sendInlinePreview(reply,mime,body);
+  const actor=await browser(r),artifactId=pathId(r);
+  try {
+    const {mime,body,allowScripts}=await artifactPreview(db,actor,artifactId,true);
+    return sendInlinePreview(reply,mime,body,{allowScripts});
+  } catch(error) {
+    if(r.query?.frame!=='excel'||!['PREVIEW_UNAVAILABLE','PREVIEW_BUSY'].includes(error.code)) throw error;
+    const message=error.code==='PREVIEW_BUSY'?'预览暂忙，请稍后重试。':'无法转换此文档，可下载原文件。';
+    return sendInlinePreview(reply.code(error.status),'text/html; charset=utf-8',
+      '<!doctype html><meta charset="utf-8"><p>'+message+'</p>',{allowScripts:false});
+  }
 });
 app.get('/api/v1/artifacts',async r=>{
   const actor=await browser(r);
@@ -504,7 +566,7 @@ app.post('/api/v1/tasks/:id/questions',r=>operation(r,'task_question',admin.ques
 app.post('/api/v1/questions/:id/answers',r=>operation(r,'task_answer',admin.answer,
   shape({...req,question_id:id,body:text(5000)}),{...r.body,question_id:pathId(r)}));
 app.get('/api/v1/knowledge',async r=>knowledge.knowledgeList(db,await browser(r),shape({
-  before:id.optional(),scope_selector:z.enum(['authorized','personal','project','shared','manual']).optional(),
+  before:id.optional(),scope_selector:z.enum(['library','drafts','authorized','personal','project','shared','manual']).optional(),
   folder:z.union([z.literal('root'),id]).optional(),
 }).parse(r.query)));
 app.get('/api/v1/knowledge/folders',async r=>({folders:await folders.knowledgeFolders(db,await browser(r))}));
@@ -703,7 +765,11 @@ app.get('/*',async(request,reply)=>{
     "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-src 'self' blob:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'").send(html);
 });
 if(process.argv[1] && path.resolve(process.argv[1])===fileURLToPath(import.meta.url)) {
+  const ingressPort=process.env.HUB_AGENT_LOOPBACK_PORT;
+  const startIngress=agents.managedEnabled&&ingressPort?agentLoopbackIngress(app,Number(ingressPort),proxyKey):null;
   await app.listen({host:process.env.HUB_BIND||'127.0.0.1',port:browserPort});
+  try { await startIngress?.(); }
+  catch(error) { await app.close(); await db.end(); throw error; }
   console.log('Team Agent Hub',serverVersion,'listening on',browserPort);
   for(const signal of ['SIGTERM','SIGINT']) process.once(signal,async()=>{await app.close(); await db.end();});
 }

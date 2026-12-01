@@ -467,15 +467,17 @@ export async function reopenReview(cx,task) {
   return {submission_id:submission.id,run_id:run.id};
 }
 
-function canReview(actor,task) {
-  return actor.role!=='viewer' && (task.personal ? task.owner_id===actor.id : task.reviewer_id===actor.id || task.rank>=3);
+function canReview(actor, task, submittedBy) {
+  if (actor.role === 'viewer') return false;
+  if (task.owner_id === actor.id) return true;
+  return !task.personal && actor.id !== submittedBy && (task.reviewer_id === actor.id || task.rank >= 3);
 }
 
 export async function reviewSubmission(cx,actor,input) {
   const item=await one('SELECT * FROM submissions WHERE id=$1',[input.submission_id],cx);
   if(!item) throw hidden();
   const task=await taskAccess(cx,actor,item.task_id,{lock:true});
-  ensure(canReview(actor,task) && (task.personal||item.member_id!==actor.id),'FORBIDDEN','共享任务需由其他授权审核者处理',403);
+  ensure(canReview(actor, task, item.member_id), 'FORBIDDEN', '仅任务归属人或其他授权审核者可以审核此提交', 403);
   expectVersion(task,input.expected_version);
   ensure(task.status==='in_review'&&task.version===item.task_version,'VERSION_CONFLICT','此提交已不在当前审核阶段');
   const binding=await one('SELECT state FROM bindings WHERE id=$1',[item.binding_id],cx);

@@ -1,0 +1,19 @@
+.agents-page{max-width:1320px;margin:0 auto}
+.agents-heading{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 16px;margin-bottom:12px}
+.agents-heading h2{margin:0;font-size:1.0625rem;line-height:1.35}
+.agents-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(310px,100%),1fr));gap:14px}
+.agent-card.panel{display:flex;flex-direction:column;gap:9px;margin:0}
+.agent-card.panel>header{align-items:flex-start;margin:0}
+.agent-card-title{display:flex;align-items:center;gap:9px;min-width:0}
+.agent-card-title h2{font-size:1.07rem;overflow-wrap:anywhere;margin:0}
+.agent-card-title .icon{flex:none}
+.agent-card p{margin:0}
+.agent-type,.agent-detail,.agent-note,.agent-address{color:var(--muted)}
+.agent-address{text-overflow:ellipsis;overflow:hidden;white-space:nowrap;font-size:.88rem}
+.agent-card .row-actions{margin-top:auto;padding-top:7px}
+.agent-state{display:inline-flex;align-items:center;gap:5px;flex:none;font-size:.8rem;color:var(--muted)}
+.agent-state::before{content:'';width:6px;height:6px;border-radius:50%;background:currentColor}
+.agent-state.ready{color:#286848}
+.agent-state.waiting{color:#815719}
+.agent-state.failed{color:#9b3e29}
+.agent-note{margin:0 0 14px}

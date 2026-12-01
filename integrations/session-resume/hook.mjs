@@ -19,12 +19,15 @@ async function main() {
     return {};
   }
   if(kind==='Stop'){
-    const result=await resume.complete(id,event.turn_id??event.turnId,event.last_assistant_message??event.lastAssistantMessage);
+    const reviewRecovery=client==='codex'&&!(event.stop_hook_active??event.stopHookActive);
+    const result=await resume.complete(id,event.turn_id??event.turnId,event.last_assistant_message??event.lastAssistantMessage,{reviewRecovery});
+    if(result.review) return {decision:'block',reason:result.review};
     return result.warning?{systemMessage:result.warning}:{};
   }
   // Plain text is also supported by both hosts here, but structured output keeps
   // the event attribution explicit and exposes no input prompt or transcript.
   const state=await (kind==='UserPromptSubmit'&&client==='zcode'?resume.begin(id):resume.restore(id));
+  if(client==='codex'&&kind==='SessionStart'&&['resume','compact'].includes(event.source)) await resume.armRecovery(state);
   if(kind==='UserPromptSubmit')await resume.rememberDelivery(state,event.prompt,event.turn_id??event.turnId);
   const guidance=kind==='UserPromptSubmit'?await resume.intake(state,event.prompt):'';
   const memory=kind==='UserPromptSubmit'?await resume.memoryContext(state,event.prompt):'';

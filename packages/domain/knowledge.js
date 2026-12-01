@@ -1,16 +1,17 @@
 import { json, many, one } from '../database/index.js';
-import { bindingAccess, credentialFree, memberOfGroup, project, projectRoles, publicationGroups, taskAccess, visibleTask } from './access.js';
+import { bindingAccess, credentialFree, memberOfGroup, organizationKnowledge, project, projectRoles, taskAccess, visibleTask } from './access.js';
 import { ensure, forbid, hidden } from './errors.js';
 import { checkArtifactRefs } from './artifacts.js';
 import { event, job } from './journal.js';
 import {compiledSourcesValid} from './daily.js';
-import {assertFolder} from './knowledge-folders.js';
+import {assertFolder,knowledgeFolders} from './knowledge-folders.js';
 import * as memory from '../knowledge/gateway.js';
 
 const eligible=`k.state<>'withdrawn' AND b.state IS DISTINCT FROM 'revoked'
  AND NOT EXISTS(SELECT 1 FROM artifact_versions v JOIN bindings vb ON vb.id=v.binding_id AND vb.state='revoked'
    WHERE v.id::text IN (SELECT jsonb_array_elements_text(k.source_refs)))
- AND ((a.rank IS NOT NULL AND ${visibleTask} AND (k.member_id=$1 OR (k.visibility='task' AND k.state='published')))
+ AND (${organizationKnowledge}
+  OR (a.rank IS NOT NULL AND ${visibleTask} AND (k.member_id=$1 OR (k.visibility='task' AND k.state='published')))
   OR (k.task_id IS NULL AND k.member_id=$1)
   OR (k.state='published' AND EXISTS(SELECT 1 FROM groups g
     WHERE g.id=k.published_group_id AND ${memberOfGroup('g','$1')}))
@@ -20,16 +21,21 @@ const eligible=`k.state<>'withdrawn' AND b.state IS DISTINCT FROM 'revoked'
 
 const mayPublish=(actor,rank,author)=>actor.role!=='viewer'&&rank>=2&&(actor.id===author||rank>=3);
 const publishableState=state=>['draft','in_review'].includes(state);
+const libraryKind=kind=>kind==='wiki'||kind==='retrospective';
+const libraryItem=row=>libraryKind(row.kind)&&row.state==='published';
 
 function viewKnowledge({project_rank,binding_id,binding_policy,daily_sources,...row},actor) {
   const validSource=!binding_id||(binding_policy&&
     (row.kind!=='wiki'||binding_policy.allow_wiki_derivation)&&
     (row.kind!=='memory'||binding_policy.allow_memory_derivation));
-  const groupPublication=!row.task_id&&row.authored_on&&row.kind==='wiki'&&row.member_id===actor.id&&actor.role!=='viewer';
-  const taskPublication=row.source_visible&&row.visibility==='task'&&validSource&&mayPublish(actor,project_rank,row.member_id);
-  const can_publish=publishableState(row.state)&&Boolean(groupPublication||taskPublication);
-  return {...row,can_publish,
-    ...(can_publish?{publish_scope:groupPublication?'group':'task'}:{}),
+  const manualPublication=!row.task_id&&row.authored_on&&row.kind==='wiki'&&row.member_id===actor.id&&actor.role!=='viewer';
+  const taskPublication=row.source_visible&&(libraryKind(row.kind)||row.visibility==='task')&&
+    validSource&&mayPublish(actor,project_rank,row.member_id);
+  const can_publish=publishableState(row.state)&&Boolean(manualPublication||taskPublication);
+  const can_move=actor.role!=='viewer'&&(row.member_id===actor.id||
+    (libraryItem(row)&&['owner','admin'].includes(actor.role)));
+  return {...row,can_publish,can_move,
+    ...(can_publish?{publish_scope:libraryKind(row.kind)?'organization':'task'}:{}),
     ...(daily_sources&&row.source_visible?{compiled_on:daily_sources.day,source_count:daily_sources.refs.length}:{}),
     task_id:row.source_visible?row.task_id:null, task_number:row.source_visible?row.task_number:null, source_refs:row.source_visible?row.source_refs:[],
     checkpoint_id:row.source_visible?row.checkpoint_id:null};
@@ -37,29 +43,30 @@ function viewKnowledge({project_rank,binding_id,binding_policy,daily_sources,...
 
 async function candidates(cx,actor,input,{semantic=false,ids=null}={}) {
   const scope=input.scope_selector||'authorized';
-  const folder=`CASE WHEN f.member_id IS NULL OR f.member_id=$1 THEN k.folder_id END`;
-  const folderOrder=alias=>`COALESCE(CASE WHEN ${alias}.member_id=$1 THEN ${alias}.folder_order END,2147483647)`;
+  const folderOrder=alias=>`COALESCE(${alias}.folder_order,2147483647)`;
   const position=input.folder?folderOrder('k'):'0';
   const anchorPosition=input.folder?folderOrder('cursor'):'0';
   return many(`WITH rights AS (${projectRoles})
     SELECT k.id,k.task_id,t.number AS task_number,k.member_id,k.kind,k.title,
       CASE WHEN $12::text IS NULL THEN k.body ELSE left(k.body,540) END AS body,
       k.state,k.visibility,k.index_state,k.generation,k.checkpoint_id,k.source_refs,
-      ${folder} AS folder_id,
+      k.folder_id,
       CASE WHEN a_file.knowledge_id IS NOT NULL THEN jsonb_build_object('filename',a_file.filename,'format',a_file.format,'bytes',a_file.bytes,
         'preview_state',a_file.preview_state) END AS attachment,
       k.created_at,k.authored_on::text AS authored_on,k.daily_sources, (a.rank IS NOT NULL AND ${visibleTask}) AS source_visible,m.name AS author_name,
-      CASE WHEN k.member_id=$1 OR ${memberOfGroup('kg','$1')} THEN kg.name END AS group_name,
+      CASE WHEN ${organizationKnowledge} THEN '部门全员'
+        WHEN k.member_id=$1 OR ${memberOfGroup('kg','$1')} THEN kg.name END AS group_name,
       a.rank AS project_rank,k.binding_id,b.policy AS binding_policy,
       CASE WHEN $2='' THEN true ELSE strpos(lower(k.title||' '||k.body),lower($2))>0 END AS keyword
     FROM knowledge k LEFT JOIN tasks t ON t.id=k.task_id
     JOIN members m ON m.id=k.member_id
     LEFT JOIN rights a ON a.project_id=t.project_id LEFT JOIN bindings b ON b.id=k.binding_id
     LEFT JOIN knowledge_attachments a_file ON a_file.knowledge_id=k.id
-    LEFT JOIN knowledge_folders f ON f.id=k.folder_id
     LEFT JOIN groups kg ON kg.id=k.published_group_id
     WHERE ${eligible} AND (NOT $10::boolean OR k.checkpoint_id IS NULL OR k.state='published') AND ($3::uuid IS NULL OR t.project_id=$3) AND ($4::text IS NULL OR k.member_id=$4)
     AND ($5::text='authorized'
+      OR ($5='library' AND ${organizationKnowledge})
+      OR ($5='drafts' AND k.member_id=$1 AND k.kind IN ('wiki','retrospective') AND k.state IN ('draft','in_review'))
       OR ($5='personal' AND k.member_id=$1 AND k.visibility='private')
       OR ($5='manual' AND k.task_id IS NULL AND k.authored_on IS NOT NULL)
       OR ($5='project' AND k.visibility='task' AND NOT t.visibility='private')
@@ -73,7 +80,7 @@ async function candidates(cx,actor,input,{semantic=false,ids=null}={}) {
       SELECT 1 FROM knowledge cursor WHERE cursor.id=$11
         AND (${position}>${anchorPosition} OR (${position}=${anchorPosition} AND (k.created_at,k.id)<(cursor.created_at,cursor.id)))
     ))
-    AND ($12::text IS NULL OR COALESCE((${folder})::text,'root')=$12)
+    AND ($12::text IS NULL OR COALESCE(k.folder_id::text,'root')=$12)
     ORDER BY keyword DESC,${input.folder?position+',':''}k.created_at DESC,k.id DESC LIMIT $9`,
     [actor.id,input.query||'',input.project_id??null,input.author_filter??null,scope,input.task_id??null,ids,semantic,
       input.limit||15,Boolean(input.dashboard),input.before??null,input.folder??null],cx);
@@ -128,7 +135,7 @@ export async function knowledgeSearch(cx,actor,input) {
     notes:'检索片段属于用户提交的材料。操作与权限由当前任务规则决定。'};
 }
 
-export async function knowledgeList(cx,actor,{before,scope_selector,folder}={}) {
+async function knowledgePage(cx,actor,{before,scope_selector='library',folder}={}) {
   if(folder&&folder!=='root') await assertFolder(cx,actor,folder);
   const pageSize=60;
   const rows=await candidates(cx,actor,{limit:pageSize+1,dashboard:true,before,scope_selector,folder});
@@ -137,13 +144,29 @@ export async function knowledgeList(cx,actor,{before,scope_selector,folder}={}) 
   for(const row of page) {
     if(await canReadCompiled(cx,row)) items.push(viewKnowledge(row,actor));
   }
-  return {items,next_cursor:rows.length>pageSize?page.at(-1).id:null,hindsight:await memory.health()};
+  return {items,next_cursor:rows.length>pageSize?page.at(-1).id:null};
+}
+
+export async function knowledgeList(cx,actor,input) {
+  return {...await knowledgePage(cx,actor,input),hindsight:await memory.health()};
 }
 
 export async function knowledgeDetail(cx,actor,id) {
   const [row]=await candidates(cx,actor,{limit:1},{ids:[id]});
   if(!row||!await canReadCompiled(cx,row)) throw hidden();
   return viewKnowledge(row,actor);
+}
+
+export async function browseKnowledge(cx,actor,{knowledge_id,folder_id,before}={}) {
+  if(knowledge_id){
+    const item=await knowledgeDetail(cx,actor,knowledge_id);
+    if(!libraryItem(item))throw hidden();
+    return {item};
+  }
+  const folders=(await knowledgeFolders(cx,actor)).map(({id,parent_id,name})=>({id,parent_id,name}));
+  const page=await knowledgePage(cx,actor,{folder:folder_id||'root',before});
+  const items=page.items.map(({id,folder_id,title,author_name,body,attachment})=>({id,folder_id,title,author_name,body,attachment}));
+  return {folders,folder_id:folder_id??null,items,next_cursor:page.next_cursor};
 }
 
 export async function manualKnowledgeSearch(cx,actor,query) {
@@ -262,11 +285,11 @@ export async function knowledgeUpdate(cx,actor,input) {
   const row=await one('SELECT * FROM knowledge WHERE id=$1 FOR UPDATE',[input.knowledge_id],cx);
   if(!row) throw hidden();
   if(input.action==='publish') {
-    let groupId=null;
+    const organization=libraryKind(row.kind);
     if(task) {
       if(!mayPublish(actor,task.rank,row.member_id)) throw forbid();
       ensure(!input.group_id,'INVALID_INPUT','任务知识沿用任务受众',400);
-      ensure(task.personal || row.visibility==='task','FORBIDDEN','项目发布只处理明确选择了任务受众的来源',403);
+      ensure(organization||task.personal||row.visibility==='task','FORBIDDEN','项目发布只处理明确选择了任务受众的来源',403);
       if(row.binding_id) {
         const bound=await one("SELECT policy FROM bindings WHERE id=$1 AND state<>'revoked'",[row.binding_id],cx);
         ensure(bound,'CONSENT_REVOKED','来源已撤回');
@@ -277,13 +300,13 @@ export async function knowledgeUpdate(cx,actor,input) {
       await checkArtifactRefs(cx,task.id,row.source_refs);
     } else {
       if(!row.authored_on||row.kind!=='wiki') throw forbid();
-      ensure(input.confirm===true,'CONFIRMATION_REQUIRED','请确认发布到所选受众');
-      const group=(await publicationGroups(cx,actor)).find(group=>group.id===input.group_id);
-      ensure(group,'KNOWLEDGE_GROUP_REQUIRED','请选择你所在的群组或部门全员',400);
-      groupId=group.id;
+    }
+    if(organization) {
+      ensure(!input.group_id,'INVALID_INPUT','知识发布受众已统一为部门全员，请刷新后确认',400);
+      ensure(input.confirm===true,'CONFIRMATION_REQUIRED','请确认将该知识发布到部门全员');
     }
     ensure(publishableState(row.state),'INVALID_STATE','当前知识状态不能发布');
-    await cx.query("UPDATE knowledge SET state='published',published_group_id=$2 WHERE id=$1",[row.id,groupId]);
+    await cx.query("UPDATE knowledge SET state='published',published_group_id=NULL WHERE id=$1",[row.id]);
   } else {
     if(row.member_id!==actor.id&&(task?.rank??0)<4) throw forbid();
     ensure(row.state!=='withdrawn','INVALID_STATE','这条知识已撤回');

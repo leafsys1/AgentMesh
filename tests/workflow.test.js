@@ -62,7 +62,7 @@ test('two members + reviewer over native-format MCP and Web', {skip:!origin,time
   t.after(async()=>{await Promise.allSettled([pa,pb,pv].map(x=>x.client.close()));});
   const ca=pa.client,cb=pb.client,cv=pv.client;
   const tools=(await ca.listTools()).tools;
-  assert.equal(tools.length,29);
+  assert.equal(tools.length,30);
   for(const name of ['task_handoff','artifact_manage','task_discuss']) {
     const fields=tools.find(tool=>tool.name===name).inputSchema.properties;
     assert.ok(fields.action||fields.kind,name+' must expose the branch selector to native clients');
@@ -130,17 +130,18 @@ test('two members + reviewer over native-format MCP and Web', {skip:!origin,time
   const draftInput={...scope(task),binding_id:bGrant.id,kind:'wiki',title:title('任务知识'),body:'发布权限回归 '+tag};
   const teamWiki=await callWrite(cb,'knowledge_propose',{...draftInput,visibility:'task'});
   const teamWikiId=teamWiki.knowledge.id;
-  const findKnowledge=async(actor,id)=>(await web('/knowledge',{actor})).data.items.find(row=>row.id===id);
-  assert.equal((await findKnowledge(b,teamWikiId)).can_publish,true);
+  const findKnowledge=async(actor,id,scope='library')=>
+    (await web('/knowledge?scope_selector='+scope,{actor})).data.items.find(row=>row.id===id);
+  assert.equal((await findKnowledge(b,teamWikiId,'drafts')).can_publish,true);
   assert.equal(await findKnowledge(a,teamWikiId),undefined);
   await callWrite(ca,'knowledge_publish',{knowledge_id:teamWikiId},'FORBIDDEN');
   await callWrite(cv,'knowledge_publish',{knowledge_id:teamWikiId},'FORBIDDEN');
-  assert.equal((await post('/knowledge/'+teamWikiId+'/publish',b,{client_request_id:ids()})).data.state,'published');
+  assert.equal((await post('/knowledge/'+teamWikiId+'/publish',b,{client_request_id:ids(),confirm:true})).data.state,'published');
   assert.equal((await findKnowledge(a,teamWikiId)).state,'published');
   assert.equal((await findKnowledge(a,teamWikiId)).can_publish,false);
   const ownWiki=await callWrite(cb,'knowledge_propose',{...draftInput,visibility:'private'});
-  assert.equal((await findKnowledge(b,ownWiki.knowledge.id)).can_publish,false);
-  await callWrite(cb,'knowledge_publish',{knowledge_id:ownWiki.knowledge.id},'FORBIDDEN');
+  assert.equal((await findKnowledge(b,ownWiki.knowledge.id,'drafts')).can_publish,true);
+  await callWrite(cb,'knowledge_publish',{knowledge_id:ownWiki.knowledge.id},'CONFIRMATION_REQUIRED');
   assert.equal(await findKnowledge(a,ownWiki.knowledge.id),undefined);
 
   const taskScope='project_id='+shared.id+'&q='+encodeURIComponent(tag);
@@ -236,8 +237,10 @@ test('two members + reviewer over native-format MCP and Web', {skip:!origin,time
   assert.equal(submit.task_status,'in_review');
   const reviewPath='/submissions/'+submit.submission.id+'/reviews';
   const accept={client_request_id:ids(),decision:'accepted',expected_version:submit.submission.task_version,note:'已验证真实文件字节与校验和。'};
-  await call(lost.c,'task_review',{...accept,submission_id:submit.submission.id},'FORBIDDEN');
-  await post(reviewPath,lost.actor,accept,403);
+  if (lost.actor.id !== task.owner_id) {
+    await call(lost.c,'task_review',{...accept,submission_id:submit.submission.id},'FORBIDDEN');
+    await post(reviewPath,lost.actor,accept,403);
+  }
   assert.equal((await post(reviewPath,owner,accept)).data.task_status,'done');
   assert.equal((await call(lost.c,'task_get',scope(task))).task.status,'done');
   await callWrite(won.c,'session_detach',{binding_id:won.binding.id,mode:'revoke_sharing',expected_generation:won.binding.generation});
@@ -259,5 +262,80 @@ test('two members + reviewer over native-format MCP and Web', {skip:!origin,time
   const old=await fetch(origin+'/mcp',{method:'POST',headers:{...headers,authorization:'Bearer '+pb.token},body:'{}'});
   assert.equal(old.status,401);
   await web('/tasks',{actor:b,expected:401});
-  console.log('Verified MCP 29 tools, project/ownership ACL, check/revoke, concurrency, handoff, idempotency, document read, upload, bytes, review and selected collections');
+  console.log('Verified MCP 30 tools, project/ownership ACL, check/revoke, concurrency, handoff, idempotency, document read, upload, bytes, review and selected collections');
+});
+
+
+test('Agent-created shared task can be reviewed by its owner', { skip: !origin, timeout: 30000 }, async t => {
+  const admin = await signIn('admin', (await readFile(process.env.HUB_TEST_PASSWORD_FILE, 'utf8')).trim());
+  const pass = randomBytes(24).toString('base64url');
+  const make = async (id, role) => {
+    const { data } = await post('/members', admin, { id: `${id}-${tag}`, name: id, password: pass, role });
+    return signIn(data.member.id, pass);
+  };
+  const owner = await make('qa-owner', 'member');
+  const peer = await make('qa-peer', 'member');
+  const viewer = await make('qa-viewer', 'viewer');
+  const connections = await Promise.all([owner, peer, viewer].map(connect));
+  t.after(() => Promise.allSettled(connections.map(conn => conn.client.close())));
+  const [ownerMcp, peerMcp, viewerMcp] = connections.map(conn => conn.client);
+  const shared = (await call(ownerMcp, 'project_list', {})).projects.find(project => project.name === '部门共享项目');
+  assert.ok(shared);
+  const create = async (label, extra = {}) => (await callWrite(ownerMcp, 'task_create', {
+    project_id: shared.id, title: title(label), goal: '验证任务归属人可以验收', acceptance: ['核对已提交证据'],
+    visibility: 'project', sharing_intent: 'user_confirmed', ...extra,
+  })).task;
+  const submit = async (task, client, ref) => {
+    const binding = await attach(client, task, ref + '-' + tag);
+    const run = await callWrite(client, 'task_claim', { ...scope(task), binding_id: binding.id, expected_version: task.version });
+    const { artifact } = await callWrite(client, 'document_save', {
+      ...scope(task), binding_id: binding.id, run_id: run.run.id,
+      title: '归属人验收证据', format: 'markdown', content: selectedText,
+    });
+    const result = await callWrite(client, 'task_submit', {
+      ...scope(task), binding_id: binding.id, run_id: run.run.id, epoch: run.run.epoch,
+      expected_version: run.task_version, summary: '提交已有验收证据', artifact_versions: [artifact.id],
+      acceptance_results: [{ criterion_id: task.acceptance[0].id, result: 'pass', evidence_refs: [artifact.id] }],
+    });
+    assert.equal(result.task_status, 'in_review');
+    return result.submission;
+  };
+  const decision = submission => ({ client_request_id: ids(), submission_id: submission.id,
+    decision: 'accepted', expected_version: submission.task_version, note: '归属人已核对验收证据。' });
+
+  const task = await create('归属人验收');
+  assert.equal(task.owner_id, owner.id);
+  assert.equal(task.reviewer_id, null);
+  const submission = await submit(task, ownerMcp, 'qa-self-review');
+  assert.equal((await call(ownerMcp, 'task_get', scope(task))).permissions.review, true);
+  assert.equal((await call(peerMcp, 'task_get', scope(task))).permissions.review, false);
+  const { submission_id, ...review } = decision(submission);
+  const reviewPath = '/submissions/' + submission_id + '/reviews';
+  await post(reviewPath, peer, review, 403);
+  await call(viewerMcp, 'task_review', { ...review, submission_id }, 'FORBIDDEN');
+
+  if (process.env.HUB_TEST_PLAYWRIGHT_MODULE) {
+    const { chromium } = await import(process.env.HUB_TEST_PLAYWRIGHT_MODULE);
+    const browser = await chromium.launch();
+    try {
+      const page = await browser.newPage();
+      const separator = owner.cookie.indexOf('=');
+      await page.context().addCookies([{ name: owner.cookie.slice(0, separator), value: owner.cookie.slice(separator + 1), url: origin }]);
+      await page.goto(origin + '/tasks/' + task.id);
+      await page.getByRole('button', { name: '审核验收', exact: true }).click();
+      await page.getByLabel('审核意见').fill(review.note);
+      await page.getByRole('button', { name: '提交审核意见', exact: true }).click();
+      await page.getByText('已验收', { exact: true }).waitFor();
+    } finally { await browser.close(); }
+  } else {
+    assert.equal((await post(reviewPath, owner, review)).data.task_status, 'done');
+  }
+  const reviewed = await call(ownerMcp, 'task_get', scope(task));
+  assert.equal(reviewed.task.status, 'done');
+  assert.equal(reviewed.submissions[0].reviewer, owner.id);
+
+  const delegated = await create('有指定审核者的任务', { assignee_id: peer.id, reviewer_id: peer.id });
+  const delegatedSubmission = await submit(delegated, peerMcp, 'qa-delegated-review');
+  await call(peerMcp, 'task_review', decision(delegatedSubmission), 'FORBIDDEN');
+  assert.equal((await call(ownerMcp, 'task_review', decision(delegatedSubmission))).task_status, 'done');
 });

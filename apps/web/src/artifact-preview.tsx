@@ -42,8 +42,9 @@ export function Preview({id,close}:{id:string;close:()=>void}){
           {file.format==='markdown'?<MarkdownDocument source={file.content}/>:
             file.format==='image'?<img className="artifact-preview-image" alt={file.filename} src={url+'/preview/content'}/>:
             file.format==='office'?<OfficeFrame key={id} title={file.filename+' 预览'} url={url+'/preview/content'}/>:
-            ['html','pdf'].includes(file.format)?<iframe className="knowledge-preview-frame" title={file.filename+' 预览'}
-              src={url+'/preview/content'} sandbox={file.format==='html'?'allow-scripts':undefined} referrerPolicy="no-referrer"/>:
+            ['html','pdf','excel'].includes(file.format)?<iframe className="knowledge-preview-frame" title={file.filename+' 预览'}
+              src={url+'/preview/content'+(file.format==='excel'?'?frame=excel':'')}
+              sandbox={file.format==='html'?'allow-scripts':file.format==='excel'?'':undefined} referrerPolicy="no-referrer"/>:
             <pre className="text-preview">{file.content}</pre>}
         </>}
     </div>

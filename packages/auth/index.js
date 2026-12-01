@@ -82,12 +82,12 @@ export async function tokenMcpActivity(actor,id,target,query) {
   });
 }
 
-export async function createToken(actor,input,target=actor.id) {
+export async function createToken(actor,input,target=actor.id,connection) {
   const delegated=target!==actor.id;
   const primary=delegated?'mcp':input.scope;
   const pair=!delegated&&(primary==='mcp'?input.with_memory:input.with_mcp);
   const scopes=pair?[primary,primary==='mcp'?'memory':'mcp']:[primary];
-  return transaction(async cx => {
+  async function issue(cx) {
     const member=delegated?await managedMember(actor,target,cx):
       await one('SELECT active FROM members WHERE id=$1 FOR UPDATE',[target],cx);
     ensure(member?.active,'MEMBER_DISABLED','该成员已停用',409);
@@ -103,7 +103,8 @@ export async function createToken(actor,input,target=actor.id) {
     }
     const [credential,secondary]=issued;
     return secondary?{...credential,[secondary.scope]:secondary}:credential;
-  });
+  }
+  return connection?issue(connection):transaction(issue);
 }
 
 export async function revokeToken(actor,id,target=actor.id) {

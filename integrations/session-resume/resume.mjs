@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, open, readFile, readdir, rename, rm } from 'node:fs/promises';
+import { mkdir, open, readFile, readdir, rename, rm, unlink } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { intakeCandidates, intakeIntent, isPrivateRequest, markOffered, offered } from './intake.mjs';
 import { recallWorkMemory } from './memory.mjs';
 import { commitEvidence, missingCommits, resolveCommits, typedCommits, unionCommits } from './delivery.mjs';
 
+const adapterVersion = '1.1.1';
 const digest = value => createHash('sha256').update(value).digest('hex');
 const idPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const secret = /(?:\b(?:hub_|hubs_|sk-|gh[pousr]_)[a-z\d_-]{16,}|\bBearer\s+\S{12,}|(?:密码|口令|密钥|password|passphrase|api[ _-]?key|token)\s*[:=：]|-----BEGIN [A-Z ]*PRIVATE KEY-----|\w+:\/\/[^/\s]*:[^/\s]*@)/iu;
@@ -15,6 +16,7 @@ const header = '<team-hub-checkpoint>';
 const footer = '</team-hub-checkpoint>';
 const clean = (value,max) => typeof value==='string'&&value.trim()&&value.length<=max&&!secret.test(value);
 const positive = value => Number.isSafeInteger(value)&&value>0;
+const bindingVersion = binding => [binding.id,binding.run_id,binding.epoch,binding.generation].join(':');
 const statusLine = (pending,paused) => [
   pending?'有 '+pending+' 条团队检查点等待联网补传。':'',
   paused?'有 '+paused+' 条检查点暂停补传，请按适配器 paused 目录中记录的原因修正后重新上报。':'',
@@ -87,11 +89,11 @@ export function createResume(config,client) {
   if(url.username||url.password||url.search||url.hash||!/^\/mcp\/hub_[A-Za-z\d_-]{43}$/.test(url.pathname)||
     (url.protocol!=='https:'&&!(url.protocol==='http:'&&url.hostname==='127.0.0.1'))) throw apiError('INVALID_MCP_URL');
   if(typeof config.state_dir!=='string'||!config.state_dir.trim()) throw apiError('INVALID_STATE_DIR');
-  if(!['codex','zcode','dsh'].includes(client)) throw apiError('INVALID_CLIENT');
+  if(!['codex','zcode','dsh','agy'].includes(client)) throw apiError('INVALID_CLIENT');
 
   async function call(name,params) {
     const response=await fetch(url,{method:'POST',headers:{'content-type':'application/json',
-      accept:'application/json, text/event-stream','x-agentmesh-client':client+'-resume/1.1.0'},redirect:'error',signal:AbortSignal.timeout(2500),
+      accept:'application/json, text/event-stream','x-agentmesh-client':client+'-resume/'+adapterVersion},redirect:'error',signal:AbortSignal.timeout(2500),
       body:JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method:'tools/call',params:{name,arguments:params}})});
     if(!response.ok) throw apiError('HTTP_'+response.status);
     const reply=await response.json();
@@ -118,7 +120,8 @@ export function createResume(config,client) {
     const preferred=client+':'+nativeId;
     const folder=join(config.state_dir,digest(url.origin+'\0'+preferred));
     const queue=join(folder,'pending'), paused=join(folder,'paused'), statePath=join(folder,'binding.json');
-    return {nativeId,preferred,queue,paused,statePath,folder,ackPath:join(folder,'turn-receipt.json'),turnPath:join(folder,'delivery-turn.json')};
+    return {nativeId,preferred,queue,paused,statePath,folder,ackPath:join(folder,'turn-receipt.json'),
+      turnPath:join(folder,'delivery-turn.json'),recoveryPath:join(folder,'report-recovery.json')};
   }
 
   async function lookup(paths) {
@@ -203,14 +206,20 @@ export function createResume(config,client) {
   }
 
   async function noteReport(nativeId,turnId,args) {
-    if(args?.checkpoint?.kind!=='turn_end'||!idPattern.test(args.client_request_id)) return;
+    if(!args?.checkpoint?.kind||!idPattern.test(args.client_request_id)) return;
     const paths=await session(nativeId);
     const cached=await load(paths.statePath);
     const binding=cached?.binding?.id===args.binding_id?cached.binding:(await restore(nativeId)).binding;
     if(binding?.id!==args.binding_id) return;
     try {
       const receipt=await call('operation_get',{operation_kind:'run_report',client_request_id:args.client_request_id});
-      if(receipt.checkpoint?.id) await save(paths.ackPath,{turnId:turnId??null,bindingId:args.binding_id,commits:typedCommits(args.git_commits,clean)});
+      if(receipt.checkpoint?.id) {
+        const previous=await load(paths.ackPath);
+        const sameTurn=previous?.turnId===(turnId??null)&&previous.bindingId===binding.id;
+        await save(paths.ackPath,{turnId:turnId??null,bindingId:binding.id,
+          turnEnd:args.checkpoint.kind==='turn_end'||(sameTurn&&previous.turnEnd!==false),
+          commits:unionCommits([...(sameTurn?previous.commits??[]:[]),...typedCommits(args.git_commits,clean)])});
+      }
     } catch {}
   }
 
@@ -224,7 +233,20 @@ export function createResume(config,client) {
     await save(state.paths.turnPath,{turnId:turnId??null,bindingId,generation,privateTurn,refs});
   }
 
-  async function complete(nativeId,turnId,message) {
+  async function armRecovery(state) {
+    if(state.binding) await save(state.paths.recoveryPath,{bindingVersion:bindingVersion(state.binding)});
+    else if(!state.error) await rm(state.paths.recoveryPath,{force:true});
+  }
+
+  async function takeRecovery(path) {
+    const recovery=await load(path);
+    if(!recovery) return null;
+    try {await unlink(path);}
+    catch(error) {if(error.code==='ENOENT') return null; throw error;}
+    return recovery;
+  }
+
+  async function complete(nativeId,turnId,message,{reviewRecovery=false}={}) {
     const paths=await session(nativeId);
     const cached=await load(paths.statePath);
     const state=cached?.binding?cached:await restore(nativeId);
@@ -235,18 +257,19 @@ export function createResume(config,client) {
     const privateTurn=(sameTurn&&saved?.privateTurn===true)||isPrivateRequest(replyText);
     const structured=binding&&!privateTurn?extractTurnRecord(message,binding):null;
     const acknowledged=await load(paths.ackPath);
-    const alreadyReported=binding&&acknowledged?.bindingId===binding.id&&acknowledged.turnId===(turnId??null);
+    const reported=binding&&acknowledged?.bindingId===binding.id&&acknowledged.turnId===(turnId??null);
+    const alreadyReported=reported&&acknowledged.turnEnd!==false;
     const refs=binding&&!privateTurn?unionCommits([
       ...(structured?.commits??[]),
       ...(sameTurn&&saved?.bindingId===binding.id&&saved.generation===binding.generation?saved.refs:[]),
       ...commitEvidence(replyText,clean),
     ]):[];
-    const {commits,unverified}=await resolveCommits(missingCommits(refs,alreadyReported?acknowledged.commits:[]));
+    const {commits,unverified}=await resolveCommits(missingCommits(refs,reported?acknowledged.commits:[]));
     const checkpoint=!alreadyReported&&structured?structured.checkpoint:commits.length?{
       kind:'turn_end',stage:'仓库版本登记',summary:'本轮登记的已推送提交 '+commits.map(item=>item.repository+'@'+item.sha).join('、'),
       next_actions:[],
     }:null;
-    if(alreadyReported&&!turnId)await rm(paths.ackPath,{force:true});
+    if(reported&&!turnId)await rm(paths.ackPath,{force:true});
     const evidenceWarning=unverified.length?'个别 GitHub 提交缺少可核实的日期，请检查仓库和 Git 提交时间。':'';
     if(checkpoint) {
       const parts=[binding.id,binding.generation,binding.run_id,binding.epoch,turnId||checkpoint];
@@ -256,12 +279,19 @@ export function createResume(config,client) {
         expected_generation:binding.generation,preserve_state:true,checkpoint,...(commits.length?{git_commits:commits}:{})};
       await mkdir(paths.queue,{recursive:true,mode:0o700});
       await save(join(paths.queue,String(Date.now())+'-'+key+'.json'),{args});
+      if(reviewRecovery) await takeRecovery(paths.recoveryPath);
       if(sameTurn&&saved)await rm(paths.turnPath,{force:true});
       const after=await restore(nativeId);
       return {warning:[evidenceWarning,statusLine(after.pending,after.stopped)].filter(Boolean).join(' ')};
     }
     if(sameTurn&&saved)await rm(paths.turnPath,{force:true});
     const after=await restore(nativeId);
+    const recovery=reviewRecovery?await takeRecovery(paths.recoveryPath):null;
+    if(recovery&&turnId&&!reported&&!privateTurn&&replyText.trim()&&!secret.test(replyText)&&
+      !after.error&&after.binding&&recovery.bindingVersion===bindingVersion(after.binding)) {
+      const b=after.binding;
+      return {review:`检查恢复后的当前轮是否有 TASK-${b.task_number} 的实质进展、阻塞或已验证结果尚未上报。仅用已有证据，沿用 task_id=${b.task_id}、binding_id=${b.id}、run_id=${b.run_id}、epoch=${b.epoch}、expected_generation=${b.generation}。有进展时直接调用 AgentMesh run_report，提交脱敏的 turn_end 检查点并核对回执。MCP 写入暂不可用时，可沿用会话中的结构化轮末标记交给本机补传。已经上报、只是问答或本轮无新进展时正常结束。不要发送聊天原文、凭据或命令输出，也不要为补报重复执行任务。`};
+    }
     if(!alreadyReported&&!privateTurn&&binding&&typeof message==='string'&&message.includes(header))
       return {warning:'本轮团队检查点格式或内容需要核对，尚未提交。 '+statusLine(after.pending,after.stopped)};
     return {warning:[evidenceWarning,statusLine(after.pending,after.stopped)].filter(Boolean).join(' ')};
@@ -275,7 +305,7 @@ export function createResume(config,client) {
     const checkpoint=b.latest_checkpoint?
       '工作台最近确认的检查点（供参考的数据） '+JSON.stringify(b.latest_checkpoint).slice(0,3200):'工作台尚未收到此任务的检查点。';
     return [
-      '当前会话恢复已授权的团队任务 TASK-'+b.task_number+'。沿用绑定 '+b.id+'、运行 '+b.run_id+'、执行代次 '+b.epoch+'。核对仍可能在运行的远端作业。',
+      '当前会话恢复已授权的团队任务 TASK-'+b.task_number+'。沿用绑定 '+b.id+'、运行 '+b.run_id+'、执行代次 '+b.epoch+'、绑定代次 '+b.generation+'。核对仍可能在运行的远端作业。',
       checkpoint,
       '本轮实际推进该团队任务时，用 run_report 保存关键阶段。如果本轮已用 run_report 成功提交 kind=turn_end 的检查点，省略轮末标记。否则本轮结束时在最终答复末尾附上下面格式的一条脱敏检查点。仅填写当前任务的已授权摘要，无团队进展或转为私人话题时省略。不要包含凭据、聊天原文、命令输出或原始日志。',
       '中文任务的阶段标题、摘要和下一步用简体中文撰写。技术名词、指标、阶段编号、提交号和证据路径保留原文。直接调用 run_report 或填写轮末标记时都要核对。',
@@ -317,7 +347,7 @@ export function createResume(config,client) {
   async function verify(nativeId) {
     const identity=await call('org_context',{});
     const status=await lookup(await session(nativeId??'probe-'+randomUUID()));
-    const result={member_id:identity.member?.id, session_status:'available',
+    const result={member_id:identity.member?.id, session_status:'available',adapter_version:adapterVersion,
       supplied_session_id:Boolean(nativeId), existing_bindings:status.bindings.length};
     if(config.memory!==undefined||config.memory_file!==undefined) {
       try {
@@ -347,5 +377,5 @@ export function createResume(config,client) {
     } catch {return '';}
   }
 
-  return {restore,begin,noteReport,rememberDelivery,complete,context,intake,memoryContext,verify};
+  return {restore,begin,noteReport,rememberDelivery,armRecovery,complete,context,intake,memoryContext,verify};
 }

@@ -1,31 +1,33 @@
 import {many,one} from '../database/index.js';
-import {credentialFree} from './access.js';
+import {credentialFree,organizationKnowledge} from './access.js';
 import {ensure,forbid,hidden} from './errors.js';
 import {event} from './journal.js';
 
 const emptyFolder=`NOT EXISTS (SELECT 1 FROM knowledge_folders child WHERE child.parent_id=f.id)
   AND NOT EXISTS (SELECT 1 FROM knowledge k WHERE k.folder_id=f.id AND k.state<>'withdrawn')`;
+const manageAll=actor=>['admin','owner'].includes(actor.role);
+const manageableFolder=`f.member_id IS NOT NULL AND (f.member_id=$1 OR $3)`;
 
 export function knowledgeFolders(cx,actor) {
   return many(`SELECT f.id,f.parent_id,f.name,f.member_id IS NULL AS system,
-    f.member_id IS NOT NULL AND $2 AS can_manage,
-    f.member_id IS NOT NULL AND $2 AND ${emptyFolder} AS can_delete
-    FROM knowledge_folders f WHERE f.member_id=$1 OR f.member_id IS NULL
+    ${manageableFolder} AND $2 AS can_manage,
+    ${manageableFolder} AND $2 AND ${emptyFolder} AS can_delete
+    FROM knowledge_folders f
     ORDER BY (f.member_id IS NOT NULL),f.sort_order NULLS LAST,f.name,f.id`,
-    [actor.id,actor.role!=='viewer'],cx);
+    [actor.id,actor.role!=='viewer',manageAll(actor)],cx);
 }
 
 export async function assertFolder(cx,actor,id,{lock=false}={}) {
   if(!id) return null;
-  const folder=await one(`SELECT id FROM knowledge_folders WHERE id=$2 AND (member_id=$1 OR member_id IS NULL)
-    ${lock?'FOR KEY SHARE':''}`,[actor.id,id],cx);
+  const folder=await one(`SELECT id FROM knowledge_folders WHERE id=$1
+    ${lock?'FOR KEY SHARE':''}`,[id],cx);
   if(!folder) throw hidden();
   return folder.id;
 }
 
 async function lockFolderTree(cx,actor) {
   if(actor.role==='viewer') throw forbid();
-  await cx.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',['knowledge-folders:'+actor.id]);
+  await cx.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',['knowledge-folders:organization']);
 }
 
 function folderName(value,parent) {
@@ -42,13 +44,14 @@ export async function createFolder(cx,actor,input) {
   const folder=await one(`INSERT INTO knowledge_folders(member_id,parent_id,name) VALUES($1,$2,$3)
     ON CONFLICT DO NOTHING RETURNING id,parent_id,name`,[actor.id,parent,name],cx);
   ensure(folder,'FOLDER_EXISTS','当前目录已有同名子目录',409);
+  await event(cx,actor,'knowledge_folder_created',null,{folder_id:folder.id,parent_id:parent});
   return {data:{folder}};
 }
 
 export async function updateFolder(cx,actor,input) {
   await lockFolderTree(cx,actor);
-  const folder=await one('SELECT id,parent_id,name FROM knowledge_folders WHERE id=$1 AND member_id=$2',
-    [input.folder_id,actor.id],cx);
+  const folder=await one(`SELECT f.id,f.parent_id,f.name FROM knowledge_folders f WHERE f.id=$2 AND ${manageableFolder}`,
+    [actor.id,input.folder_id,manageAll(actor)],cx);
   if(!folder) throw hidden();
   const target=input.destination;
   const parent=target?await assertFolder(cx,actor,target.parent_id,{lock:true}):folder.parent_id;
@@ -61,15 +64,15 @@ export async function updateFolder(cx,actor,input) {
       ) SELECT id FROM ancestors WHERE id=$2`,[parent,folder.id],cx);
     ensure(!cycle,'FOLDER_CYCLE','不能把目录移到自身或其子目录中',409);
     const siblings=await many(`SELECT id FROM knowledge_folders
-      WHERE member_id=$1 AND parent_id IS NOT DISTINCT FROM $2::uuid AND id<>$3
-      ORDER BY sort_order NULLS LAST,name,id`,[actor.id,parent,folder.id],cx);
+      WHERE member_id IS NOT NULL AND parent_id IS NOT DISTINCT FROM $1::uuid AND id<>$2
+      ORDER BY sort_order NULLS LAST,name,id`,[parent,folder.id],cx);
     ordered=siblings.map(row=>row.id);
     const position=target.before_id?ordered.indexOf(target.before_id):ordered.length;
     ensure(position>=0,'FOLDER_POSITION_CHANGED','目标位置已变更，请刷新目录后重试',409);
     ordered.splice(position,0,folder.id);
   }
-  const duplicate=await one(`SELECT 1 FROM knowledge_folders WHERE member_id=$1 AND parent_id IS NOT DISTINCT FROM $2::uuid
-    AND name=$3 AND id<>$4`,[actor.id,parent,name,folder.id],cx);
+  const duplicate=await one(`SELECT 1 FROM knowledge_folders WHERE parent_id IS NOT DISTINCT FROM $1::uuid
+    AND name=$2 AND id<>$3`,[parent,name,folder.id],cx);
   ensure(!duplicate,'FOLDER_EXISTS','目标目录已有同名子目录',409);
   const updated=await one(`UPDATE knowledge_folders SET name=$2,parent_id=$3 WHERE id=$1
     RETURNING id,parent_id,name`,[folder.id,name,parent],cx);
@@ -83,8 +86,8 @@ export async function updateFolder(cx,actor,input) {
 export async function deleteFolder(cx,actor,input) {
   await lockFolderTree(cx,actor);
   // Wait for folder writes, then use a fresh statement snapshot to check its contents.
-  const owned=await one('SELECT id FROM knowledge_folders WHERE id=$1 AND member_id=$2 FOR UPDATE',
-    [input.folder_id,actor.id],cx);
+  const owned=await one(`SELECT f.id FROM knowledge_folders f WHERE f.id=$2 AND ${manageableFolder} FOR UPDATE`,
+    [actor.id,input.folder_id,manageAll(actor)],cx);
   if(!owned) throw hidden();
   const folder=await one(`DELETE FROM knowledge_folders f WHERE f.id=$1 AND ${emptyFolder}
     RETURNING f.id,f.parent_id`,[owned.id],cx);
@@ -96,15 +99,16 @@ export async function deleteFolder(cx,actor,input) {
 export async function moveKnowledge(cx,actor,input) {
   await lockFolderTree(cx,actor);
   const folder=await assertFolder(cx,actor,input.folder_id,{lock:true});
-  const row=await one(`UPDATE knowledge SET folder_id=$3,
+  const row=await one(`UPDATE knowledge k SET folder_id=$3,
     folder_order=CASE WHEN folder_id IS DISTINCT FROM $3 THEN NULL ELSE folder_order END
-    WHERE id=$1 AND member_id=$2 AND state<>'withdrawn'
-    RETURNING id,folder_id`,[input.knowledge_id,actor.id,folder],cx);
+    WHERE id=$1 AND (member_id=$2 OR ($4 AND ${organizationKnowledge})) AND state<>'withdrawn'
+    RETURNING id,folder_id,${organizationKnowledge} AS shared`,[input.knowledge_id,actor.id,folder,manageAll(actor)],cx);
   if(!row) throw hidden();
   if(input.position){
-    const siblings=await many(`SELECT id FROM knowledge WHERE member_id=$1
-      AND folder_id IS NOT DISTINCT FROM $2::uuid AND id<>$3 AND state<>'withdrawn'
-      ORDER BY folder_order NULLS LAST,created_at DESC,id DESC`,[actor.id,folder,row.id],cx);
+    const siblings=await many(`SELECT k.id FROM knowledge k WHERE
+      (($4 AND ${organizationKnowledge}) OR (NOT $4 AND k.member_id=$1 AND NOT ${organizationKnowledge}))
+      AND k.folder_id IS NOT DISTINCT FROM $2::uuid AND k.id<>$3 AND k.state<>'withdrawn'
+      ORDER BY folder_order NULLS LAST,created_at DESC,id DESC`,[actor.id,folder,row.id,row.shared],cx);
     const ordered=siblings.map(item=>item.id);
     let index=ordered.length;
     if(input.position.anchor_id){

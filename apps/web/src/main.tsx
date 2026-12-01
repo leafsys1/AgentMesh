@@ -4,8 +4,10 @@ import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider,useQueryClient } from '@tanstack/react-query';
 import { ApiError, ErrorMessage, Field, Icon, Link, Loading, api, go, useData, useRoute, type Identity } from './core';
 import { TaskPage, WorkPage } from './tasks';
+import { AgentsPage } from './agents';
 import { AccessPage, ArtifactsPage, AuditPage, KnowledgePage, MembersPage, NotificationsPage, ResourcesPage } from './pages';
 import { ReportsPage } from './reports-page';
+import { ResultsPage, ResultDetailPage } from './results-page';
 import { ProjectMemoryPage } from './project-memory';
 import { McpLogsPage } from './mcp-logs';
 import { RepositoriesPage } from './repositories';
@@ -16,7 +18,7 @@ import './mesh.css';
 import './reading-workspace.css';
 
 const sections=[
-  {title:'工作空间',links:[['/','我的工作','home'],['/tasks','团队任务','board']]},
+  {title:'工作空间',links:[['/','成果看板','home'],['/tasks','团队任务','board'],['/agents','智能体','terminal']]},
   {title:'成果与资源',links:[['/artifacts','产物和记忆','artifact'],['/task-logs','任务检查点','logs'],['/knowledge','知识','knowledge'],['/reports','日报','reports'],['/resources','计算资源','resources'],['/repositories','仓库看板','code']]},
   {title:'组织管理',links:[['/access','MCP 接入','access'],['/logs/mcp','日志查看','logs'],['/members','成员与设置','people'],['/audit','操作审计','audit']]},
 ];
@@ -63,6 +65,7 @@ function Layout({me}:{me:Identity}){
   const memory=pathname==='/project-memory';
   const taskWorkspace=pathname==='/'||pathname==='/tasks'||legacyProject;
   const taskId=/^\/tasks\/([a-f0-9-]{36})$/.exec(pathname)?.[1];
+  const resultId=/^\/results\/([a-f0-9-]{36})$/.exec(pathname)?.[1];
   const taskData=useData('/tasks/'+(taskId||''),Boolean(taskId));
   useEffect(()=>{
     if(legacyProject)go('/tasks'+route.slice('/projects'.length),true);
@@ -70,7 +73,7 @@ function Layout({me}:{me:Identity}){
   const notices=useData('/notifications',true,12000);
   const isAdmin=['admin','owner'].includes(me.member.role);
   const count=notices.data?.notifications?.filter((n:{read_at?:string})=>!n.read_at).length||0;
-  const navPath=taskId||legacyProject?'/tasks':memory?'/artifacts':pathname;
+  const navPath=resultId?'/':taskId||legacyProject?'/tasks':memory?'/artifacts':pathname;
   const group=sections.find(g=>g.links.some(([url])=>url===navPath));
   const item=group?.links.find(([url])=>url===navPath);
   const memoryLogs=pathname==='/logs/mcp'&&new URLSearchParams(route.split('?')[1]).get('view')==='memory';
@@ -88,8 +91,10 @@ function Layout({me}:{me:Identity}){
     return()=>{events.close();clearTimeout(refill);};
   },[me.member.id,cache]);
   function content(){
-    if(pathname==='/')return <WorkPage me={me} mine key="mine"/>;
+    if(pathname==='/')return <ResultsPage me={me}/>;
+    if(resultId)return <ResultDetailPage me={me} id={resultId} key={resultId}/>;
     if(pathname==='/tasks'||legacyProject)return <WorkPage me={me} key="team"/>;
+    if(pathname==='/agents')return <AgentsPage/>;
     if(taskId)return <TaskPage key={taskId} me={me} id={taskId}/>;
     if(pathname==='/artifacts'||memory)return <ArtifactsAndMemoryPage me={me} memory={memory}/>;
     if(pathname==='/task-logs')return <TaskLogsPage me={me}/>;
@@ -103,13 +108,13 @@ function Layout({me}:{me:Identity}){
     if(pathname==='/members'&&isAdmin)return <MembersPage me={me}/>;
     if(pathname==='/audit'&&isAdmin)return <AuditPage/>;
     if(pathname==='/notifications')return <NotificationsPage/>;
-    return <section><h2>页面无法访问</h2><Link className="button" to="/">回到我的工作</Link></section>;
+    return <section><h2>页面无法访问</h2><Link className="button" to="/">回到成果看板</Link></section>;
   }
-  const reading=taskWorkspace||Boolean(taskId)||group===sections[1]||['/logs/mcp','/notifications'].includes(pathname)||pathname==='/audit'&&isAdmin;
+  const reading=taskWorkspace||Boolean(taskId||resultId)||group===sections[1]||['/logs/mcp','/notifications'].includes(pathname)||pathname==='/audit'&&isAdmin;
   const pageTitle=pathname==='/notifications'?'站内通知':pathname==='/help'?'帮助':item?.[1]||'页面无法访问';
   const parentTitle=group?.title||(pathname==='/notifications'||pathname==='/help'?sections[0].title:undefined);
   const taskNumber=taskData.data?.task?.number;
-  const nested=Boolean(taskId||memoryLogs);
+  const nested=Boolean(taskId||resultId||memoryLogs);
   return <div className={'app-layout compact-layout'+(reading?' reading-layout':'')+(taskId?' task-detail-layout':'')}>
     {drawer&&<button className="drawer-overlay" aria-label="关闭导航" onClick={()=>setDrawer(false)}/>}
     <aside className={'sidebar'+(drawer?' open':'')} aria-label="主导航">
@@ -128,7 +133,7 @@ function Layout({me}:{me:Identity}){
           {parentTitle&&<><span>{parentTitle}</span><Icon name="right"/></>}
           {nested&&item&&<><Link to={item[0]}>{item[1]}</Link><Icon name="right"/></>}
           {taskId?<strong aria-current="page">{taskNumber?'TASK-'+taskNumber:'任务详情'}</strong>:
-            <h1 aria-current="page">{memoryLogs?'工作记忆':pageTitle}</h1>}
+            <h1 aria-current="page">{resultId?'成果详情':memoryLogs?'工作记忆':pageTitle}</h1>}
         </nav>
         <div className="top-tools"><Link className="button small" to="/access"><Icon name="access"/> MCP 接入</Link>
           <Link className="button small top-help" to="/help" aria-label="帮助" title="帮助" aria-current={pathname==='/help'?'page':undefined}><Icon name="help"/><span>帮助</span></Link>

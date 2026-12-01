@@ -1,12 +1,12 @@
 import {useEffect,useState,type DragEvent,type ReactNode} from 'react';
 import {ActionForm,Empty,Field,Icon,useData,val,write,type Row} from './core';
 
-export type Folder={id:string;parent_id:string|null;name:string;can_manage:boolean;can_delete:boolean};
+export type Folder={id:string;parent_id:string|null;name:string;system:boolean;can_manage:boolean;can_delete:boolean};
 export type FolderPlacement={parent_id:string|null;before_id?:string};
 export type FilePosition={anchor_id?:string;side?:'before'|'after'};
 type DropZone='before'|'after'|'inside';
 type DragSource={kind:'folder'|'file';id:string};
-type DropTarget=DragSource&{parent:string|null;manageable:boolean};
+type DropTarget=DragSource&{parent:string|null;system?:boolean};
 
 function folderContains(index:Map<string,Folder>,ancestor:string,id:string|null){
   for(let current=id;current;current=index.get(current)?.parent_id??null){
@@ -38,10 +38,10 @@ export function MoveFolderForm({folders,folder,close}:{folders:Folder[];folder:F
     .map(node=>({id:node.id,path:folderPath(folders,node.id)})).sort((a,b)=>a.path.localeCompare(b.path,'zh'));
   const [parent,setParent]=useState(folder.parent_id||'');
   const [before,setBefore]=useState(()=>{
-    const siblings=folders.filter(node=>node.can_manage&&node.parent_id===folder.parent_id);
+    const siblings=folders.filter(node=>!node.system&&node.parent_id===folder.parent_id);
     return siblings[siblings.findIndex(node=>node.id===folder.id)+1]?.id||'';
   });
-  const siblings=folders.filter(node=>node.can_manage&&node.id!==folder.id&&node.parent_id===(parent||null));
+  const siblings=folders.filter(node=>!node.system&&node.id!==folder.id&&node.parent_id===(parent||null));
   return <ActionForm title="移动目录" label="确认移动" close={close}
     action={(v,key)=>write('/knowledge/folders/'+folder.id,{
       destination:{parent_id:val(v,'parent_id')||null,before_id:val(v,'before_id')||undefined},
@@ -66,8 +66,8 @@ function TreeNotes({folder,scope,items,renderNote}:{
   return (items||notes.data?.items||[]).map(entry=>renderNote(entry,folder));
 }
 
-export function KnowledgeTree({folders,folder,scope,current,entries,memberId,selectFolder,selectItem,onMove,onMoveFile,movePending}:{
-  folders:Folder[];folder:string;scope:string;current:string;entries:Row[];memberId:string;
+export function KnowledgeTree({folders,folder,scope,current,entries,selectFolder,selectItem,onMove,onMoveFile,movePending}:{
+  folders:Folder[];folder:string;scope:string;current:string;entries:Row[];
   selectFolder:(id:string)=>void;selectItem:(id:string,folder:string)=>void;
   onMove:(id:string,placement:FolderPlacement)=>void;
   onMoveFile:(id:string,folder:string|null,position:FilePosition)=>void;movePending:boolean;
@@ -90,7 +90,7 @@ export function KnowledgeTree({folders,folder,scope,current,entries,memberId,sel
   const endDrag=()=>{setDragging(null);setDrop(null);};
   function handleDrop(event:DragEvent<HTMLElement>,target:DropTarget|null,commit=false){
     if(!dragging||movePending||(target?.kind===dragging.kind&&target.id===dragging.id))return;
-    if(target?.kind==='file'&&(dragging.kind!=='file'||!target.manageable))return;
+    if(target?.kind==='file'&&dragging.kind!=='file')return;
     const {top,height}=event.currentTarget.getBoundingClientRect();
     const offset=(event.clientY-top)/height;
     let zone:DropZone='inside';
@@ -109,9 +109,9 @@ export function KnowledgeTree({folders,folder,scope,current,entries,memberId,sel
       onMoveFile(dragging.id,parent,target?.kind==='file'&&zone!=='inside'?{anchor_id:target.id,side:zone}:{});
       return;
     }
-    const siblings=(children.get(parent||'root')||[]).filter(node=>node.can_manage&&node.id!==dragging.id);
-    const before=zone==='inside'?undefined:!target?.manageable?siblings[0]?.id:
-      siblings[siblings.findIndex(node=>node.id===target.id)+(zone==='after'?1:0)]?.id;
+    const siblings=(children.get(parent||'root')||[]).filter(node=>!node.system&&node.id!==dragging.id);
+    const before=zone==='inside'?undefined:target?.system?siblings[0]?.id:
+      siblings[siblings.findIndex(node=>node.id===target?.id)+(zone==='after'?1:0)]?.id;
     onMove(dragging.id,{parent_id:parent,before_id:before});
   }
   function leaveDrop(event:DragEvent<HTMLElement>,id:string){
@@ -139,9 +139,9 @@ export function KnowledgeTree({folders,folder,scope,current,entries,memberId,sel
   }
   const renderNote=(entry:Row,path:string)=>{
     const source:DragSource={kind:'file',id:entry.id};
-    const manageable=entry.member_id===memberId;
+    const manageable=Boolean(entry.can_move);
     return <li className="knowledge-tree-row" key={entry.id}
-      {...dropProps({...source,parent:path==='root'?null:path,manageable})}>
+      {...dropProps({...source,parent:path==='root'?null:path})}>
       <button className="knowledge-tree-name knowledge-tree-note" type="button" title={entry.title}
         aria-current={current===entry.id?'true':undefined} {...dragProps(source,manageable)} onClick={()=>selectItem(entry.id,path)}>
         <Icon name="artifact"/><span>{entry.title}</span></button>
@@ -157,7 +157,7 @@ export function KnowledgeTree({folders,folder,scope,current,entries,memberId,sel
     const source:DragSource={kind:'folder',id};
     const expanded=opened.has(id);
     return <li key={id}>
-      <div className="knowledge-tree-row" {...dropProps({...source,parent:node.parent_id,manageable:can_manage})}>
+      <div className="knowledge-tree-row" {...dropProps({...source,parent:node.parent_id,system:node.system})}>
         <button className="knowledge-tree-toggle" type="button" title={expanded?'折叠':'展开'}
           aria-label={(expanded?'折叠':'展开')+name} aria-expanded={expanded} onClick={()=>toggle(id)}>
           <Icon name={expanded?'down':'right'}/></button>

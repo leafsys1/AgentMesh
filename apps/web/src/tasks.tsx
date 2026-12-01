@@ -241,6 +241,7 @@ export function TaskPage({me,id}:{me:Identity;id:string}){
   const artifacts:Row[]=data.artifacts||[];
   const docVersions=artifacts.filter(a=>a.kind!=='local_reference');
   const activeSubmission=task.status==='in_review'?data.submissions?.find((s:Row)=>!s.decision&&s.task_version===task.version):undefined;
+  const canReviewSubmission = activeSubmission && flags.review && (task.owner_id === member || activeSubmission.member_id !== member);
   const pendingHandoff=data.handoffs?.find((x:Row)=>x.state==='pending');
   const update=async(path:string,body:Row,method='POST')=>{setError(null);setUpdating(true);try{
     await write(path,body,method);await cache.invalidateQueries({queryKey:['hub']});}catch(cause){setError(cause);}finally{setUpdating(false);}};
@@ -340,7 +341,7 @@ export function TaskPage({me,id}:{me:Identity;id:string}){
         {editable&&ownerRun&&<button className="button primary" onClick={()=>void continueInAgent()}><Icon name="copy"/>
           {copiedTask===id?'已复制，发给 Agent':'复制 Agent 接续指令'}</button>}
         {flags.reopen_review&&<button className="button" onClick={()=>show('reopen',task)}>回退到推进中</button>}
-        {activeSubmission&&flags.review&&activeSubmission.member_id!==member&&<button className="button primary" onClick={()=>show('review')}>审核验收</button>}
+        {canReviewSubmission&&<button className="button primary" onClick={()=>show('review')}>审核验收</button>}
       </div>
     </header>
     <div className="tabs task-detail-tabs" role="tablist" aria-label="任务详情">{tabs.map(([value,label])=><button role="tab" aria-selected={tab===value} key={value} onClick={()=>setTab(value)}>{label}</button>)}</div>
@@ -356,11 +357,11 @@ export function TaskPage({me,id}:{me:Identity;id:string}){
       </Panel>
       <Panel title="执行与交付">
         <dl className="facts"><dt>执行代次</dt><dd>{task.epoch||'—'}</dd><dt>最近上报</dt><dd>{run?<ReportRecency task={task} run={run}/>:'未收到更新'}</dd>
-          <dt>当前自报阶段</dt><dd>{run?.stage||'—'}</dd><dt>审核者</dt><dd>{task.reviewer_id||'项目审核者'}</dd><dt>任务版本</dt><dd>{task.version}</dd></dl>
+          <dt>当前自报阶段</dt><dd>{run?.stage||'—'}</dd><dt>审核者</dt><dd>{task.reviewer_id ? `任务归属人、${task.reviewer_id}` : '任务归属人及项目审核者'}</dd><dt>任务版本</dt><dd>{task.version}</dd></dl>
         <div className="row-actions">
           {editable&&!run&&(task.owner_id===member||flags.maintain)&&<button className="button" onClick={()=>show('assign')}>指派任务</button>}
           {editable&&ownerRun&&binding&&docVersions.length>0&&<button className="button" onClick={()=>show('submit')}>提交验收</button>}
-          {activeSubmission&&flags.review&&(activeSubmission.member_id!==member||task.visibility==='private')&&<button className="button" onClick={()=>show('review')}>查看并审核</button>}
+          {canReviewSubmission&&<button className="button" onClick={()=>show('review')}>查看并审核</button>}
           {editable&&run&&(ownerRun||flags.maintain)&&<button className="button" onClick={()=>show('release')}>释放责任</button>}
           {!closed&&(task.owner_id===member||flags.maintain)&&<button className="button danger" onClick={()=>show('cancel')}>取消任务</button>}
         </div>

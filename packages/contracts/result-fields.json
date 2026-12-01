@@ -1,0 +1,9 @@
+{
+  "hardware": "硬件与卡数",
+  "network": "组网",
+  "topology": "拓扑与部署形态",
+  "software": "软件环境与版本",
+  "parameters": "环境与运行参数",
+  "patches": "补丁与提交",
+  "methodology": "测试口径与验收标准"
+}

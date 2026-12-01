@@ -8,7 +8,7 @@ import { json, many, one, transaction } from '../database/index.js';
 import { bindingAccess, credentialFree, taskAccess } from './access.js';
 import { ensure, hidden } from './errors.js';
 import { event } from './journal.js';
-import {renderOffice} from '../knowledge/office-preview.js';
+import {excelExtensions,renderOffice} from '../knowledge/office-preview.js';
 import knowledgeFiles from '../contracts/knowledge-files.json' with {type:'json'};
 
 const csv='text/csv';
@@ -23,6 +23,7 @@ export function artifactPreviewFormat(row) {
   if(row.kind==='inline_text') return row.mime==='text/markdown'?'markdown':'text';
   if(row.kind!=='object') return null;
   const extension=path.extname(row.filename.toLowerCase());
+  if(excelExtensions.has(extension)) return Number(row.bytes)<=knowledgeFiles.maxFileBytes?'excel':null;
   const format=Object.hasOwn(knowledgeFiles.formats,extension)?knowledgeFiles.formats[extension]:null;
   if(format==='word'||format==='powerpoint') return Number(row.bytes)<=knowledgeFiles.maxFileBytes?'office':null;
   if(format) return format;
@@ -263,7 +264,7 @@ export async function artifactPreview(cx,actor,id,render=false) {
   const format=artifactPreviewFormat(row);
   ensure(format,'PREVIEW_UNAVAILABLE','此格式可下载后在本地打开',409);
   if(render) {
-    if(format==='office') {
+    if(format==='office'||format==='excel') {
       let pending=officePreviews.get(row.id);
       if(!pending) {
         ensure(officePreviews.size<2,'PREVIEW_BUSY','文档预览暂忙，请稍后重试',503);
@@ -274,7 +275,7 @@ export async function artifactPreview(cx,actor,id,render=false) {
       const body=await pending.catch(()=>null);
       ensure(body,'PREVIEW_UNAVAILABLE','无法转换此文档，可下载原文件',409);
       await authorizedArtifact(cx,actor,id);
-      return {mime:'application/pdf',body};
+      return format==='excel'?{mime:'text/html; charset=utf-8',body,allowScripts:false}:{mime:'application/pdf',body};
     }
     const mime=format==='html'?'text/html; charset=utf-8':format==='pdf'?'application/pdf':
       format==='image'?images[path.extname(row.filename.toLowerCase())]:undefined;

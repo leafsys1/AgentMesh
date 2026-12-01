@@ -5,6 +5,7 @@ const toolDescriptions = {
   session_status:'查询会话关联状态',task_claim:'领取任务',run_join:'接续任务执行',run_report:'记录任务进展',
   document_save:'保存选定文档',document_read:'读取成果文档',artifact_manage:'管理任务成果',task_submit:'提交任务审核',
   task_review:'审核任务成果',operation_get:'查询操作回执',knowledge_search:'检索工作知识',
+  knowledge_browse:'浏览组织知识目录',
   knowledge_propose:'提交知识草稿',knowledge_publish:'发布知识',session_detach:'停止会话上报或撤回共享',task_handoff:'办理任务交接',
   report_generate:'生成日报草稿',resource_register:'登记计算资源',
   report_list:'查看日报',report_update:'编辑、发布或删除日报',resource_list:'查看计算资源',reservation_manage:'预约或释放计算卡',

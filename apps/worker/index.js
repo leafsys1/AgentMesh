@@ -1,3 +1,4 @@
+import { provisionAgent } from '../../packages/domain/agent-runtime.js';
 import { readdir, stat, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -15,6 +16,7 @@ import { recordMemoryJob } from '../../packages/knowledge/activity.js';
 import { checkpointMemory, restoreCheckpointDelivery, scheduleDeliveryRepairs } from '../../packages/domain/delivery.js';
 import { HubError } from '../../packages/domain/errors.js';
 import { scheduleGitHubSync,syncGitHub } from '../../packages/domain/github-monitor.js';
+import { finishResult,prepareResult } from '../../packages/domain/results.js';
 
 const shutdown=new AbortController();
 for(const signal of ['SIGINT','SIGTERM']) process.once(signal,()=>shutdown.abort());
@@ -22,8 +24,10 @@ const objects=path.resolve(process.env.HUB_OBJECT_DIR || '.run/objects');
 
 async function claim(lane) {
   return transaction(cx=>one(`UPDATE jobs SET state='working',attempts=attempts+1,
-    locked_until=now()+CASE WHEN kind IN ('daily_compilation','checkpoint_localize','github_sync') THEN interval '5 minutes' ELSE interval '3 minutes' END
-    WHERE id=(SELECT id FROM jobs WHERE (CASE WHEN kind IN ('daily_compilation','knowledge_preview','checkpoint_localize','github_sync') THEN kind ELSE 'upkeep' END)=$1
+    locked_until=now()+CASE WHEN kind='result_compile' THEN interval '20 minutes'
+      WHEN kind='agent_provision' THEN interval '10 minutes'
+      WHEN kind IN ('daily_compilation','checkpoint_localize','github_sync') THEN interval '5 minutes' ELSE interval '3 minutes' END
+    WHERE id=(SELECT id FROM jobs WHERE (CASE WHEN kind IN ('daily_compilation','knowledge_preview','checkpoint_localize','github_sync','result_compile','agent_provision') THEN kind ELSE 'upkeep' END)=$1
       AND run_after<=now() AND
       (state IN('pending','retry') OR (state='working' AND locked_until<now()))
       ORDER BY run_after,created_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *`,[lane],cx));
@@ -179,8 +183,27 @@ async function dailyCompilation(job) {
     return {state:'failed',error:String(error.code||error.name).slice(0,80),telemetry:error.modelRun};
   }
 }
+async function resultCompilation(job) {
+  let prepared;
+  try{
+    prepared=await prepareResult(db,job);
+    if(!prepared)return {state:'skipped',error:'RESULT_SOURCE_CHANGED'};
+    if(prepared.completed)return {state:'done'};
+    if(!prepared.material.sources.length){
+      const applied=await transaction(cx=>finishResult(cx,job,prepared,null));
+      return applied?{state:'failed',error:'RESULT_NO_READABLE_DATA'}:{state:'skipped',error:'RESULT_SOURCE_CHANGED'};
+    }
+    const {output,telemetry}=await compileDaily({scope:{kind:'result'},actor:prepared.actor,material:prepared.material});
+    const applied=await transaction(cx=>finishResult(cx,job,prepared,output));
+    return {state:applied?'done':'skipped',error:applied?null:'RESULT_SOURCE_CHANGED',telemetry};
+  }catch(error){
+    if(prepared&&!prepared.completed)await transaction(cx=>finishResult(cx,job,prepared,null)).catch(()=>{});
+    return {state:'failed',error:String(error.code||error.name).slice(0,80),telemetry:error.modelRun};
+  }
+}
 const handlers={derive,retain,forget,delivery_reconcile:deliveryReconcile,email:mail,
   report_synthesize:()=>({state:'skipped'}),daily_compilation:dailyCompilation,
+  result_compile:resultCompilation,agent_provision:provisionAgent,
   checkpoint_localize:job=>localizeCheckpointJob(db,job),
   github_sync:job=>syncGitHub(db,job.payload.repository,shutdown.signal),
   knowledge_preview:job=>renderKnowledgePreview(db,job)};
@@ -219,5 +242,5 @@ async function runLane(lane) {
     catch(error) {if(error.name!=='AbortError') throw error;}
   }
 }
-try {await Promise.all(['upkeep','daily_compilation','knowledge_preview','checkpoint_localize','github_sync'].map(runLane));}
+try {await Promise.all(['upkeep','daily_compilation','knowledge_preview','checkpoint_localize','github_sync','result_compile','agent_provision'].map(runLane));}
 finally {await db.end();}

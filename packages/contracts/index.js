@@ -120,7 +120,7 @@ export const taskCreationForm = {
 
 export const tools = {
   org_context: {
-    desc: '只读入口。员工问「看看有没有待接的新任务」「有什么任务可领」时直接调用 org_context({})，用 claimable_tasks 回答，逐项给出 TASK 编号、标题和项目。claimable_tasks 由服务端按当前账号和领取规则筛选，含指派给本人及未指派的可领任务。已有项目 ID 时才用项目过滤。查看清单不会关联或领取。',
+    desc: '只读入口。新会话首条明确交办团队工作或首次启动团队工作 Goal，且已查明未关联时，可用 org_context 获取可领取任务。优先用一次原生提问提供已有任务、新建并关联、保持私人，等员工确认再写入。普通问答和私人话题不触发。员工问「看看有没有待接的新任务」「有什么任务可领」时直接调用 org_context({})，用 claimable_tasks 回答，逐项给出 TASK 编号、标题和项目。claimable_tasks 由服务端按当前账号和领取规则筛选，含指派给本人及未指派的可领任务。已有项目 ID 时才用项目过滤。查看清单不会关联或领取。',
     read: true, schema: object({ project_id: text(160,0).nullish().transform(value=>value||undefined)
       .describe('可选过滤，通常省略或传 null。使用项目工具返回的 ID。') }),
   },
@@ -172,7 +172,7 @@ export const tools = {
     }),
   },
   session_status: {
-    desc: '按本人绑定、指定任务或当前会话的稳定标识查已有协作状态，查询不会附着新会话。按会话查询会返回最近检查点及 can_report。提供 binding_id 时读取该绑定，若同时提供会话标识则核对其是否一致。原会话恢复时沿用有效的 binding_id、run_id、epoch 和 generation。',
+    desc: '按本人绑定、指定任务或当前会话的稳定标识查已有协作状态，查询不会附着新会话。新会话首条明确交办团队工作或首次启动团队工作 Goal 时，可先只读核对当前会话是否已关联。已关联、已提醒或已选择私人的会话跳过归属提醒。按会话查询会返回最近检查点及 can_report。提供 binding_id 时读取该绑定，若同时提供会话标识则核对其是否一致。原会话恢复时沿用有效的 binding_id、run_id、epoch 和 generation。',
     read: true, schema: object({ binding_id: optionalId, task_id: optionalId, native_session_ref: text(120).optional() })
       .refine(v=>Boolean(v.binding_id || v.task_id || v.native_session_ref)),
   },
@@ -223,7 +223,7 @@ export const tools = {
     }),
   },
   task_review: {
-    desc: '授权审核者处理已提交的成果。先读任务验收项和最近的提交记录。',
+    desc: '任务归属人或授权审核者处理已提交的成果。归属人可审核自己或其 Agent 的提交，其他审核者审核他人提交。先读任务验收项和最近的提交记录。',
     schema: object({ ...req, submission_id:id, decision:z.enum(['accepted','changes_requested','rejected']),
       expected_version:version, note:text(4000) }),
   },
@@ -233,12 +233,17 @@ export const tools = {
       .refine(v=>Boolean(v.operation_id || (v.client_request_id && v.operation_kind))),
   },
   knowledge_search: {
-    desc: '检索有权查看的工作知识。历史接续用结果的 task_id 或任务编号，再用 task_get 读最新检查点和执行状态。语义召回仅提供候选。可查个人、项目、任务及共享集合。',
+    desc: '检索有权查看的工作知识。scope_selector=library 搜索部门全员可见的已发布知识，查看组织目录使用 knowledge_browse。历史接续用结果的 task_id 或任务编号，再用 task_get 读最新检查点和执行状态。语义召回仅提供候选。',
     read: true, schema: object({
       query: text(140), project_id: optionalId, author_filter: account.optional(),
-      scope_selector: z.enum(['authorized','personal','project','task','shared']).default('authorized'),
+      scope_selector: z.enum(['authorized','library','personal','project','task','shared']).default('authorized'),
       task_id: optionalId, limit: z.number().int().min(1).max(30).default(15),
     }),
+  },
+  knowledge_browse: {
+    desc: '只读浏览部门全员共用的知识目录。传 {} 返回完整目录树及顶层文档，传 folder_id 查看对应目录下的文件，传返回的 next_cursor 为 before 翻页。单独传 knowledge_id 读取一条已发布知识正文和附件信息。草稿、源任务和项目记忆另按各自权限管理。',
+    read:true,schema:object({folder_id:optionalId,knowledge_id:optionalId,before:optionalId})
+      .refine(input=>!input.knowledge_id||(!input.folder_id&&!input.before)),
   },
   knowledge_propose: {
     desc: '提交 Wiki 草稿、复盘或记忆候选。必须有当前绑定或用户对发布的明确确认，且来源引用可验证。',
@@ -248,8 +253,8 @@ export const tools = {
     }),
   },
   knowledge_publish: {
-    desc: '按用户明确同意发布指定知识草稿。作者可发布本人已选任务受众的草稿，审核者和维护者也可按权限发布。服务端核对来源许可和任务可见范围。',
-    schema: object({ ...req, knowledge_id:id }),
+    desc: '按用户明确同意发布指定草稿。Wiki 与复盘发布后部门全员可见，用户确认该受众后传 confirm=true。服务端核对作者或维护权限以及来源许可。任务和项目记忆仍按现有权限。',
+    schema: object({ ...req, knowledge_id:id,confirm:z.boolean().optional() }),
   },
   report_generate: {
     desc: '让 Codex 按北京时间指定日期整理一份日报草稿。来源包括当日授权的 Agent 上报和工作记忆。没有来源时返回失败说明并记录日志。同人同日重复请求沿用生成记录。',
@@ -297,6 +302,8 @@ export const tools = {
 
 export const workflow = [
   '私人或与团队任务无关的对话留在本地。用户明确要求团队工作后，直接调用只读工具查看授权项目、派发和交接；查询无需另问是否加入组织，也不会提交对话。',
+  '什么时候提醒任务归属：仅在新会话首条消息明确交办团队执行工作，或该会话首次启动明确的团队工作 Goal 时评估一次。部署、压测、要求分析仓库后实际执行等按语义判断。闲聊、问候、个人旅行、知识问答和归属不明时跳过。已关联、已有明确归属、已经提醒或已选择私人的会话跳过。普通后续轮次和 Goal 自动续跑不重复提示。',
+  '符合条件时用稳定会话标识查询 session_status，查明确未关联后只读调用 org_context。优先用一次原生单选提问提供「领取或关联已有任务」「新建团队任务并关联」「保持私人」。候选展示 TASK 编号和标题，无候选时提供新建或保持私人。没有原生提问时用一次简短文字给选项。跳过、取消或保持私人时不提交；用户确认具体动作后才创建、领取或关联。查询异常时保留当前会话并说明无法确认归属。',
   '创建团队任务先调用 project_list({})。项目是任务的归属，项目名和任务标题分别填写。只有一个可写团队项目时将它作为拟发布位置；多个时显示项目名称供选择，同名时附负责人和目标，用户选中后由 Agent 使用工具返回的 ID；没有时告知需由项目维护者授权，并保留草稿。任何情况都不要要求员工提供 UUID。',
   '需要补齐信息时用一次原生提问调用，把所有缺失字段分别作为 questions 数组的条目。每个字段有独立 ID 和填空或选项。已提供的内容直接带入，禁止把多个字段塞到同一个文本框或逐个弹窗。发布确认也可以作为本表单的一项，员工明确选择按完整表单发布即可。跳过或取消不发布。',
   '优先使用当前客户端的原生交互提问。任务选项展示编号和标题。发布确认展示归属项目、可见范围和标准工作关联。标准用途包括选定产物、阶段进展与交接归档、日报、Wiki 草稿、工作记忆。',
@@ -306,6 +313,7 @@ export const workflow = [
   '查看有无待接新任务：先调用 org_context({})，按 claimable_tasks 和 pending_handoffs 分开列出待领取、待接手；两个列表为空才表示当前范围无待办。分页用 task_search 的 filters.claimable 与原游标。若工具失败，说明查询失败及错误，不把失败当作空清单。',
   '员工说「看看有没有活」「接下分给我的工作」时，先用 org_context 的待办清单找候选。可选参数没有真实值时省略或传 null，不构造项目 ID、绑定 ID 或分页游标。',
   '只上传当前任务获授权的摘要与选定成果，不带入其他会话内容。关键进展、阻塞或准备回复本轮成果时用 run_report；达到整体验收要求才用 task_submit。',
+  '浏览部门已发布知识及目录时用 knowledge_browse。发布 Wiki 或复盘前向用户确认部门全员可见。',
   checkpointLanguage,
   '用户提到当前任务已推送 GitHub，或 Agent 核对完成推送时，立即取得仓库、完整 SHA、带时区的 Git 提交时间，提交 run_report.git_commits。已验证的节点、容器、宿主卡号和证据目录写 checkpoint.execution_context。成果和任务用一次上报，工作记忆由后台派生。缺证据只记待核对项，无人值守时保留阻塞并继续独立阶段。每个实质阶段直接上报，收到回执后再推进下一阶段。',
   '阶段总结、换人交接和成果送审沿用各工具说明中的统一总结格式。完整模板见 '+taskSummaryTemplate.uri+'。交接前写清接手后第一步和验收条件。',

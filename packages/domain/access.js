@@ -24,6 +24,8 @@ export const taskVisibleToGroup=group=>`(t.visibility='project' AND EXISTS (
 export const memberOfGroup=(group,actor)=>`(${group}.all_members OR EXISTS(
   SELECT 1 FROM group_members gm WHERE gm.group_id=${group}.id AND gm.member_id=${actor}))`;
 
+export const organizationKnowledge=`(k.kind IN ('wiki','retrospective') AND k.state='published')`;
+
 export function publicationGroups(cx,actor) {
   return many(`SELECT g.id,g.name,g.all_members FROM groups g
     WHERE ${memberOfGroup('g','$1')} ORDER BY g.all_members,g.name`,[actor.id],cx);

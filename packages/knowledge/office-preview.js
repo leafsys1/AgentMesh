@@ -8,10 +8,24 @@ import limits from '../contracts/knowledge-files.json' with {type:'json'};
 
 const run=promisify(execFile);
 const image=process.env.HUB_KNOWLEDGE_OFFICE_IMAGE||'agentmesh-office-preview:1.3.21';
+const excelImage=process.env.HUB_CALC_PREVIEW_IMAGE||'agentmesh-calc-preview:1.0';
+export const excelExtensions=new Set(['.xls','.xlsx']);
+export const excelContentPolicy="default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'";
 const objects=path.resolve(process.env.HUB_OBJECT_DIR||'.run/objects');
+const excelStyle=`<style>
+  body { margin: 12px; color: #28263a; }
+  body > center { position: sticky; top: 0; display: flex; gap: 6px; overflow-x: auto; padding: 8px 0; background: white; }
+  body > center > h1, body > center > br, body > hr:first-child { display: none; }
+  body > center > a { white-space: nowrap; padding: 5px 9px; border: 1px solid #dcd8ee; border-radius: 5px; color: #5144a6; text-decoration: none; }
+  body > center > a:hover { background: #f2effb; }
+  body > a[name] { display: block; scroll-margin-top: 54px; }
+  table { border-collapse: collapse; }
+  td, th { padding: 3px 6px; border: 1px solid #dedbe7; font-size: 13px; }
+</style>`;
 
 export async function renderOffice(content,filename) {
   const extension=path.extname(filename).toLowerCase();
+  const excel=excelExtensions.has(extension);
   const container='hub-knowledge-preview-'+randomUUID();
   await mkdir(objects,{recursive:true,mode:0o700});
   const work=await mkdtemp(path.join(objects,'.office-preview-'));
@@ -25,11 +39,13 @@ export async function renderOffice(content,filename) {
       '--pids-limit','100','--cpus','1','--memory','640m','--memory-swap','640m','--log-driver','none',
       '--user','65534:65534','--tmpfs','/tmp:rw,nosuid,nodev,noexec,size=192m',
       '--mount','type=bind,source='+input+',target=/tmp/input'+extension+',readonly',
-      '--entrypoint','/bin/sh',image,'-ec',
-      'mkdir /tmp/output; soffice -env:UserInstallation=file:///tmp/profile --headless --convert-to pdf --outdir /tmp/output "$1" >&2; cat /tmp/output/input.pdf',
-      'convert','/tmp/input'+extension,
+      '--entrypoint','/bin/sh',excel?excelImage:image,'-ec',
+      'mkdir /tmp/output; soffice -env:UserInstallation=file:///tmp/profile --headless --convert-to "$2" --outdir /tmp/output "$1" >&2; cat "/tmp/output/input.$3"',
+      'convert','/tmp/input'+extension,excel?'html:HTML (StarCalc)':'pdf',excel?'html':'pdf',
     ],{encoding:'buffer',timeout:75000,maxBuffer:limits.maxFileBytes});
-    if(stdout.subarray(0,5).toString()!=='%PDF-') throw new Error('PREVIEW_INVALID');
+    const header=stdout.subarray(0,256).toString();
+    if(excel?!/^\s*<(?:!doctype html\b|html\b)/i.test(header):!header.startsWith('%PDF-')) throw new Error('PREVIEW_INVALID');
+    if(excel) return Buffer.from(stdout.toString('utf8').replace(/<\/head>/i,excelStyle+'</head>'));
     return stdout;
   } finally {
     await run('docker',['rm','-f',container],{timeout:6000}).catch(()=>{});

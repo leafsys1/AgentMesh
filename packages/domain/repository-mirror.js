@@ -58,6 +58,10 @@ async function mirrorAccess(cx,actor,input){
     home:selected?.kind==='branch'&&row.readmes?.branches?.[selected.name]?.path};
 }
 
+export async function requireResultMirror(cx,actor,repository){
+  return mirrorAccess(cx,actor,{repository});
+}
+
 async function listTree(cwd,object){
   const raw=await gitCommand(['ls-tree','-z',object],{cwd});
   return raw.split('\0').filter(Boolean).map(line=>{
@@ -120,5 +124,5 @@ export async function readMirrorBlob(cx,actor,input){
   if(entry.kind!=='file'&&entry.kind!=='symlink')throw hidden();
   const info=await fileInfo(mirror,entry);
   if(input.inline&&!info.mime)throw hidden();
-  return {...info,name:entry.name,sha:entry.sha,cwd:mirror.cwd};
+  return {...info,name:entry.name,sha:entry.sha,cwd:mirror.cwd,revision:mirror.selected.sha};
 }

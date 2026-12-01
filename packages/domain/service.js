@@ -2,7 +2,7 @@ import { db, one } from '../database/index.js';
 import { tools } from '../contracts/index.js';
 import { executeWrite, operationGet } from './journal.js';
 import { artifactManage, documentSave, download, uploadAccess } from './artifacts.js';
-import { knowledgePropose, knowledgeSearch, knowledgeUpdate } from './knowledge.js';
+import { browseKnowledge, knowledgePropose, knowledgeSearch, knowledgeUpdate } from './knowledge.js';
 import { answer, createResource, question, releaseReservation, reservations, reserve, taskEdit } from './admin.js';
 import { reportGenerate, reportGroups, reportList, reportUpdate } from './reports.js';
 import { bindingAccess, taskAccess } from './access.js';
@@ -38,6 +38,7 @@ const handlers = {
   run_report:runReport, document_save:documentSave, artifact_manage:artifactManage, task_submit:taskSubmit,task_review:reviewSubmission,
   document_read:(cx,actor,input)=>download(cx,actor,input.artifact_version_id,true),
   operation_get:operationGet, knowledge_search:(cx,actor,input)=>knowledgeSearch(cx,actor,{...input,dashboard:actor.source==='web'}), knowledge_propose:knowledgePropose,
+  knowledge_browse:browseKnowledge,
   session_detach:sessionDetach, task_handoff:taskHandoff,
   knowledge_publish:(cx,actor,input)=>knowledgeUpdate(cx,actor,{...input,action:'publish'}),
   report_generate:reportGenerate,report_list:listReports,report_update:reportUpdate,

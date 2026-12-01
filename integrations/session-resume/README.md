@@ -15,6 +15,12 @@
 
 实现使用 Node.js 22 及以上自带的模块。DSH 适配运行在 DSH 的 Node.js 进程内。Codex 和 ZCode 钩子可使用本机已有的 Node.js。
 
+## 升级已安装的适配
+
+在工作台进入「MCP 接入 → 升级或补装续传适配」，把提示词交给日常使用的 Agent。它会复用现有 MCP 令牌，从同源下载并核验适配包。旧包已经解压在员工本机，发布新版后仍需在原客户端执行一次升级。
+
+用现有安装目录及持久状态目录。检查本地定制差异并先备份旧脚本，再更新适配包自带的文件。保留 `resume.json`、记忆凭据、原有钩子配置、会话关联和补传队列。钩子命令和参数保持相同时，可核对并继续使用原有信任状态。常驻宿主按其支持的方式重载。升级后自检应返回 `adapter_version: "1.1.1"`。
+
 Windows 和 macOS 使用同一适配包。按真正托管会话的客户端选择配置目录和 Node.js 可执行文件的绝对路径。Windows 原生应用与 WSL 的配置目录各自独立。Windows 本地目录使用本人专用的位置与 ACL，macOS 使用仅本人可读的文件和目录权限。含空格、反斜杠或中文的路径按各客户端的配置语法处理，重新打开应用后核对原生工具和钩子都能运行。
 
 ## Codex 和 ZCode
@@ -25,7 +31,7 @@ Windows 和 macOS 使用同一适配包。按真正托管会话的客户端选�
 {
   "hooks": {
     "SessionStart": [{
-      "matcher": "*",
+      "matcher": "startup|resume|compact|clear|fork",
       "hooks": [{"type":"command","command":"node \"/适配目录/hook.mjs\" codex \"/适配目录/resume.json\"","timeout":30}]
     }],
     "UserPromptSubmit": [{
@@ -45,6 +51,10 @@ Windows 和 macOS 使用同一适配包。按真正托管会话的客户端选�
 ```
 
 Codex 使用用户或团队工作区的原生 `hooks.json`。Windows 原生 Codex 若支持 `commandWindows`，可为每个钩子设置 Windows 专用命令，例如 `& "C:\Program Files\nodejs\node.exe" "C:\团队 适配\hook.mjs" codex "C:\团队 适配\resume.json"`。示例是 PowerShell 命令，写进 JSON 时要转义反斜杠和引号，并通过 `/hooks` 核对和信任实际配置。
+
+在托管团队会话的同一 Codex 配置中，用 `/hooks` 审阅 AgentMesh 的 `SessionStart`、`UserPromptSubmit`、`PostToolUse` 和 `Stop`。四个钩子都要启用，并显示 `trusted` 或 `managed`。使用 App Server 的宿主可用 `hooks/list` 查看 `trustStatus`。看到 `untrusted` 或 `modified` 时请本人审阅并信任对应定义，然后复查。MCP 和 `verify.mjs` 自检成功仅表示连接可用。
+
+`SessionStart` 在恢复或压缩后重新核对原会话的上报许可，并恢复任务上报上下文。如果首个结束的团队轮次缺少检查点和上报回执，`Stop` 最多让 Codex 复核一次。只在有当前任务可共享的实质进展时提交，纯问答或私人轮次直接结束。网络断开时，已经生成的合法检查点仍由本地队列保留，连接恢复后按原请求键补传。
 
 ZCode 在「设置 → Hooks」添加对应事件，优先用 `process` 执行器。`command` 填本机 Node.js 的绝对路径，`args` 是三项数组，依次为 `hook.mjs` 的绝对路径、`zcode`、`resume.json` 的绝对路径，无需在数组元素内额外加引号。也可从插件的 `hooks/hooks.json` 使用相同的 `process` 执行器。钩子字段与版本见 [Codex Hooks](https://learn.chatgpt.com/docs/hooks) 和 [ZCode Hooks](https://zcode.z.ai/en/docs/hooks)。更新后按客户端要求启动或恢复会话。
 
