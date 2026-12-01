@@ -21,7 +21,7 @@ function MemorySource({row}:{row:Row}){
       <article className="summary" key={unit.id}>{unit.mentioned_at&&<small>{chineseDate(unit.mentioned_at,true)}</small>}
         <p className="body-text">{unit.text}</p></article>):!data.error&&<Empty title="这个来源暂无此类记忆"/>}
     <ReadingPager previous={page>1?()=>setPage(page-1):undefined} next={data.data?.has_next?()=>setPage(page+1):undefined}/>
-    <details className="section-separator"><summary>Hindsight 来源库</summary><p className="mono">hub-v1-source-{row.id}</p></details>
+    {row.hindsight_bank&&<details className="section-separator"><summary>Hindsight 记忆库</summary><p className="mono">{row.hindsight_bank}</p></details>}
   </article>;
 }
 

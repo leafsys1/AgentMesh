@@ -1,3 +1,4 @@
+import {readLogPage} from './log-pagination.js';
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { mkdir, open, readFile, rename, stat, unlink } from 'node:fs/promises';
@@ -5,7 +6,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import path from 'node:path';
 import { json, many, one, transaction } from '../database/index.js';
-import { bindingAccess, credentialFree, taskAccess } from './access.js';
+import { bindingAccess, credentialFree, projectRoles, taskAccess, visibleTask } from './access.js';
 import { ensure, hidden } from './errors.js';
 import { event } from './journal.js';
 import {excelExtensions,renderOffice} from '../knowledge/office-preview.js';
@@ -41,6 +42,19 @@ function fileName(value) {
   const name=value.replace(/[\\/\u0000-\u001f\u007f]/g,'_').trim();
   ensure(name&&!['.','..'].includes(name),'INVALID_FILENAME','文件名无效',400);
   return name;
+}
+
+export async function artifactDirectory(cx,actor,{page=1,limit=100,query='',day}={}) {
+  const {records,pagination}=await readLogPage(cx,`SELECT v.id,v.filename,v.kind,v.mime,v.bytes,v.sha256,v.version,v.created_at,
+    v.reference,v.checkpoint_id,t.id AS task_id,t.title AS task_title,t.number
+    FROM artifact_versions v JOIN tasks t ON t.id=v.task_id
+    JOIN (${projectRoles}) a ON a.project_id=t.project_id LEFT JOIN bindings b ON b.id=v.binding_id
+    WHERE ${visibleTask} AND b.state IS DISTINCT FROM 'revoked'
+      AND ($2='' OR strpos(lower(v.filename),lower($2))>0 OR strpos(lower(t.title),lower($2))>0)
+      AND ($3::date IS NULL OR (v.created_at>=($3::date::timestamp AT TIME ZONE 'Asia/Shanghai')
+        AND v.created_at<(($3::date+1)::timestamp AT TIME ZONE 'Asia/Shanghai')))`,
+    [actor.id,query,day??null],{page,limit,order:'created_at DESC,id DESC'});
+  return {artifacts:records.map(row=>({...row,preview_format:artifactPreviewFormat(row)})),pagination};
 }
 
 export async function artifactList(cx,taskId) {

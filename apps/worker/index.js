@@ -1,3 +1,4 @@
+import {processOrganizationIndex} from '../../packages/domain/organization-knowledge.js';
 import { provisionAgent } from '../../packages/domain/agent-runtime.js';
 import { readdir, stat, unlink } from 'node:fs/promises';
 import path from 'node:path';
@@ -5,6 +6,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import nodemailer from 'nodemailer';
 import { db, json, many, one, transaction } from '../../packages/database/index.js';
 import { taskAccess } from '../../packages/domain/access.js';
+import {sourceCurrent} from '../../packages/domain/memory-source.js';
 import { job as enqueue, notify } from '../../packages/domain/journal.js';
 import { objectPath } from '../../packages/domain/artifacts.js';
 import { finishDaily,prepareDaily,scheduleDaily } from '../../packages/domain/daily.js';
@@ -46,8 +48,8 @@ async function derive(job) {
     try { await taskAccess(cx,{id:source.member_id},source.task_id); }
     catch(error) { if(error.status===404) return {state:'skipped'}; throw error; }
     if(source.use_policy.allow_memory_derivation&&source.policy.allow_memory_derivation) {
-      const item=await one(`INSERT INTO knowledge(task_id,binding_id,checkpoint_id,member_id,kind,title,body,source_refs,visibility,index_state)
-        VALUES($1,$2,$3,$4,'memory',$5,$6,$7,$8,$9) ON CONFLICT(checkpoint_id,kind) DO NOTHING RETURNING id,generation`,
+      const item=await one(`INSERT INTO knowledge(task_id,binding_id,checkpoint_id,member_id,kind,title,body,source_refs,visibility,index_state,hindsight_layout)
+        VALUES($1,$2,$3,$4,'memory',$5,$6,$7,$8,$9,'task') ON CONFLICT(checkpoint_id,kind) DO NOTHING RETURNING id,generation`,
         [source.task_id,source.binding_id,source.id,source.member_id,(source.title+' · '+source.body.stage).slice(0,160),
           checkpointMemory(source.body,source.delivery_manifest),json(source.body.evidence_refs),
           source.visibility==='private'?'private':'task',memory.configured?'pending':'not_configured'],cx);
@@ -58,33 +60,41 @@ async function derive(job) {
   });
 }
 
-async function sourceCurrent(cx,id,generation) {
-  const source=await one(`SELECT k.*, b.state AS binding_state,b.policy,m.active,c.delivery_manifest FROM knowledge k JOIN members m ON m.id=k.member_id
-    LEFT JOIN checkpoints c ON c.id=k.checkpoint_id
-    LEFT JOIN bindings b ON b.id=k.binding_id WHERE k.id=$1 AND k.generation=$2 AND k.state<>'withdrawn' AND
-    b.state IS DISTINCT FROM 'revoked' AND NOT EXISTS(SELECT 1 FROM artifact_versions a JOIN bindings v ON v.id=a.binding_id
-      WHERE v.state='revoked' AND a.id::text IN (SELECT jsonb_array_elements_text(k.source_refs)))`,[id,generation],cx);
-  if(!source?.active||(source.binding_id&&!source.policy?.allow_memory_derivation)) return null;
-  try { await taskAccess(cx,{id:source.member_id},source.task_id); }
-  catch(error) { if(error.status===404) return null; throw error; }
-  return source;
+const operationState=result=>result?.status??result?.operation?.status;
+const pendingOperation=result=>['pending','processing','queued','running'].includes(operationState(result));
+
+async function promoteUnsubmittedSource(source,job){
+  return transaction(async cx=>{
+    const moved=await one(`UPDATE knowledge SET hindsight_layout='task_with_legacy'
+      WHERE id=$1 AND generation=$2 AND hindsight_layout='source' AND state<>'withdrawn'
+      AND EXISTS(SELECT 1 FROM jobs WHERE id=$3 AND attempts=$4 AND state='working')
+      RETURNING id`,[source.id,source.generation,job.id,job.attempts],cx);
+    if(!moved)return null;
+    await cx.query('UPDATE jobs SET remote_operation_id=NULL WHERE id=$1',[job.id]);
+    return sourceCurrent(cx,source.id,source.generation);
+  });
 }
 
 async function retain(job) {
   const {knowledge_id:id,generation}=job.payload;
   if(!memory.configured) return {state:'skipped'};
-  const source=await sourceCurrent(db,id,generation);
+  let source=await sourceCurrent(db,id,generation);
   if(!source) return {state:'skipped'};
-  const base=memory.sourcePath(id);
-  const remoteId=job.remote_operation_id||job.id;
-  const status=await memory.hindsight(base+'/operations/'+remoteId,{missing:true});
-  const state=status?.status??status?.operation?.status;
+  let base=memory.memoryPath(source);
+  let status=await memory.hindsight(base+'/operations/'+(job.remote_operation_id||job.id),{missing:true});
+  if(!memory.isTaskBank(source)&&(!status||operationState(status)==='not_found')){
+    source=await promoteUnsubmittedSource(source,job);
+    if(!source)return {state:'skipped'};
+    base=memory.memoryPath(source);
+    status=await memory.hindsight(base+'/operations/'+job.id,{missing:true});
+  }
+  const state=operationState(status);
   if(!status||state==='not_found') {
     const response=await memory.hindsight(base+'/memories',{method:'POST',body:{
       async:true, operation_id:job.id,
       items:[{
         content:source.body,document_id:source.id,context:'用户已授权的工作摘要。结论的验证状态以来源为准。',
-        tags:['source:team-agent-hub','task:'+source.task_id],
+        ...memory.memoryDocumentScope(source),
         metadata:{source:'team-agent-hub',task_id:source.task_id,
           ...(source.checkpoint_id?{checkpoint_id:source.checkpoint_id}:{}),
           ...(source.delivery_manifest?{agentmesh_delivery:json(source.delivery_manifest)}:{})},
@@ -96,7 +106,7 @@ async function retain(job) {
     }
     return {state:'retry',delay:20,activity:'submitted'};
   }
-  if(['pending','processing','queued','running'].includes(state)) return {state:'retry',delay:25};
+  if(pendingOperation(status)) return {state:'retry',delay:25};
   if(state!=='completed') {
     await db.query("UPDATE knowledge SET index_state='failed' WHERE id=$1 AND generation=$2 AND state<>'withdrawn'",[id,generation]);
     return {state:'failed',error:'HINDSIGHT_OPERATION_FAILED'};
@@ -111,24 +121,32 @@ async function retain(job) {
 
 async function forget(job) {
   const {knowledge_id:id,generation}=job.payload;
-  const item=await one("SELECT id FROM knowledge WHERE id=$1 AND generation=$2 AND state='withdrawn'",[id,generation]);
+  const item=await one("SELECT id,task_id,hindsight_layout FROM knowledge WHERE id=$1 AND generation=$2 AND state='withdrawn'",[id,generation]);
   if(!item) return {state:'skipped'};
-  const base=memory.sourcePath(id);
+  if(await one("SELECT 1 FROM hindsight_source_moves WHERE knowledge_id=$1 AND state='copying' AND import_attempted",[id]))
+    return {state:'retry',delay:45};
+  const base=memory.memoryPath(item);
   const previous=await one("SELECT id,remote_operation_id,state FROM jobs WHERE kind='retain' AND payload->>'knowledge_id'=$1 ORDER BY created_at DESC LIMIT 1",[id]);
   if(previous) {
     if(previous.state==='working') return {state:'retry',delay:30};
-    const status=await memory.hindsight(base+'/operations/'+(previous.remote_operation_id||previous.id),{missing:true});
-    if(['pending','processing','queued','running'].includes(status?.status??status?.operation?.status)) return {state:'retry',delay:45};
+    const op=previous.remote_operation_id||previous.id;
+    const paths=item.hindsight_layout==='task_with_legacy'?[base,memory.sourcePath(id)]:[base];
+    for(const path of paths){
+      if(pendingOperation(await memory.hindsight(path+'/operations/'+op,{missing:true})))return {state:'retry',delay:45};
+    }
   }
-  await memory.hindsight(base,{method:'DELETE',missing:true});
+  await memory.hindsight(memory.isTaskBank(item)?base+'/documents/'+encodeURIComponent(id):base,{method:'DELETE',missing:true});
+  if(item.hindsight_layout==='task_with_legacy')await memory.hindsight(memory.sourcePath(id),{method:'DELETE',missing:true});
   await db.query("UPDATE knowledge SET index_state='removed' WHERE id=$1 AND generation=$2 AND state='withdrawn'",[id,generation]);
   return {state:'done',activity:'removed'};
 }
 
 async function deliveryReconcile(job) {
-  if(!memory.configured||!await sourceCurrent(db,job.payload.knowledge_id,job.payload.generation)) return {state:'skipped'};
+  if(!memory.configured)return {state:'skipped'};
+  const source=await sourceCurrent(db,job.payload.knowledge_id,job.payload.generation);
+  if(!source)return {state:'skipped'};
   const id=job.payload.knowledge_id;
-  const document=await memory.hindsight(memory.sourcePath(id)+'/documents/'+id,{missing:true});
+  const document=await memory.hindsight(memory.memoryPath(source)+'/documents/'+encodeURIComponent(id),{missing:true});
   const repaired=await transaction(cx=>restoreCheckpointDelivery(cx,job.payload,document));
   return repaired?{state:'done',activity:'recovered'}:{state:'skipped'};
 }
@@ -201,7 +219,7 @@ async function resultCompilation(job) {
     return {state:'failed',error:String(error.code||error.name).slice(0,80),telemetry:error.modelRun};
   }
 }
-const handlers={derive,retain,forget,delivery_reconcile:deliveryReconcile,email:mail,
+const handlers={derive,retain,forget,org_retain:processOrganizationIndex,org_forget:processOrganizationIndex,delivery_reconcile:deliveryReconcile,email:mail,
   report_synthesize:()=>({state:'skipped'}),daily_compilation:dailyCompilation,
   result_compile:resultCompilation,agent_provision:provisionAgent,
   checkpoint_localize:job=>localizeCheckpointJob(db,job),

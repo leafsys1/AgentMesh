@@ -1,5 +1,6 @@
+import {ReadingPager} from './reading-workspace';
 import {useEffect,useState,type DragEvent,type ReactNode} from 'react';
-import {ActionForm,Empty,Field,Icon,useData,val,write,type Row} from './core';
+import {ActionForm,Empty,ErrorMessage,Field,Icon,Loading,useData,val,write,type Row} from './core';
 
 export type Folder={id:string;parent_id:string|null;name:string;system:boolean;can_manage:boolean;can_delete:boolean};
 export type FolderPlacement={parent_id:string|null;before_id?:string};
@@ -181,10 +182,16 @@ export function KnowledgeTree({folders,folder,scope,current,entries,selectFolder
   </ul>;
 }
 
-export function FolderOverview({folders,folder,items,selectFolder,selectItem,onRename,onMove,onDelete}:{
+export function FolderOverview({folders,folder,items,selectFolder,selectItem,onRename,onMove,onDelete,openDraft}:{
   folders:Folder[];folder:string;items:Row[];selectFolder:(id:string)=>void;selectItem:(id:string)=>void;
-  onRename:(folder:Folder)=>void;onMove:(folder:Folder)=>void;onDelete:(folder:Folder)=>void;
+  openDraft:(id:string,path:string)=>void;onRename:(folder:Folder)=>void;onMove:(folder:Folder)=>void;onDelete:(folder:Folder)=>void;
 }){
+  const [history,setHistory]=useState<string[]>([]);
+  const before=history.at(-1);
+  const params=new URLSearchParams({scope_selector:'drafts',folder,...(before?{before}:{})});
+  const drafts=useData<{items:Row[];next_cursor:string|null}>('/knowledge?'+params);
+  const mine=drafts.data?.items||[];
+  const next=drafts.data?.next_cursor;
   const current=folders.find(node=>node.id===folder);
   const children=folders.filter(node=>(node.parent_id||'root')===folder);
   return <section className="knowledge-folder-overview" aria-label="目录摘要">
@@ -206,6 +213,18 @@ export function FolderOverview({folders,folder,items,selectFolder,selectItem,onR
         <small>{[item.author_name,item.authored_on||item.compiled_on,item.group_name].filter(Boolean).join(' · ')}</small>
         {item.body?.trim()?<p>{item.body.trim()}</p>:item.attachment&&<p>{item.attachment.filename}</p>}
       </article>)}
-    </div>:<Empty title="当前目录暂无知识"/>}
+    </div>:null}
+    {!items.length&&!children.length&&drafts.isPending&&<Loading/>}
+    <ErrorMessage error={drafts.error}/>
+    {(mine.length>0||before||next)&&<section aria-label="我的待发布草稿">
+      <h3>我的待发布草稿</h3>
+      <div className="knowledge-summary-grid">{mine.map(item=><article className="knowledge-summary-card" key={item.id}>
+        <button type="button" onClick={()=>openDraft(item.id,folder)}><Icon name="artifact"/>{item.title}</button>
+        <small>待发布{item.attachment?.filename?' · '+item.attachment.filename:''}</small>
+      </article>)}</div>
+      <ReadingPager previous={before?()=>setHistory(history.slice(0,-1)):undefined}
+        next={next?()=>setHistory([...history,next]):undefined}/>
+    </section>}
+    {!items.length&&!children.length&&drafts.isSuccess&&!mine.length&&!before&&!next&&<Empty title="当前目录暂无可查看的知识"/>}
   </section>;
 }

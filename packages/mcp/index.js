@@ -29,7 +29,7 @@ function makeServer(actor,request) {
     },async args=>{
       try {
         const run=()=>invoke(name,actor,args);
-        const data=name==='knowledge_search'?await observeRecall({actor,requestId,channel:'mcp',taskId:args.task_id,
+        const data=['knowledge_search','org_memory_recall'].includes(name)?await observeRecall({actor,requestId,channel:'mcp',taskId:args.task_id,
           client:{name:request.mcpActivity?.clientName,version:request.mcpActivity?.clientVersion}},run):await run();
         const value=responseEnvelope(requestId,data);
         return {structuredContent:value,content:[{type:'text',text:JSON.stringify(value)}]};

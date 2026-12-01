@@ -24,7 +24,7 @@ const publishableState=state=>['draft','in_review'].includes(state);
 const libraryKind=kind=>kind==='wiki'||kind==='retrospective';
 const libraryItem=row=>libraryKind(row.kind)&&row.state==='published';
 
-function viewKnowledge({project_rank,binding_id,binding_policy,daily_sources,...row},actor) {
+function viewKnowledge({project_rank,binding_id,binding_policy,daily_sources,hindsight_layout,...row},actor) {
   const validSource=!binding_id||(binding_policy&&
     (row.kind!=='wiki'||binding_policy.allow_wiki_derivation)&&
     (row.kind!=='memory'||binding_policy.allow_memory_derivation));
@@ -34,7 +34,7 @@ function viewKnowledge({project_rank,binding_id,binding_policy,daily_sources,...
   const can_publish=publishableState(row.state)&&Boolean(manualPublication||taskPublication);
   const can_move=actor.role!=='viewer'&&(row.member_id===actor.id||
     (libraryItem(row)&&['owner','admin'].includes(actor.role)));
-  return {...row,can_publish,can_move,
+  return {...row,standalone:!row.task_id,can_publish,can_move,
     ...(can_publish?{publish_scope:libraryKind(row.kind)?'organization':'task'}:{}),
     ...(daily_sources&&row.source_visible?{compiled_on:daily_sources.day,source_count:daily_sources.refs.length}:{}),
     task_id:row.source_visible?row.task_id:null, task_number:row.source_visible?row.task_number:null, source_refs:row.source_visible?row.source_refs:[],
@@ -49,7 +49,7 @@ async function candidates(cx,actor,input,{semantic=false,ids=null}={}) {
   return many(`WITH rights AS (${projectRoles})
     SELECT k.id,k.task_id,t.number AS task_number,k.member_id,k.kind,k.title,
       CASE WHEN $12::text IS NULL THEN k.body ELSE left(k.body,540) END AS body,
-      k.state,k.visibility,k.index_state,k.generation,k.checkpoint_id,k.source_refs,
+      k.state,k.visibility,k.index_state,k.generation,k.checkpoint_id,k.source_refs,k.hindsight_layout,
       k.folder_id,
       CASE WHEN a_file.knowledge_id IS NOT NULL THEN jsonb_build_object('filename',a_file.filename,'format',a_file.format,'bytes',a_file.bytes,
         'preview_state',a_file.preview_state) END AS attachment,
@@ -63,7 +63,7 @@ async function candidates(cx,actor,input,{semantic=false,ids=null}={}) {
     LEFT JOIN rights a ON a.project_id=t.project_id LEFT JOIN bindings b ON b.id=k.binding_id
     LEFT JOIN knowledge_attachments a_file ON a_file.knowledge_id=k.id
     LEFT JOIN groups kg ON kg.id=k.published_group_id
-    WHERE ${eligible} AND (NOT $10::boolean OR k.checkpoint_id IS NULL OR k.state='published') AND ($3::uuid IS NULL OR t.project_id=$3) AND ($4::text IS NULL OR k.member_id=$4)
+    WHERE ${eligible} ${actor.source==='memory'?'AND NOT k.organization_memory':''} AND (NOT $10::boolean OR k.checkpoint_id IS NULL OR k.state='published') AND ($3::uuid IS NULL OR t.project_id=$3) AND ($4::text IS NULL OR k.member_id=$4)
     AND ($5::text='authorized'
       OR ($5='library' AND ${organizationKnowledge})
       OR ($5='drafts' AND k.member_id=$1 AND k.kind IN ('wiki','retrospective') AND k.state IN ('draft','in_review'))
@@ -74,7 +74,7 @@ async function candidates(cx,actor,input,{semantic=false,ids=null}={}) {
       OR ($5='shared' AND EXISTS(SELECT 1 FROM collection_items i JOIN collections c ON c.id=i.collection_id AND c.revoked_at IS NULL
          JOIN collection_grants g ON g.collection_id=i.collection_id AND g.member_id=$1 AND g.revoked_at IS NULL WHERE i.knowledge_id=k.id)))
     AND ($6::uuid IS NULL OR t.id=$6) AND ($7::uuid[] IS NULL OR k.id=ANY($7))
-    AND ($7::uuid[] IS NOT NULL OR ($8::boolean AND k.index_state='indexed')
+    AND ($7::uuid[] IS NOT NULL OR ($8::boolean AND k.index_state='indexed' AND NOT k.organization_memory)
       OR (NOT $8::boolean AND ($2='' OR strpos(lower(k.title||' '||k.body),lower($2))>0)))
     AND ($11::uuid IS NULL OR EXISTS (
       SELECT 1 FROM knowledge cursor WHERE cursor.id=$11
@@ -117,7 +117,8 @@ export async function knowledgeSearch(cx,actor,input) {
     const granted=possible.filter((g,index)=>recalled[index].status==='fulfilled'&&recalled[index].value);
     if(granted.length) {
       const current=await candidates(cx,actor,input,{ids:granted.map(item=>item.id)});
-      for(const item of current) if(granted.some(before=>before.id===item.id&&before.generation===item.generation)) {
+      for(const item of current) if(granted.some(before=>before.id===item.id&&before.generation===item.generation&&
+        before.hindsight_layout===item.hindsight_layout)) {
         results.set(item.id,{...item,match:'semantic'});
       }
     }
@@ -157,6 +158,19 @@ export async function knowledgeDetail(cx,actor,id) {
   return viewKnowledge(row,actor);
 }
 
+export async function searchOrganizationKnowledge(cx,actor,{query,folder_id,limit}){
+  credentialFree(query);
+  if(folder_id)await assertFolder(cx,actor,folder_id);
+  const rows=await candidates(cx,actor,{query,scope_selector:'library',folder:folder_id,limit});
+  const items=[];
+  for(const row of rows){
+    if(!await canReadCompiled(cx,row))continue;
+    items.push({id:row.id,title:row.title,body:row.body.slice(0,1200),folder_id:row.folder_id,
+      member_id:row.member_id,standalone:!row.task_id,index_state:row.index_state,match:'keyword'});
+  }
+  return {items,audience:'organization'};
+}
+
 export async function browseKnowledge(cx,actor,{knowledge_id,folder_id,before}={}) {
   if(knowledge_id){
     const item=await knowledgeDetail(cx,actor,knowledge_id);
@@ -165,7 +179,7 @@ export async function browseKnowledge(cx,actor,{knowledge_id,folder_id,before}={
   }
   const folders=(await knowledgeFolders(cx,actor)).map(({id,parent_id,name})=>({id,parent_id,name}));
   const page=await knowledgePage(cx,actor,{folder:folder_id||'root',before});
-  const items=page.items.map(({id,folder_id,title,author_name,body,attachment})=>({id,folder_id,title,author_name,body,attachment}));
+  const items=page.items.map(({id,folder_id,title,author_name,body,attachment,standalone})=>({id,folder_id,title,author_name,body,attachment,standalone}));
   return {folders,folder_id:folder_id??null,items,next_cursor:page.next_cursor};
 }
 
@@ -179,7 +193,7 @@ const projectMemoryScope=`${eligible} AND a.rank IS NOT NULL AND ${visibleTask}
   AND k.kind='memory' AND k.index_state='indexed' AND t.visibility<>'private'
   AND (k.member_id=$1 OR (k.visibility='task' AND k.state='published'))
   AND (b.id IS NULL OR b.policy->>'allow_memory_derivation'='true')`;
-const sourceFields=`k.id,k.title,k.member_id,m.name AS author_name,k.generation,k.created_at,
+const sourceFields=`k.id,k.title,k.member_id,m.name AS author_name,k.generation,k.created_at,k.hindsight_layout,
   k.task_id,t.number AS task_number,t.title AS task_title,t.project_id`;
 
 export async function projectMemoryList(cx,actor,{project_id,task_id,before}) {
@@ -193,7 +207,8 @@ export async function projectMemoryList(cx,actor,{project_id,task_id,before}) {
     WHERE ${projectMemoryScope} AND t.project_id=$2 AND ($3::uuid IS NULL OR k.task_id=$3)
     AND ($4::uuid IS NULL OR (k.created_at,k.id)<(SELECT created_at,id FROM knowledge WHERE id=$4))
     ORDER BY k.created_at DESC,k.id DESC LIMIT $5`,[actor.id,project_id,task_id??null,before??null,limit+1],cx);
-  return {sources:rows.slice(0,limit),next_cursor:rows.length>limit?rows[limit-1].id:null};
+  return {sources:rows.slice(0,limit).map(({hindsight_layout,...row})=>
+    ({...row,hindsight_bank:memory.memoryBank({...row,hindsight_layout})})),next_cursor:rows.length>limit?rows[limit-1].id:null};
 }
 
 function projectMemorySource(cx,actor,id) {
@@ -208,14 +223,13 @@ export async function projectMemoryUnits(cx,actor,id,{type,page}) {
   const source=await projectMemorySource(cx,actor,id);
   if(!source) throw hidden();
   const limit=20,offset=(page-1)*limit;
-  const query=new URLSearchParams({type,limit:String(limit),offset:String(offset),state:'valid'});
-  const result=await memory.hindsight(memory.sourcePath(source.id)+'/memories/list?'+query,{missing:true});
+  const result=await memory.hindsight(memory.listMemoryPath(source,{type,limit,offset}),{missing:true});
   const current=await projectMemorySource(cx,actor,id);
-  if(!current||current.generation!==source.generation) throw hidden();
+  if(!current||current.generation!==source.generation||current.hindsight_layout!==source.hindsight_layout) throw hidden();
   const rows=result?.items??[];
   ensure(Array.isArray(rows),'HINDSIGHT_PROTOCOL','记忆后端响应格式不符',503);
   const units=rows.filter(row=>row.fact_type===type&&row.state!=='invalidated'&&
-    (row.document_id===source.id||(type==='observation'&&!row.document_id))&&typeof row.text==='string')
+    (row.document_id||type==='observation')&&memory.scopedMemoryUnit(source,row)&&typeof row.text==='string')
     .map(row=>({id:row.id,text:row.text,mentioned_at:row.mentioned_at||row.date}));
   return {units,has_next:offset+rows.length<Number(result?.total||0)};
 }
@@ -269,9 +283,10 @@ export async function knowledgePropose(cx,actor,input) {
   if(binding&&input.kind==='wiki') ensure(binding.policy.allow_wiki_derivation,'CONSENT_REQUIRED','该关联未许可 Wiki 用途');
   await checkArtifactRefs(cx,task.id,input.source_refs);
   const index=input.kind==='memory'?(memory.configured?'pending':'not_configured'):'not_requested';
-  const row=await one(`INSERT INTO knowledge(task_id,binding_id,member_id,kind,title,body,source_refs,visibility,index_state)
-    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id,state,index_state,generation`,
-    [task.id,binding?.id||null,actor.id,input.kind,credentialFree(input.title),credentialFree(input.body),json(input.source_refs),input.visibility,index],cx);
+  const row=await one(`INSERT INTO knowledge(task_id,binding_id,member_id,kind,title,body,source_refs,visibility,index_state,hindsight_layout)
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id,state,index_state,generation`,
+    [task.id,binding?.id||null,actor.id,input.kind,credentialFree(input.title),credentialFree(input.body),json(input.source_refs),input.visibility,index,
+      input.kind==='memory'?'task':'source'],cx);
   if(index==='pending') await job(cx,'retain','retain:'+row.id+':'+row.generation,{knowledge_id:row.id,generation:row.generation});
   await event(cx,actor,'knowledge_proposed',task.id,{knowledge_id:row.id,kind:input.kind},binding?.id);
   return {task_id:task.id,data:{knowledge:row}};
@@ -312,6 +327,7 @@ export async function knowledgeUpdate(cx,actor,input) {
     ensure(row.state!=='withdrawn','INVALID_STATE','这条知识已撤回');
     await cx.query(`UPDATE knowledge SET state='withdrawn',generation=generation+1,published_group_id=NULL,
       index_state=CASE WHEN index_state IN('pending','working','indexed','failed') THEN 'quarantined' ELSE index_state END WHERE id=$1`,[row.id]);
+    if(row.organization_memory) await job(cx,'org_forget','org_forget:'+row.id+':'+(row.generation+1),{knowledge_id:row.id,generation:row.generation+1});
     if (row.kind==='memory'&&memory.configured) await job(cx,'forget','forget:'+row.id+':'+(row.generation+1),{knowledge_id:row.id,generation:row.generation+1});
   }
   await event(cx,actor,'knowledge_'+input.action,row.task_id,{knowledge_id:row.id});

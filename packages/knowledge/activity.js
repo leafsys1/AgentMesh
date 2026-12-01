@@ -33,12 +33,13 @@ export async function observeRecall(meta,recall) {
 }
 
 export async function recordMemoryJob(cx,job,result) {
-  if(!['retain','forget','delivery_reconcile'].includes(job.kind)) return;
+  const operation={retain:'retain',forget:'forget',org_retain:'retain',org_forget:'forget',delivery_reconcile:'reconcile'}[job.kind];
+  if(!operation) return;
   const status=result.activity??(result.error||result.state==='skipped'?result.state:null);
   if(!status) return;
   await cx.query(`INSERT INTO memory_activity(member_id,task_id,knowledge_id,checkpoint_id,request_id,operation,channel,result,result_code)
     SELECT member_id,task_id,id,checkpoint_id,$2,$3,'worker',$4,$5 FROM knowledge WHERE id=$1`,
-  [job.payload.knowledge_id,job.id,job.kind==='delivery_reconcile'?'reconcile':job.kind,status,code(result.error)]);
+  [job.payload.knowledge_id,job.id,operation,status,code(result.error)]);
 }
 
 const members=`SELECT m.id,m.name FROM members m JOIN members viewer ON viewer.id=$1 AND viewer.active

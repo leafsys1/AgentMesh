@@ -62,7 +62,7 @@ test('two members + reviewer over native-format MCP and Web', {skip:!origin,time
   t.after(async()=>{await Promise.allSettled([pa,pb,pv].map(x=>x.client.close()));});
   const ca=pa.client,cb=pb.client,cv=pv.client;
   const tools=(await ca.listTools()).tools;
-  assert.equal(tools.length,30);
+  assert.equal(tools.length,34);
   for(const name of ['task_handoff','artifact_manage','task_discuss']) {
     const fields=tools.find(tool=>tool.name===name).inputSchema.properties;
     assert.ok(fields.action||fields.kind,name+' must expose the branch selector to native clients');

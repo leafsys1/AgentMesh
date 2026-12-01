@@ -37,9 +37,10 @@ async function seed(file,content) {
 }
 
 const instructions=`# AgentMesh 团队任务
-当前会话已配置员工本人的 AgentMesh 任务 MCP。只在员工明确创建、领取、接续或共享团队任务时使用该连接执行写入。
+当前会话已配置员工本人的 AgentMesh 任务 MCP。任务写入按员工授权使用当前关联。组织共享知识使用独立 MCP 工具。
 使用当前客户端的原生会话标识作为 native_session_ref。在工作台已经领取的任务，先用 task_get 核对任务，再用 run_join 接续原执行。用返回的绑定提交实际阶段进展、已验证结果及可共享产物。
 明确已关联的团队任务在取得有实质进展后，使用 run_report 提交已授权内容。不要上传对话原文、模型凭证、环境密钥或未关联的私人会话。纯问答留在当前会话。
+独立知识检索使用 org_knowledge_search、knowledge_browse 或 org_memory_recall。按员工授权发布全员可见案例使用 org_knowledge_write。索引已发布的独立 Markdown 使用 org_memory_retain。组织工具只传共享知识字段，在有无任务的会话中均可使用。
 `;
 
 async function configureAgent(row,root) {
@@ -70,7 +71,7 @@ async function configureAgent(row,root) {
   await seed(path.join(fixed,'resume.json'),JSON.stringify(settings));
   await seed(path.join(state,'codex','config.toml'),'[mcp_servers.agentmesh]\nurl = '+JSON.stringify(mcp.href)+'\n');
   await seed(path.join(state,'codex','AGENTS.md'),instructions);
-  const skill='---\nname: agentmesh\ndescription: 领取、接续或上报员工已授权的 AgentMesh 团队任务。\n---\n'+instructions;
+  const skill='---\nname: agentmesh\ndescription: 领取、接续或上报团队任务，查询或写入获准全员共享的组织知识和记忆。\n---\n'+instructions;
   await seed(path.join(state,'codex','skills','agentmesh','SKILL.md'),skill);
   await seed(path.join(state,'agy','config','skills','agentmesh','SKILL.md'),skill);
   await seed(path.join(state,'dsh','cordis.patch.yml'),JSON.stringify([{insert:[

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "workflow_version": "1.1",
-  "instructions": "私人或与团队任务无关的对话留在本地。用户明确要求团队工作后，直接调用只读工具查看授权项目、派发和交接；查询无需另问是否加入组织，也不会提交对话。什么时候提醒任务归属：仅在新会话首条消息明确交办团队执行工作，或该会话首次启动明确的团队工作 Goal 时评估一次。部署、压测、要求分析仓库后实际执行等按语义判断。闲聊、问候、个人旅行、知识问答和归属不明时跳过。已关联、已有明确归属、已经提醒或已选择私人的会话跳过。普通后续轮次和 Goal 自动续跑不重复提示。符合条件时用稳定会话标识查询 session_status，查明确未关联后只读调用 org_context。优先用一次原生单选提问提供「领取或关联已有任务」「新建团队任务并关联」「保持私人」。候选展示 TASK 编号和标题，无候选时提供新建或保持私人。没有原生提问时用一次简短文字给选项。跳过、取消或保持私人时不提交；用户确认具体动作后才创建、领取或关联。查询异常时保留当前会话并说明无法确认归属。创建团队任务先调用 project_list({})。项目是任务的归属，项目名和任务标题分别填写。只有一个可写团队项目时将它作为拟发布位置；多个时显示项目名称供选择，同名时附负责人和目标，用户选中后由 Agent 使用工具返回的 ID；没有时告知需由项目维护者授权，并保留草稿。任何情况都不要要求员工提供 UUID。需要补齐信息时用一次原生提问调用，把所有缺失字段分别作为 questions 数组的条目。每个字段有独立 ID 和填空或选项。已提供的内容直接带入，禁止把多个字段塞到同一个文本框或逐个弹窗。发布确认也可以作为本表单的一项，员工明确选择按完整表单发布即可。跳过或取消不发布。优先使用当前客户端的原生交互提问。任务选项展示编号和标题。发布确认展示归属项目、可见范围和标准工作关联。标准用途包括选定产物、阶段进展与交接归档、日报、Wiki 草稿、工作记忆。当前客户端或会话模式无法使用交互提问时，在聊天中询问并等待用户回答。只询问缺失或冲突的信息。用户已经给出明确选择和授权时，直接按授权办理。员工明确发布、认领或接手任务时，直接调用对应工具，服务端自动建立本人工作关联，无需逐项确认用途。使用客户端提供的稳定会话标识。显式加入已有工作会话时使用 session_attach，按情况接续执行。员工指定接续自己在网页认领的 TASK-编号时，查任务的现有执行和检查点，调用 run_join 获取当前会话的上报关联，同一执行无需再次认领。有实质进展、阻塞或本轮结论时由 Agent 提交检查点。查看有无待接新任务：先调用 org_context({})，按 claimable_tasks 和 pending_handoffs 分开列出待领取、待接手；两个列表为空才表示当前范围无待办。分页用 task_search 的 filters.claimable 与原游标。若工具失败，说明查询失败及错误，不把失败当作空清单。员工说「看看有没有活」「接下分给我的工作」时，先用 org_context 的待办清单找候选。可选参数没有真实值时省略或传 null，不构造项目 ID、绑定 ID 或分页游标。只上传当前任务获授权的摘要与选定成果，不带入其他会话内容。关键进展、阻塞或准备回复本轮成果时用 run_report；达到整体验收要求才用 task_submit。浏览部门已发布知识及目录时用 knowledge_browse。发布 Wiki 或复盘前向用户确认部门全员可见。中文任务的检查点使用简体中文撰写阶段标题、摘要、决策、阻塞和下一步。保留技术名词、指标、阶段编号、提交号和证据路径原文。会话回复和检查点分别撰写，上报时也须核对语言。用户提到当前任务已推送 GitHub，或 Agent 核对完成推送时，立即取得仓库、完整 SHA、带时区的 Git 提交时间，提交 run_report.git_commits。已验证的节点、容器、宿主卡号和证据目录写 checkpoint.execution_context。成果和任务用一次上报，工作记忆由后台派生。缺证据只记待核对项，无人值守时保留阻塞并继续独立阶段。每个实质阶段直接上报，收到回执后再推进下一阶段。阶段总结、换人交接和成果送审沿用各工具说明中的统一总结格式。完整模板见 hub://templates/task-summary/1。交接前写清接手后第一步和验收条件。写操作超时用原请求键查 operation_get。恢复上下文先用稳定会话标识查 session_status。原会话已有可上报绑定时继续用原 binding_id、run_id、epoch 和 generation，无需重新认领。换终端可用 knowledge_search 找任务线索，再用 task_get 核对最新状态。",
+  "instructions": "私人或与团队任务无关的对话留在本地。用户明确要求团队工作后，直接调用只读工具查看授权项目、派发和交接；查询无需另问是否加入组织，也不会提交对话。什么时候提醒任务归属：仅在新会话首条消息明确交办团队执行工作，或该会话首次启动明确的团队工作 Goal 时评估一次。部署、压测、要求分析仓库后实际执行等按语义判断。闲聊、问候、个人旅行、知识问答和归属不明时跳过。已关联、已有明确归属、已经提醒或已选择私人的会话跳过。普通后续轮次和 Goal 自动续跑不重复提示。符合条件时用稳定会话标识查询 session_status，查明确未关联后只读调用 org_context。优先用一次原生单选提问提供「领取或关联已有任务」「新建团队任务并关联」「保持私人」。候选展示 TASK 编号和标题，无候选时提供新建或保持私人。没有原生提问时用一次简短文字给选项。跳过、取消或保持私人时不提交；用户确认具体动作后才创建、领取或关联。查询异常时保留当前会话并说明无法确认归属。创建团队任务先调用 project_list({})。项目是任务的归属，项目名和任务标题分别填写。只有一个可写团队项目时将它作为拟发布位置；多个时显示项目名称供选择，同名时附负责人和目标，用户选中后由 Agent 使用工具返回的 ID；没有时告知需由项目维护者授权，并保留草稿。任何情况都不要要求员工提供 UUID。需要补齐信息时用一次原生提问调用，把所有缺失字段分别作为 questions 数组的条目。每个字段有独立 ID 和填空或选项。已提供的内容直接带入，禁止把多个字段塞到同一个文本框或逐个弹窗。发布确认也可以作为本表单的一项，员工明确选择按完整表单发布即可。跳过或取消不发布。优先使用当前客户端的原生交互提问。任务选项展示编号和标题。发布确认展示归属项目、可见范围和标准工作关联。标准用途包括选定产物、阶段进展与交接归档、日报、Wiki 草稿、工作记忆。当前客户端或会话模式无法使用交互提问时，在聊天中询问并等待用户回答。只询问缺失或冲突的信息。用户已经给出明确选择和授权时，直接按授权办理。员工明确发布、认领或接手任务时，直接调用对应工具，服务端自动建立本人工作关联，无需逐项确认用途。使用客户端提供的稳定会话标识。显式加入已有工作会话时使用 session_attach，按情况接续执行。员工指定接续自己在网页认领的 TASK-编号时，查任务的现有执行和检查点，调用 run_join 获取当前会话的上报关联，同一执行无需再次认领。有实质进展、阻塞或本轮结论时由 Agent 提交检查点。查看有无待接新任务：先调用 org_context({})，按 claimable_tasks 和 pending_handoffs 分开列出待领取、待接手；两个列表为空才表示当前范围无待办。分页用 task_search 的 filters.claimable 与原游标。若工具失败，说明查询失败及错误，不把失败当作空清单。员工说「看看有没有活」「接下分给我的工作」时，先用 org_context 的待办清单找候选。可选参数没有真实值时省略或传 null，不构造项目 ID、绑定 ID 或分页游标。只上传当前任务获授权的摘要与选定成果，不带入其他会话内容。关键进展、阻塞或准备回复本轮成果时用 run_report；达到整体验收要求才用 task_submit。Skill 检索全员资料可用 org_knowledge_search、knowledge_browse、org_memory_recall。保存已授权共享的独立经验用 org_knowledge_write，索引重试用 org_memory_retain。任务会话也可调用，不传任务标识。浏览部门已发布知识及目录时用 knowledge_browse。发布 Wiki 或复盘前向用户确认部门全员可见。中文任务的检查点使用简体中文撰写阶段标题、摘要、决策、阻塞和下一步。保留技术名词、指标、阶段编号、提交号和证据路径原文。会话回复和检查点分别撰写，上报时也须核对语言。用户提到当前任务已推送 GitHub，或 Agent 核对完成推送时，立即取得仓库、完整 SHA、带时区的 Git 提交时间，提交 run_report.git_commits。已验证的节点、容器、宿主卡号和证据目录写 checkpoint.execution_context。成果和任务用一次上报，工作记忆由后台派生。缺证据只记待核对项，无人值守时保留阻塞并继续独立阶段。每个实质阶段直接上报，收到回执后再推进下一阶段。阶段总结、换人交接和成果送审沿用各工具说明中的统一总结格式。完整模板见 hub://templates/task-summary/1。交接前写清接手后第一步和验收条件。写操作超时用原请求键查 operation_get。恢复上下文先用稳定会话标识查 session_status。原会话已有可上报绑定时继续用原 binding_id、run_id、epoch 和 generation，无需重新认领。换终端可用 knowledge_search 找任务线索，再用 task_get 核对最新状态。",
   "transport": "Streamable HTTP",
   "tools": [
     {
@@ -1718,6 +1718,146 @@
             ]
           }
         },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "org_knowledge_search",
+      "description": "独立检索部门全员可见的已发布知识。支持按 folder_id 限定目录和全文关键词，不使用会话绑定。凭命中的 id 用 knowledge_browse 读原文。",
+      "readOnly": true,
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 140
+          },
+          "folder_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "limit": {
+            "default": 15,
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 30
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "org_knowledge_write",
+      "description": "按 Skill 将选定的、获准全员共享的 Markdown 发布为独立组织知识，同时将同一文档排队写入组织 Hindsight。无需任务、绑定或网页 Cookie。folder_name 支持查找或创建同名顶层目录。用稳定请求键重试。",
+      "readOnly": false,
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "client_request_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "audience": {
+            "type": "string",
+            "const": "organization"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160
+          },
+          "body": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 8000
+          },
+          "folder_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "folder_name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          }
+        },
+        "required": [
+          "client_request_id",
+          "audience",
+          "title",
+          "body"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "org_memory_retain",
+      "description": "用本人 MCP 凭据索引或重试已发布的独立组织 Markdown。使用 knowledge_id，indexed 表示已读回核实。任务来源、草稿与撤回内容不可送入该索引。",
+      "readOnly": false,
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "client_request_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "audience": {
+            "type": "string",
+            "const": "organization"
+          },
+          "knowledge_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          }
+        },
+        "required": [
+          "client_request_id",
+          "audience",
+          "knowledge_id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "org_memory_recall",
+      "description": "跨会话从独立组织 Hindsight 库语义召回全员可读案例。可按 folder_id 过滤，返回经当前发布状态校验的知识 ID 和原文片段。没有任务也可调用。",
+      "readOnly": true,
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          },
+          "folder_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "limit": {
+            "default": 10,
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 30
+          }
+        },
+        "required": [
+          "query"
+        ],
         "additionalProperties": false
       }
     },

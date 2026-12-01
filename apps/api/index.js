@@ -20,7 +20,7 @@ import { invoke } from '../../packages/domain/service.js';
 import { executeWrite } from '../../packages/domain/journal.js';
 import { HubError, errorBody, ensure, hidden } from '../../packages/domain/errors.js';
 import { projects, projectRoles, visibleTask } from '../../packages/domain/access.js';
-import { artifactPreview, artifactPreviewFormat, download, storeUpload } from '../../packages/domain/artifacts.js';
+import { artifactDirectory, artifactPreview, download, storeUpload } from '../../packages/domain/artifacts.js';
 import { myTaskStatusCounts, reviewSubmission, templates } from '../../packages/domain/tasks.js';
 import * as admin from '../../packages/domain/admin.js';
 import {resourceRequestFingerprint} from '../../packages/domain/resource-passwords.js';
@@ -512,14 +512,10 @@ app.get('/api/v1/artifact-versions/:id/preview/content',async (r,reply)=>{
       '<!doctype html><meta charset="utf-8"><p>'+message+'</p>',{allowScripts:false});
   }
 });
-app.get('/api/v1/artifacts',async r=>{
-  const actor=await browser(r);
-  const rows=await many(`SELECT v.id,v.filename,v.kind,v.mime,v.bytes,v.sha256,v.version,v.created_at,v.reference,v.checkpoint_id,t.id AS task_id,
-    t.title AS task_title,t.number FROM artifact_versions v JOIN tasks t ON t.id=v.task_id
-    JOIN (${projectRoles}) a ON a.project_id=t.project_id LEFT JOIN bindings b ON b.id=v.binding_id
-    WHERE ${visibleTask} AND b.state IS DISTINCT FROM 'revoked' ORDER BY v.created_at DESC LIMIT 100`,[actor.id]);
-  return {artifacts:rows.map(row=>({...row,preview_format:artifactPreviewFormat(row)}))};
-});
+app.get('/api/v1/artifacts',async r=>artifactDirectory(db,await browser(r),shape({
+  query:text(160,0).optional(),day:z.iso.date().optional(),
+  page:z.coerce.number().int().min(1).max(2147483647).optional(),limit:z.coerce.number().int().min(1).max(100).optional(),
+}).parse(r.query)));
 app.get('/api/v1/repositories',async r=>repositories.repositoryBoard(db,await browser(r),shape({project_id:id.optional(),
   repository:githubRepository.optional(),query:text(160,0).optional(),member_id:account.optional(),
   cursor:z.coerce.number().int().min(0).max(100000).optional(),

@@ -245,6 +245,23 @@ export const tools = {
     read:true,schema:object({folder_id:optionalId,knowledge_id:optionalId,before:optionalId})
       .refine(input=>!input.knowledge_id||(!input.folder_id&&!input.before)),
   },
+  org_knowledge_search: {
+    desc:'独立检索部门全员可见的已发布知识。支持按 folder_id 限定目录和全文关键词，不使用会话绑定。凭命中的 id 用 knowledge_browse 读原文。',
+    read:true,schema:object({query:text(140),folder_id:id.optional(),limit:z.number().int().min(1).max(30).default(15)}),
+  },
+  org_knowledge_write: {
+    desc:'按 Skill 将选定的、获准全员共享的 Markdown 发布为独立组织知识，同时将同一文档排队写入组织 Hindsight。无需任务、绑定或网页 Cookie。folder_name 支持查找或创建同名顶层目录。用稳定请求键重试。',
+    schema:object({...req,audience:z.literal('organization'),title:text(160),body:text(8000),
+      folder_id:id.optional(),folder_name:text(80).optional()}).refine(v=>!(v.folder_id&&v.folder_name)),
+  },
+  org_memory_retain: {
+    desc:'用本人 MCP 凭据索引或重试已发布的独立组织 Markdown。使用 knowledge_id，indexed 表示已读回核实。任务来源、草稿与撤回内容不可送入该索引。',
+    schema:object({...req,audience:z.literal('organization'),knowledge_id:id}),
+  },
+  org_memory_recall: {
+    desc:'跨会话从独立组织 Hindsight 库语义召回全员可读案例。可按 folder_id 过滤，返回经当前发布状态校验的知识 ID 和原文片段。没有任务也可调用。',
+    read:true,schema:object({query:text(500),folder_id:id.optional(),limit:z.number().int().min(1).max(30).default(10)}),
+  },
   knowledge_propose: {
     desc: '提交 Wiki 草稿、复盘或记忆候选。必须有当前绑定或用户对发布的明确确认，且来源引用可验证。',
     schema: object({ ...req, ...task, binding_id: optionalId, sharing_intent: z.literal('user_confirmed').optional(),
@@ -313,6 +330,7 @@ export const workflow = [
   '查看有无待接新任务：先调用 org_context({})，按 claimable_tasks 和 pending_handoffs 分开列出待领取、待接手；两个列表为空才表示当前范围无待办。分页用 task_search 的 filters.claimable 与原游标。若工具失败，说明查询失败及错误，不把失败当作空清单。',
   '员工说「看看有没有活」「接下分给我的工作」时，先用 org_context 的待办清单找候选。可选参数没有真实值时省略或传 null，不构造项目 ID、绑定 ID 或分页游标。',
   '只上传当前任务获授权的摘要与选定成果，不带入其他会话内容。关键进展、阻塞或准备回复本轮成果时用 run_report；达到整体验收要求才用 task_submit。',
+  'Skill 检索全员资料可用 org_knowledge_search、knowledge_browse、org_memory_recall。保存已授权共享的独立经验用 org_knowledge_write，索引重试用 org_memory_retain。任务会话也可调用，不传任务标识。',
   '浏览部门已发布知识及目录时用 knowledge_browse。发布 Wiki 或复盘前向用户确认部门全员可见。',
   checkpointLanguage,
   '用户提到当前任务已推送 GitHub，或 Agent 核对完成推送时，立即取得仓库、完整 SHA、带时区的 Git 提交时间，提交 run_report.git_commits。已验证的节点、容器、宿主卡号和证据目录写 checkpoint.execution_context。成果和任务用一次上报，工作记忆由后台派生。缺证据只记待核对项，无人值守时保留阻塞并继续独立阶段。每个实质阶段直接上报，收到回执后再推进下一阶段。',

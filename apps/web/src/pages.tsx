@@ -169,13 +169,25 @@ export function AccessPage(){
 }
 
 export function ArtifactsPage({tabs}:{tabs:ReactNode}){
-  const data=useData('/artifacts');
-  const [preview,setPreview]=useState(''),[query,setQuery]=useState('');
-  const normalized=query.toLocaleLowerCase();
+  const [preview,setPreview]=useState(''),[query,setQuery]=useState(''),[day,setDay]=useState('');
+  const [page,setPage]=useState(1),[limit,setLimit]=useState(defaultLogPageSize);
+  const params=new URLSearchParams({page:String(page),limit:String(limit)});
+  if(query.trim())params.set('query',query.trim());
+  if(day)params.set('day',day);
+  const data=useData<{artifacts:Row[];pagination:LogPagination}>('/artifacts?'+params);
   return <><ReadingHeader
-    controls={<div className="filters">{tabs}<label className="search"><Icon name="search"/><input aria-label="筛选产物" value={query} onChange={e=>setQuery(e.target.value)} placeholder="筛选文件名或任务名称"/></label></div>}/>
-    <div className="reading-table" key={query}>
-      <Panel title="产物目录"><ErrorMessage error={data.error}/>{data.isPending?<Loading/>:<ArtifactTable rows={(data.data?.artifacts||[]).filter((a:Row)=>[a.filename,a.task_title].some(v=>String(v).toLowerCase().includes(normalized)))} preview={setPreview}/>}</Panel>
+    controls={<div className="filters">{tabs}
+      <label className="search"><Icon name="search"/><input aria-label="筛选产物" value={query} maxLength={160}
+        onChange={e=>{setQuery(e.target.value);setPage(1);}} placeholder="搜索历史文件名或任务名称"/></label>
+      <label className="filters">提交日期<input type="date" aria-label="提交日期" value={day}
+        onChange={e=>{setDay(e.target.value);setPage(1);}}/></label>
+      {day&&<button className="button small" onClick={()=>{setDay('');setPage(1);}}>全部日期</button>}
+    </div>}
+    actions={<><LogPageSize value={limit} onChange={size=>{setLimit(size);setPage(1);}}/>
+      <LogPager label="产物分页" pagination={data.data?.pagination} busy={data.isFetching} onPage={setPage}/></>}/>
+    <div className="reading-table" key={params.toString()}>
+      <Panel title="产物目录"><ErrorMessage error={data.error}/>{data.isPending?<Loading/>:!data.error&&(
+        data.data?.artifacts.length?<ArtifactTable rows={data.data.artifacts} preview={setPreview}/>:<Empty title="没有匹配的产物"/>)}</Panel>
     </div>
     {preview&&<Preview id={preview} close={()=>setPreview('')}/>}</>;
 }
@@ -310,6 +322,9 @@ export function KnowledgePage({me}:{me:Identity}){
     setCurrent(id);
     setLinkedItem(id);
   };
+  const openDraft=(id:string,path:string)=>{
+    setTab('drafts');setQuery('');setValue('');setHistory([]);setFolder(path);setLinkedItem(id);setCurrent(id);
+  };
   const next=!searching?list.data?.next_cursor:null;
   const listed=body.data?.items||[];
   const entries=[
@@ -365,7 +380,7 @@ export function KnowledgePage({me}:{me:Identity}){
         {me.member.role!=='viewer'&&row.member_id===me.member.id&&row.state==='draft'&&row.kind!=='memory'&&!row.attachment&&
           <button className="button small" onClick={()=>setDraft(row.id)}>编辑草稿</button>}
         {row.member_id===me.member.id&&<button className="button small danger" onClick={()=>void action('/knowledge/'+row.id+'/withdraw')}>撤回</button>}
-      </div>}/>:library&&!searching&&<FolderOverview folders={folders} folder={folder} items={listed} selectFolder={selectFolder} selectItem={selectItem}
+      </div>}/>:library&&!searching&&<FolderOverview key={folder} openDraft={openDraft} folders={folders} folder={folder} items={listed} selectFolder={selectFolder} selectItem={selectItem}
           onRename={setRenamingFolder} onMove={setMovingFolder} onDelete={setDeletingFolder}/>}
     </ReaderSplit>:<section className="panel reading-scroll reading-collection-list" aria-label="共享记录">
       {sets.isPending?<Loading/>:sets.data?.collections.length?sets.data.collections.map((set:Row)=><article className="summary" key={set.id}><strong>{set.name}</strong>
@@ -375,7 +390,7 @@ export function KnowledgePage({me}:{me:Identity}){
       </article>):<Empty title="暂无共享记录"/>}
     </section>}
     {creating&&<NewKnowledgeForm serverDay={serverDate.data?.day} folders={folders} initialFolder={folder} close={()=>setCreating(false)}
-      onDraft={(id,path)=>{setTab('drafts');setQuery('');setValue('');setHistory([]);setFolder(path);setLinkedItem(id);setCurrent(id);}}
+      onDraft={openDraft}
       onCompile={()=>void runs.refetch()}/>}
     {publishing&&<ActionForm title="发布知识" close={()=>setPublishing(null)} label="确认发布"
       action={async(_,key)=>{

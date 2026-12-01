@@ -64,8 +64,8 @@ export function ReadingPager({previous,next}:{previous?:()=>void;next?:()=>void}
 export const defaultLogPageSize=logPagination.default;
 export type LogPagination={page:number;pages:number;total:number;limit:number};
 
-export function LogPager({pagination,busy,onPage}:{
-  pagination?:LogPagination;busy?:boolean;onPage:(page:number)=>void;
+export function LogPager({pagination,busy,onPage,label='日志分页'}:{
+  label?:string;pagination?:LogPagination;busy?:boolean;onPage:(page:number)=>void;
 }){
   const current=pagination?.page??1;
   const last=pagination?.pages??1;
@@ -75,7 +75,7 @@ export function LogPager({pagination,busy,onPage}:{
     {icon:'right',label:'下一页',target:current+1,disabled:current>=last},
     {icon:'last',label:'末页',target:last,disabled:current>=last},
   ];
-  return <div className="log-pager" role="group" aria-label="日志分页">
+  return <div className="log-pager" role="group" aria-label={label}>
     <span className="muted log-page-position" aria-live="polite" title={pagination?'共 '+pagination.total+' 条':undefined}>
       {pagination?current+' / '+last:'—'}
     </span>
