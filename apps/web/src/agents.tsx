@@ -41,6 +41,19 @@ function AgentCard({agent,managedEnabled,launchEnabled,edit}:{agent:Agent;manage
     setBusy(true);
     try {await action();} catch(error){setError(error);} finally{setBusy(false);}
   }
+  async function openManagedAgent(){
+    // Open while the browser still recognizes the click, before requesting the launch URL.
+    const tab=window.open('about:blank','_blank');
+    if(!tab)throw new Error('请允许此站点打开新标签页后重试。');
+    tab.opener=null;
+    try {
+      const {url}=await api<{url:string}>(endpoint+'/launch','POST');
+      if(!tab.closed)tab.location.replace(url);
+    } catch(error){
+      tab.close();
+      throw error;
+    }
+  }
   return <article className="agent-card panel">
     <header>
       <div className="agent-card-title"><Icon name={managed?'terminal':'link'}/><h2>{agent.name}</h2></div>
@@ -54,10 +67,7 @@ function AgentCard({agent,managedEnabled,launchEnabled,edit}:{agent:Agent;manage
     <ErrorMessage error={visibleError}/>
     <div className="row-actions">
       {managed&&agent.state==='ready'&&<button className={waitingForIngress?'button':'button primary'} disabled={busy||!managedEnabled}
-        onClick={()=>void perform(async()=>{
-          const {url}=await api<{url:string}>(endpoint+'/launch','POST');
-          window.location.assign(url);
-        })}>{busy?'正在连接…':waitingForIngress?'检查 HTTPS 入口':'打开 CodexWeb'}<Icon name={waitingForIngress?'refresh':'link'}/></button>}
+        onClick={()=>void perform(openManagedAgent)}>{busy?'正在连接…':waitingForIngress?'检查 HTTPS 入口':'打开 CodexWeb'}<Icon name={waitingForIngress?'refresh':'link'}/></button>}
       {managed&&agent.state==='failed'&&<button className="button" disabled={busy||!managedEnabled}
         onClick={()=>void perform(async()=>{await write(endpoint+'/retry',{});await cache.invalidateQueries({queryKey:['hub','/agents']});})}>
         <Icon name="refresh"/>重试创建</button>}

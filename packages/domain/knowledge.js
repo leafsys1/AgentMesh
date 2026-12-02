@@ -41,13 +41,12 @@ function viewKnowledge({project_rank,binding_id,binding_policy,daily_sources,hin
     checkpoint_id:row.source_visible?row.checkpoint_id:null};
 }
 
-async function candidates(cx,actor,input,{semantic=false,ids=null}={}) {
+async function candidates(cx,actor,input,{semantic=false,ids=null,mode='rows',excluded=null,offset=0}={}) {
   const scope=input.scope_selector||'authorized';
   const folderOrder=alias=>`COALESCE(${alias}.folder_order,2147483647)`;
   const position=input.folder?folderOrder('k'):'0';
   const anchorPosition=input.folder?folderOrder('cursor'):'0';
-  return many(`WITH rights AS (${projectRoles})
-    SELECT k.id,k.task_id,t.number AS task_number,k.member_id,k.kind,k.title,
+  const fields=`k.id,k.task_id,t.number AS task_number,k.member_id,k.kind,k.title,
       CASE WHEN $12::text IS NULL THEN k.body ELSE left(k.body,540) END AS body,
       k.state,k.visibility,k.index_state,k.generation,k.checkpoint_id,k.source_refs,k.hindsight_layout,
       k.folder_id,
@@ -57,7 +56,11 @@ async function candidates(cx,actor,input,{semantic=false,ids=null}={}) {
       CASE WHEN ${organizationKnowledge} THEN '部门全员'
         WHEN k.member_id=$1 OR ${memberOfGroup('kg','$1')} THEN kg.name END AS group_name,
       a.rank AS project_rank,k.binding_id,b.policy AS binding_policy,
-      CASE WHEN $2='' THEN true ELSE strpos(lower(k.title||' '||k.body),lower($2))>0 END AS keyword
+      CASE WHEN $2='' THEN true ELSE strpos(lower(k.title||' '||k.body),lower($2))>0 END AS keyword`;
+  const selection=mode==='count'?'count(*)::int AS total':mode==='compiled'?'k.id,k.member_id,k.daily_sources':fields;
+  const order=mode==='rows'?`ORDER BY keyword DESC,${input.folder?position+',':''}k.created_at DESC,k.id DESC`:'';
+  return many(`WITH rights AS (${projectRoles})
+    SELECT ${selection}
     FROM knowledge k LEFT JOIN tasks t ON t.id=k.task_id
     JOIN members m ON m.id=k.member_id
     LEFT JOIN rights a ON a.project_id=t.project_id LEFT JOIN bindings b ON b.id=k.binding_id
@@ -80,10 +83,13 @@ async function candidates(cx,actor,input,{semantic=false,ids=null}={}) {
       SELECT 1 FROM knowledge cursor WHERE cursor.id=$11
         AND (${position}>${anchorPosition} OR (${position}=${anchorPosition} AND (k.created_at,k.id)<(cursor.created_at,cursor.id)))
     ))
-    AND ($12::text IS NULL OR COALESCE(k.folder_id::text,'root')=$12)
-    ORDER BY keyword DESC,${input.folder?position+',':''}k.created_at DESC,k.id DESC LIMIT $9`,
+    AND ($12::text IS NULL OR k.folder_id=NULLIF($12,'root')::uuid OR ($12='root' AND k.folder_id IS NULL))
+    AND ($13::uuid[] IS NULL OR k.id<>ALL($13))
+    AND (NOT $15::boolean OR k.daily_sources IS NOT NULL)
+    ${order} LIMIT $9 OFFSET $14`,
     [actor.id,input.query||'',input.project_id??null,input.author_filter??null,scope,input.task_id??null,ids,semantic,
-      input.limit||15,Boolean(input.dashboard),input.before??null,input.folder??null],cx);
+      mode==='compiled'?null:input.limit||15,Boolean(input.dashboard),input.before??null,input.folder??null,
+      excluded,offset,mode==='compiled'],cx);
 }
 
 export async function canReadCompiled(cx,row) {
@@ -146,6 +152,23 @@ async function knowledgePage(cx,actor,{before,scope_selector='library',folder}={
     if(await canReadCompiled(cx,row)) items.push(viewKnowledge(row,actor));
   }
   return {items,next_cursor:rows.length>pageSize?page.at(-1).id:null};
+}
+
+export async function numberedKnowledgePage(cx,actor,{folder='root',query='',page,limit=20}) {
+  if(folder!=='root') await assertFolder(cx,actor,folder);
+  if(query) credentialFree(query);
+  const input={folder,query,limit,scope_selector:'library'};
+  const compiled=await candidates(cx,actor,input,{mode:'compiled'});
+  const excluded=[];
+  for(const row of compiled){
+    if(!await canReadCompiled(cx,row)) excluded.push(row.id);
+  }
+  const filter=excluded.length?excluded:null;
+  const [{total}]=await candidates(cx,actor,input,{mode:'count',excluded:filter});
+  const pages=Math.max(1,Math.ceil(total/limit));
+  const current=Math.min(page,pages);
+  const rows=total?await candidates(cx,actor,input,{excluded:filter,offset:(current-1)*limit}):[];
+  return {items:rows.map(row=>viewKnowledge(row,actor)),pagination:{page:current,pages,total,limit}};
 }
 
 export async function knowledgeList(cx,actor,input) {
@@ -327,7 +350,14 @@ export async function knowledgeUpdate(cx,actor,input) {
     ensure(row.state!=='withdrawn','INVALID_STATE','这条知识已撤回');
     await cx.query(`UPDATE knowledge SET state='withdrawn',generation=generation+1,published_group_id=NULL,
       index_state=CASE WHEN index_state IN('pending','working','indexed','failed') THEN 'quarantined' ELSE index_state END WHERE id=$1`,[row.id]);
-    if(row.organization_memory) await job(cx,'org_forget','org_forget:'+row.id+':'+(row.generation+1),{knowledge_id:row.id,generation:row.generation+1});
+    if(row.organization_memory) {
+      await job(cx,'org_forget','org_forget:'+row.id+':'+(row.generation+1),{knowledge_id:row.id,generation:row.generation+1,requested_by:actor.id});
+      if(actor.source==='web') {
+        await cx.query(`INSERT INTO memory_activity(member_id,knowledge_id,request_id,operation,channel,result,org_action)
+          VALUES($1,$2,$3,'knowledge','web','withdrawn','org_knowledge_withdraw')`,
+          [actor.id,row.id,input.client_request_id]);
+      }
+    }
     if (row.kind==='memory'&&memory.configured) await job(cx,'forget','forget:'+row.id+':'+(row.generation+1),{knowledge_id:row.id,generation:row.generation+1});
   }
   await event(cx,actor,'knowledge_'+input.action,row.task_id,{knowledge_id:row.id});

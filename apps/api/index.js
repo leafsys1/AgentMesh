@@ -39,7 +39,8 @@ import { browseMirror,readMirrorBlob } from '../../packages/domain/repository-mi
 import { gitBlob } from '../../packages/domain/github-reader.js';
 import { getMcpLogDirectory,getMcpLogFeed } from '../../packages/mcp/activity-feed.js';
 import { health as memoryHealth } from '../../packages/knowledge/gateway.js';
-import { memoryLogFeed, memoryLogMembers, observeRecall } from '../../packages/knowledge/activity.js';
+import {organizationBank} from '../../packages/domain/organization-knowledge.js';
+import { organizationLogFeed,memoryLogFeed, memoryLogMembers, observeRecall } from '../../packages/knowledge/activity.js';
 import { handleMcp, responseEnvelope, serverVersion } from '../../packages/mcp/index.js';
 import { recordMcpActivity, requestClient, startMcpActivity } from '../../packages/mcp/activity.js';
 
@@ -243,8 +244,10 @@ async function mcpRequest(request,reply,access) {
   }
   return handleMcp(actor,request,reply);
 }
-app.all('/mcp',(request,reply)=>mcpRequest(request,reply));
-app.all('/mcp/:access',(request,reply)=>mcpRequest(request,reply,request.params.access));
+// Allow a 100,000-character document even when JSON escapes each surrogate pair.
+const mcpRouteOptions={bodyLimit:2*1024*1024};
+app.all('/mcp',mcpRouteOptions,(request,reply)=>mcpRequest(request,reply));
+app.all('/mcp/:access',mcpRouteOptions,(request,reply)=>mcpRequest(request,reply,request.params.access));
 
 app.post('/api/v1/memory/recall',async request=>{
   const actor=await apiToken(request,'memory');
@@ -331,6 +334,14 @@ const memoryLogQuery=shape({
   result:z.enum(['submitted','indexed','retry','failed','skipped','removed','hit','miss','unavailable','rejected','recovered']).optional(),
   before:z.string().regex(/^[1-9][0-9]{0,17}$/).optional(),
 }).refine(input=>!(input.before&&input.page));
+app.get('/api/v1/logs/organization-knowledge',async r=>{
+  const actor=await browser(r);
+  const input=shape({...logPageFields,member_id:account.optional(),trace:id.optional(),
+    issues:z.literal('1').optional().transform(value=>value==='1'),
+    action:z.enum(['org_knowledge_search','knowledge_browse','org_knowledge_write','org_memory_retain','org_memory_recall','org_knowledge_withdraw','org_retain','org_forget']).optional(),
+  }).parse(r.query);
+  return {...await organizationLogFeed(db,actor,input),bank:organizationBank};
+});
 app.get('/api/v1/logs/memory/members',async r=>({members:await memoryLogMembers(db,await browser(r))}));
 app.get('/api/v1/logs/memory',async r=>memoryLogFeed(db,await browser(r),memoryLogQuery.parse(r.query)));
 app.get('/api/v1/tokens/:id/activity',async r=>{
@@ -561,10 +572,20 @@ app.post('/api/v1/tasks/:id/questions',r=>operation(r,'task_question',admin.ques
   shape({...req,task_id:id,kind:z.enum(['comment','question']),body:text(5000),target_id:account.optional()}),{...r.body,task_id:pathId(r)}));
 app.post('/api/v1/questions/:id/answers',r=>operation(r,'task_answer',admin.answer,
   shape({...req,question_id:id,body:text(5000)}),{...r.body,question_id:pathId(r)}));
-app.get('/api/v1/knowledge',async r=>knowledge.knowledgeList(db,await browser(r),shape({
-  before:id.optional(),scope_selector:z.enum(['library','drafts','authorized','personal','project','shared','manual']).optional(),
-  folder:z.union([z.literal('root'),id]).optional(),
-}).parse(r.query)));
+app.get('/api/v1/knowledge',async r=>{
+  const actor=await browser(r);
+  const input=shape({
+    before:id.optional(),scope_selector:z.enum(['library','drafts','authorized','personal','project','shared','manual']).optional(),
+    folder:z.union([z.literal('root'),id]).optional(),
+    page:logPageFields.page,limit:logPageFields.limit,query:text(160,0).optional(),
+  }).refine(value=>value.page===undefined||!value.before&&(!value.scope_selector||value.scope_selector==='library')).parse(r.query);
+  if(input.page===undefined)return knowledge.knowledgeList(db,actor,input);
+  const data=await transaction(async cx=>{
+    await cx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    return knowledge.numberedKnowledgePage(cx,actor,input);
+  });
+  return {...data,hindsight:await memoryHealth()};
+});
 app.get('/api/v1/knowledge/folders',async r=>({folders:await folders.knowledgeFolders(db,await browser(r))}));
 app.post('/api/v1/knowledge/folders',r=>operation(r,'knowledge_folder_create',folders.createFolder,
   shape({...req,name:text(80),parent_id:id.nullable().optional()})));

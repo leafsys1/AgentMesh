@@ -48,6 +48,14 @@ test('two employees can publish and recall organization cases with or without a 
     assert.equal((await call(a,'session_status',{native_session_ref:ref})).linked,false);
     const input={client_request_id:randomUUID(),audience:'organization',folder_name:'推理框架知识库',
       title:'合成验收：缓存回迁等待',body:'# 合成验收\n缓存命中后首字延迟仍高时，核对主存缓存回迁队列和调度等待。'};
+    // Cross both the old 256 KiB HTTP limit and the UTF-16 code-unit limit.
+    const prefix=input.body+'\n🧪';
+    input.body=prefix+'测'.repeat(100_000-Array.from(prefix).length);
+    assert.equal(Array.from(input.body).length,100_000);
+    assert.ok(Buffer.byteLength(input.body)>256*1024);
+    const catalogue=(await a.client.listTools()).tools;
+    assert.equal(catalogue.find(tool=>tool.name==='org_knowledge_write').inputSchema.properties.body.maxLength,100_000);
+    await call(a,'org_knowledge_write',{...input,client_request_id:randomUUID(),body:input.body+'界'},true);
     const result=await call(a,'org_knowledge_write',input);
     const {knowledge_id:id,folder_id:folder}=result;
     assert.equal(result.index_state,'pending');
@@ -104,9 +112,68 @@ test('two employees can publish and recall organization cases with or without a 
     assert.ok(!hits.items.some(row=>row.id===taskOnly.knowledge.id));
     const regular=await knowledgeSearch(db,{id:'case-author',source:'memory'},{query:'缓存回迁等待',scope_selector:'authorized'});
     assert.ok(!regular.items.some(row=>row.id===id));
-    await web('/knowledge/'+id+'/withdraw',{client_request_id:randomUUID()},a.cookie);
+    const withdrawal={client_request_id:randomUUID(),knowledge_id:id,confirm:true};
+    await call(b,'org_knowledge_withdraw',withdrawal,true);
+    await call(v,'org_knowledge_withdraw',withdrawal,true);
+    await call(a,'org_knowledge_withdraw',{...withdrawal,knowledge_id:taskOnly.knowledge.id},true);
+    await call(a,'org_knowledge_withdraw',{...withdrawal,confirm:false},true);
+    assert.equal((await call(b,'knowledge_browse',{knowledge_id:id})).item.state,'published');
+    const receipt=await call(a,'org_knowledge_withdraw',withdrawal);
+    assert.equal(receipt.state,'withdrawn');
+    assert.equal((await call(a,'org_knowledge_withdraw',withdrawal)).operation_id,receipt.operation_id);
+    await call(a,'org_knowledge_withdraw',{...withdrawal,client_request_id:randomUUID()},true);
+    await call(b,'knowledge_browse',{knowledge_id:id},true);
+    assert.equal((await one("SELECT count(*)::int AS n FROM jobs WHERE kind='org_forget' AND payload->>'knowledge_id'=$1",[id])).n,1);
     assert.ok(!(await recall()).items.some(row=>row.id===id));
     await state(id,'removed');
     assert.equal(await hindsight('/v1/default/banks/'+bank+'/documents/'+id,{missing:true}),null);
     assert.ok(await hindsight('/v1/default/banks/'+bank+'/documents/'+bound.knowledge_id));
+    const second=await call(b,'org_knowledge_write',{...input,client_request_id:randomUUID(),
+      title:'合成跨成员案例',body:'跨成员共享的独立合成记录。'});
+    await state(second.knowledge_id,'indexed');
+    assert.ok(await hindsight('/v1/default/banks/'+bank+'/documents/'+second.knowledge_id));
+    async function feed(cookie,fields={}){
+      const r=await fetch(origin+'/api/v1/logs/organization-knowledge?'+new URLSearchParams(fields),{
+        headers:{'x-workspace-request':'1',cookie}});
+      assert.equal(r.status,200);return r.json();
+    }
+    const all=await feed(admin,{limit:100});
+    assert.equal(all.bank,bank);
+    assert.ok(all.records.every(x=>['org_knowledge_search','knowledge_browse','org_knowledge_write','org_memory_retain','org_memory_recall','org_knowledge_withdraw','org_retain','org_forget'].includes(x.action)));
+    assert.ok(all.records.some(x=>x.action==='org_memory_recall'&&x.result==='hit'&&x.hits>0));
+    const doc=(await feed(admin,{trace:id})).records;
+    for(const [action,result] of [['org_knowledge_write','published'],['knowledge_browse','success'],
+      ['org_retain','submitted'],['org_retain','indexed'],['org_knowledge_withdraw','withdrawn'],['org_forget','removed']]) {
+      assert.ok(doc.some(x=>x.action===action&&x.result===result),action+' '+result);
+    }
+    assert.ok(doc.every(row=>row.knowledge_id===id));
+    const event=doc.find(row=>row.action==='org_knowledge_write');
+    assert.ok((await feed(admin,{trace:event.request_id})).records.some(row=>row.id===event.id));
+    assert.ok(!JSON.stringify(all).includes(input.body));
+    if(process.env.HUB_TEST_ORG_INDEX_RETRY==='1'){
+      const issues=(await feed(b.cookie,{trace:second.knowledge_id,issues:'1'})).records;
+      assert.ok(issues.some(row=>row.action==='org_retain'&&row.result==='retry'&&row.result_code==='HINDSIGHT_HTTP_503'));
+    }
+    const own=await feed(b.cookie,{limit:100});
+    assert.ok(own.records.length&&own.records.every(row=>row.member_id==='case-reader'));
+    assert.equal((await feed(b.cookie,{member_id:'case-author'})).records.length,0);
+    assert.ok((await feed(v.cookie,{issues:'1'})).records.some(row=>row.result==='rejected'));
+    await web('/knowledge/'+bound.knowledge_id+'/withdraw',{client_request_id:randomUUID()},a.cookie);
+    await state(bound.knowledge_id,'removed');
+    if(process.env.HUB_TEST_PLAYWRIGHT){
+      const {chromium}=await import(process.env.HUB_TEST_PLAYWRIGHT);
+      const browser=await chromium.launch({headless:true});
+      try{
+        const page=await browser.newPage({locale:'zh-CN'});
+        await page.goto(origin+'/logs/mcp?view=organization');
+        await page.getByLabel('组织账号').fill('admin');await page.getByLabel('组织密码').fill(password);
+        await page.getByRole('button',{name:'登录 AgentMesh'}).click();
+        await page.getByLabel('组织知识与记忆日志').waitFor();
+        await page.getByLabel('知识或追踪 ID').fill(id);
+        await page.getByRole('button',{name:'筛选',exact:true}).click();
+        await page.getByLabel('组织知识与记忆日志').getByText('org_forget',{exact:true}).waitFor();
+        await page.getByText(bank,{exact:true}).waitFor();
+      }finally{await browser.close();}
+    }
+
 });

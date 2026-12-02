@@ -7,6 +7,11 @@ const optionalId=id.nullish().transform(value=>value&&value!==nilId?value:undefi
   .describe('可选，只有从当前工具回执取得实际 ID 时才填写，否则省略或传 null。');
 export const account = z.string().regex(/^[a-z][a-z0-9-]{0,31}$/);
 export const text = (max, min = 1) => z.string().trim().min(min).max(max);
+const maxOrganizationKnowledgeChars = 100_000;
+// ECMAScript strings use UTF-16. JSON Schema maxLength counts Unicode code points.
+const organizationKnowledgeBody = z.string()
+  .refine(value => Array.from(value).length <= maxOrganizationKnowledgeChars, '组织知识正文最多 100,000 个字符')
+  .trim().min(1).meta({maxLength:maxOrganizationKnowledgeChars});
 const lines = (length = 20) => z.array(text(600)).max(length);
 const refs = z.array(id).max(25).default([]);
 const time = z.iso.datetime({ offset: true });
@@ -250,9 +255,13 @@ export const tools = {
     read:true,schema:object({query:text(140),folder_id:id.optional(),limit:z.number().int().min(1).max(30).default(15)}),
   },
   org_knowledge_write: {
-    desc:'按 Skill 将选定的、获准全员共享的 Markdown 发布为独立组织知识，同时将同一文档排队写入组织 Hindsight。无需任务、绑定或网页 Cookie。folder_name 支持查找或创建同名顶层目录。用稳定请求键重试。',
-    schema:object({...req,audience:z.literal('organization'),title:text(160),body:text(8000),
+    desc:'按 Skill 将选定的、获准全员共享的 Markdown 发布为独立组织知识，同时将同一文档排队写入组织 Hindsight。单篇正文最多 100,000 个 Unicode 字符。无需任务、绑定或网页 Cookie。folder_name 支持查找或创建同名顶层目录。用稳定请求键重试。',
+    schema:object({...req,audience:z.literal('organization'),title:text(160),body:organizationKnowledgeBody,
       folder_id:id.optional(),folder_name:text(80).optional()}).refine(v=>!(v.folder_id&&v.folder_name)),
+  },
+  org_knowledge_withdraw: {
+    desc:'作者按用户指定的知识 ID 撤回本人已发布的独立组织知识。撤回后停止展示和检索，后台清理对应组织索引。每篇使用独立的 client_request_id，重试沿用原键。',
+    schema:object({...req,knowledge_id:id,confirm:z.literal(true)}),
   },
   org_memory_retain: {
     desc:'用本人 MCP 凭据索引或重试已发布的独立组织 Markdown。使用 knowledge_id，indexed 表示已读回核实。任务来源、草稿与撤回内容不可送入该索引。',

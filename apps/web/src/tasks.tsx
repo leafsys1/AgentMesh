@@ -325,7 +325,7 @@ export function TaskPage({me,id}:{me:Identity;id:string}){
     if(mode==='propose')return <ActionForm title="保存知识草稿" close={close} label="保存草稿" wide action={(v,key)=>write('/knowledge/proposals',{
       task_id:id,kind:val(v,'kind'),title:val(v,'title'),body:val(v,'body'),visibility:val(v,'visibility'),sharing_intent:'user_confirmed'},'POST',key)}>
       <div className="form-grid"><Field label="知识类型"><select name="kind"><option value="wiki">Wiki</option><option value="memory">工作记忆</option><option value="retrospective">复盘</option></select></Field>
-        <Field label="可见用途"><select name="visibility"><option value="private">本人草稿</option><option value="task">当前任务受众，发布后可见</option></select></Field></div>
+        <Field label="可见用途" hint="Wiki 或复盘在确认发布后部门全员可见。工作记忆按任务与来源权限读取。"><select name="visibility"><option value="private">本人草稿</option><option value="task">任务范围</option></select></Field></div>
       <Field label="标题"><input name="title" required/></Field><Field label="摘要和证据来源"><textarea name="body" rows={7} required/></Field>
       <label className="checkline"><input type="checkbox" required/>确认提交这段正文及其所选知识用途</label>
     </ActionForm>;

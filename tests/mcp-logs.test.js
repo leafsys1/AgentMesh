@@ -116,3 +116,22 @@ test('feed rejects malformed cursors and agent filters before issuing SQL',async
     await assert.rejects(getMcpLogFeed(cx,actor,input),{code:'INVALID_INPUT'});
   }
 });
+
+test('organization batch trace correlates documents and hit counts without logging bodies or queries',async t=>{
+  let records;
+  t.mock.method(db,'query',async(_sql,values)=>{records=JSON.parse(values[1]);return {rows:[]};});
+  const id='00000000-0000-4000-8000-000000000003';
+  const activity=startMcpActivity(actor,request([
+    {...call,id:4,params:{name:'org_knowledge_write',arguments:{body:'PRIVATE_BODY'}}},
+    {...call,id:5,params:{name:'org_memory_recall',arguments:{query:'PRIVATE_QUERY'}}},
+  ]));
+  captureMcpResult(activity,200,Buffer.from(JSON.stringify([
+    {id:5,result:{structuredContent:{data:{items:[{id,body:'PRIVATE_BODY'}],hindsight:{state:'available'}}}}},
+    {id:4,result:{structuredContent:{data:{state:'published',knowledge_id:id,title:'PRIVATE_TITLE'}}}},
+  ])));
+  await recordMcpActivity(activity,200);
+  assert.deepEqual(records.map(r=>[r.org_action,r.org_result,r.knowledge_id,r.hits]),[
+    ['org_knowledge_write','published',id,null],['org_memory_recall','hit',null,1],
+  ]);
+  assert.ok(!JSON.stringify(records).includes('PRIVATE_'));
+});

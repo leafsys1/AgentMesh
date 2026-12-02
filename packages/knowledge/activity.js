@@ -37,9 +37,10 @@ export async function recordMemoryJob(cx,job,result) {
   if(!operation) return;
   const status=result.activity??(result.error||result.state==='skipped'?result.state:null);
   if(!status) return;
-  await cx.query(`INSERT INTO memory_activity(member_id,task_id,knowledge_id,checkpoint_id,request_id,operation,channel,result,result_code)
-    SELECT member_id,task_id,id,checkpoint_id,$2,$3,'worker',$4,$5 FROM knowledge WHERE id=$1`,
-  [job.payload.knowledge_id,job.id,operation,status,code(result.error)]);
+  const orgAction=['org_retain','org_forget'].includes(job.kind)?job.kind:null;
+  await cx.query(`INSERT INTO memory_activity(member_id,task_id,knowledge_id,checkpoint_id,request_id,operation,channel,result,result_code,org_action)
+    SELECT coalesce($7,member_id),task_id,id,checkpoint_id,$2,$3,'worker',$4,$5,$6 FROM knowledge WHERE id=$1`,
+  [job.payload.knowledge_id,job.id,operation,status,code(result.error),orgAction,orgAction?job.payload.requested_by??null:null]);
 }
 
 const members=`SELECT m.id,m.name FROM members m JOIN members viewer ON viewer.id=$1 AND viewer.active
@@ -58,7 +59,7 @@ export async function memoryLogFeed(cx,actor,input) {
     FROM memory_activity l JOIN visible_members m ON m.id=l.member_id
     LEFT JOIN access_tokens token ON token.id=l.token_id
     LEFT JOIN tasks t ON t.id=l.task_id LEFT JOIN (${projectRoles}) a ON a.project_id=t.project_id
-    WHERE ($2::text IS NULL OR l.member_id=$2) AND ($3::text IS NULL OR l.operation=$3)
+    WHERE l.operation<>'knowledge' AND ($2::text IS NULL OR l.member_id=$2) AND ($3::text IS NULL OR l.operation=$3)
       AND ($4::text IS NULL OR l.result=$4) AND ($5::bigint IS NULL OR l.id<$5)`;
   const values=[actor.id,input.member_id??null,input.operation??null,input.result??null,input.before??null];
   const asRecord=row=>({...row,id:String(row.id)});
@@ -72,3 +73,16 @@ export async function memoryLogFeed(cx,actor,input) {
 }
 
 export const memoryLogMembers=(cx,actor)=>many(`SELECT * FROM (${members}) visible ORDER BY name,id`,[actor.id],cx);
+
+export async function organizationLogFeed(cx,actor,input) {
+  const sql=`WITH visible AS (${members})
+    SELECT l.id,l.created_at,l.member_id,v.name AS member_name,l.channel,l.org_action AS action,l.result,l.result_code,
+      l.knowledge_id,l.request_id,l.hits,l.backend_state,l.client_name,l.client_version
+    FROM memory_activity l JOIN visible v ON v.id=l.member_id
+    WHERE l.org_action IS NOT NULL AND ($2::text IS NULL OR l.member_id=$2)
+      AND ($3::text IS NULL OR l.org_action=$3)
+      AND (NOT $4::boolean OR l.result IN ('retry','failed','unavailable','rejected'))
+      AND ($5::uuid IS NULL OR l.knowledge_id=$5 OR l.request_id=$5)`;
+  return readLogPage(cx,sql,[actor.id,input.member_id??null,input.action??null,input.issues??false,input.trace??null],
+    {page:input.page,limit:input.limit,order:'created_at DESC,id DESC'});
+}

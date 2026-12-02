@@ -1,5 +1,5 @@
-import {ReadingPager} from './reading-workspace';
-import {useEffect,useState,type DragEvent,type ReactNode} from 'react';
+import {ReadingPager,type LogPagination} from './reading-workspace';
+import {useEffect,useState,type DragEvent} from 'react';
 import {ActionForm,Empty,ErrorMessage,Field,Icon,Loading,useData,val,write,type Row} from './core';
 
 export type Folder={id:string;parent_id:string|null;name:string;system:boolean;can_manage:boolean;can_delete:boolean};
@@ -59,29 +59,12 @@ export function MoveFolderForm({folders,folder,close}:{folders:Folder[];folder:F
   </ActionForm>;
 }
 
-function TreeNotes({folder,scope,items,renderNote}:{
-  folder:string;scope:string;items?:Row[];renderNote:(entry:Row,folder:string)=>ReactNode;
-}){
-  const params=new URLSearchParams({scope_selector:scope,folder});
-  const notes=useData<{items:Row[]}>('/knowledge?'+params,items===undefined);
-  return (items||notes.data?.items||[]).map(entry=>renderNote(entry,folder));
-}
-
-export function KnowledgeTree({folders,folder,scope,current,entries,selectFolder,selectItem,onMove,onMoveFile,movePending}:{
-  folders:Folder[];folder:string;scope:string;current:string;entries:Row[];
-  selectFolder:(id:string)=>void;selectItem:(id:string,folder:string)=>void;
-  onMove:(id:string,placement:FolderPlacement)=>void;
+export function useKnowledgeDrag({folders,onMove,onMoveFile,movePending}:{
+  folders:Folder[];onMove:(id:string,placement:FolderPlacement)=>void;
   onMoveFile:(id:string,folder:string|null,position:FilePosition)=>void;movePending:boolean;
 }){
-  const [opened,setOpened]=useState<Set<string>>(new Set());
   const [dragging,setDragging]=useState<DragSource|null>(null);
   const [drop,setDrop]=useState<{id:string;zone:DropZone}|null>(null);
-  useEffect(()=>{
-    const ancestors=new Set<string>();
-    const nodes=new Map(folders.map(entry=>[entry.id,entry]));
-    for(let id=folder;id&&id!=='root';id=nodes.get(id)?.parent_id||'root')ancestors.add(id);
-    setOpened(previous=>Array.from(ancestors).every(id=>previous.has(id))?previous:new Set([...previous,...ancestors]));
-  },[folder,folders]);
   const children=new Map<string,Folder[]>();
   for(const entry of folders){
     const parent=entry.parent_id||'root';
@@ -138,16 +121,21 @@ export function KnowledgeTree({folders,folder,scope,current,entries,selectFolder
       onDragEnd:endDrag,
     };
   }
-  const renderNote=(entry:Row,path:string)=>{
-    const source:DragSource={kind:'file',id:entry.id};
-    const manageable=Boolean(entry.can_move);
-    return <li className="knowledge-tree-row" key={entry.id}
-      {...dropProps({...source,parent:path==='root'?null:path})}>
-      <button className="knowledge-tree-name knowledge-tree-note" type="button" title={entry.title}
-        aria-current={current===entry.id?'true':undefined} {...dragProps(source,manageable)} onClick={()=>selectItem(entry.id,path)}>
-        <Icon name="artifact"/><span>{entry.title}</span></button>
-    </li>;
-  };
+  return {children,dragging,dropProps,dragProps};
+}
+
+type KnowledgeDrag=ReturnType<typeof useKnowledgeDrag>;
+export function KnowledgeTree({folders,folder,selectFolder,drag,movePending}:{
+  folders:Folder[];folder:string;selectFolder:(id:string)=>void;drag:KnowledgeDrag;movePending:boolean;
+}){
+  const [opened,setOpened]=useState<Set<string>>(new Set());
+  const {children,dragging,dropProps,dragProps}=drag;
+  useEffect(()=>{
+    const ancestors=new Set<string>();
+    const nodes=new Map(folders.map(entry=>[entry.id,entry]));
+    for(let id=folder;id&&id!=='root';id=nodes.get(id)?.parent_id||'root')ancestors.add(id);
+    setOpened(previous=>Array.from(ancestors).every(id=>previous.has(id))?previous:new Set([...previous,...ancestors]));
+  },[folder,folders]);
   const toggle=(id:string)=>setOpened(previous=>{
     const next=new Set(previous);
     if(next.has(id))next.delete(id);else next.add(id);
@@ -156,75 +144,130 @@ export function KnowledgeTree({folders,folder,scope,current,entries,selectFolder
   const branch=(node:Folder)=>{
     const {id,name,can_manage}=node;
     const source:DragSource={kind:'folder',id};
+    const nested=children.get(id)||[];
     const expanded=opened.has(id);
     return <li key={id}>
       <div className="knowledge-tree-row" {...dropProps({...source,parent:node.parent_id,system:node.system})}>
-        <button className="knowledge-tree-toggle" type="button" title={expanded?'折叠':'展开'}
+        {nested.length>0?<button className="knowledge-tree-toggle" type="button" title={expanded?'折叠':'展开'}
           aria-label={(expanded?'折叠':'展开')+name} aria-expanded={expanded} onClick={()=>toggle(id)}>
-          <Icon name={expanded?'down':'right'}/></button>
-        <button className="knowledge-tree-name" type="button" title={name} aria-current={folder===id&&!current?'true':undefined}
+          <Icon name={expanded?'down':'right'}/></button>:<span className="knowledge-tree-toggle"/>}
+        <button className="knowledge-tree-name" type="button" title={name} aria-current={folder===id?'true':undefined}
           {...dragProps(source,can_manage)}
           onClick={()=>{setOpened(previous=>new Set([...previous,id]));selectFolder(id);}}>
           <Icon name="files"/><span>{name}</span></button>
       </div>
-      {expanded&&<ul>
-        {(children.get(id)||[]).map(branch)}
-        <TreeNotes folder={id} scope={scope} items={id===folder?entries:undefined} renderNote={renderNote}/>
-      </ul>}
+      {expanded&&nested.length>0&&<ul>{nested.map(branch)}</ul>}
     </li>;
   };
   return <ul className="knowledge-tree" aria-busy={movePending}>
     {(children.get('root')||[]).map(branch)}
-    <TreeNotes folder="root" scope={scope} items={folder==='root'?entries:undefined} renderNote={renderNote}/>
     {dragging&&<li className="knowledge-tree-root-drop" {...dropProps(null)}>
       移到顶层
     </li>}
   </ul>;
 }
 
-export function FolderOverview({folders,folder,items,selectFolder,selectItem,onRename,onMove,onDelete,openDraft}:{
+export const folderPageSizes=[20,50,100];
+
+function FolderPager({pagination,busy,onPage,onLimit}:{
+  pagination?:LogPagination;busy:boolean;onPage:(page:number)=>void;onLimit:(limit:number)=>void;
+}){
+  const [jump,setJump]=useState('');
+  const current=pagination?.page??1,last=pagination?.pages??1,total=pagination?.total??0,limit=pagination?.limit??folderPageSizes[0];
+  const start=total?(current-1)*limit+1:0,end=Math.min(current*limit,total);
+  useEffect(()=>setJump(''),[current,limit,total]);
+  return <div className="knowledge-folder-pager" aria-label="当前目录文件分页" role="group">
+    <p className="muted" aria-live="polite">{pagination?
+      `共 ${total} 篇${total?` · 显示 ${start}–${end} 篇`:''} · 第 ${current} / ${last} 页`:'正在读取文件…'}</p>
+    <div className="row-actions">
+      <button className="button small" type="button" disabled={busy||current<=1} onClick={()=>onPage(1)}>首页</button>
+      <button className="button small" type="button" disabled={busy||current<=1} onClick={()=>onPage(current-1)}>上一页</button>
+      <button className="button small" type="button" disabled={busy||current>=last} onClick={()=>onPage(current+1)}>下一页</button>
+      <button className="button small" type="button" disabled={busy||current>=last} onClick={()=>onPage(last)}>末页</button>
+      {last>1&&<form className="knowledge-page-jump" onSubmit={e=>{
+        e.preventDefault();const target=Number(jump);
+        if(Number.isInteger(target)&&target>=1&&target<=last){onPage(target);setJump('');}
+      }}>
+        <input type="number" min={1} max={last} value={jump} aria-label="跳转页码" placeholder="页码"
+          onChange={e=>setJump(e.target.value)} required disabled={busy}/>
+        <button className="button small" disabled={busy||!jump}>跳转</button>
+      </form>}
+      <select aria-label="知识每页篇数" value={limit} onChange={e=>onLimit(Number(e.target.value))} disabled={busy}>
+        {folderPageSizes.map(size=><option key={size} value={size}>{size} 篇/页</option>)}
+      </select>
+    </div>
+  </div>;
+}
+
+export function FolderOverview({folders,folder,items,selectFolder,selectItem,onRename,onMove,onDelete,openDraft,
+  drag,pagination,busy,loading,pageError,onPage,onLimit,keyword,onSearch,view,onView}:{
   folders:Folder[];folder:string;items:Row[];selectFolder:(id:string)=>void;selectItem:(id:string)=>void;
   openDraft:(id:string,path:string)=>void;onRename:(folder:Folder)=>void;onMove:(folder:Folder)=>void;onDelete:(folder:Folder)=>void;
+  drag:KnowledgeDrag;pagination?:LogPagination;busy:boolean;loading:boolean;pageError:unknown;
+  onPage:(page:number)=>void;onLimit:(limit:number)=>void;keyword:string;onSearch:(query:string)=>void;
+  view:'list'|'cards';onView:(view:'list'|'cards')=>void;
 }){
-  const [history,setHistory]=useState<string[]>([]);
+  const [history,setHistory]=useState<string[]>([]),[query,setQuery]=useState(keyword);
   const before=history.at(-1);
   const params=new URLSearchParams({scope_selector:'drafts',folder,...(before?{before}:{})});
-  const drafts=useData<{items:Row[];next_cursor:string|null}>('/knowledge?'+params);
+  const drafts=useData<{items:Row[];next_cursor:string|null}>('/knowledge?'+params,!keyword);
   const mine=drafts.data?.items||[];
   const next=drafts.data?.next_cursor;
   const current=folders.find(node=>node.id===folder);
   const children=folders.filter(node=>(node.parent_id||'root')===folder);
+  const renderFile=(item:Row)=>{
+    const source:DragSource={kind:'file',id:item.id};
+    return <article className="knowledge-summary-card" key={item.id}
+      {...drag.dropProps({...source,parent:folder==='root'?null:folder})}>
+      <button type="button" onClick={()=>selectItem(item.id)} {...drag.dragProps(source,Boolean(item.can_move))}>
+        <Icon name="artifact"/>{item.title}
+      </button>
+      <small>{[item.author_name,item.authored_on||item.compiled_on,item.group_name].filter(Boolean).join(' · ')}</small>
+      {item.body?.trim()?<p>{item.body.trim()}</p>:item.attachment&&<p>{item.attachment.filename}</p>}
+    </article>;
+  };
   return <section className="knowledge-folder-overview" aria-label="目录摘要">
-    {current&&<header className="reading-document-head">
-      <h2><Icon name="files"/> {folderPath(folders,folder)}</h2>
-      {current.can_manage&&<div className="row-actions">
-        <button type="button" className="button small" onClick={()=>onRename(current)}>重命名</button>
-        <button type="button" className="button small" onClick={()=>onMove(current)}>移动目录</button>
-        {current.can_delete&&<button type="button" className="button small danger" onClick={()=>onDelete(current)}>删除目录</button>}
-      </div>}
-    </header>}
-    {children.length>0&&<div className="knowledge-folder-links">
+    <div className="knowledge-folder-toolbar">
+      <header className="reading-document-head">
+        <h2><Icon name="files"/> {current?folderPath(folders,folder):'顶层'}</h2>
+        {current?.can_manage&&<div className="row-actions">
+          <button type="button" className="button small" onClick={()=>onRename(current)}>重命名</button>
+          <button type="button" className="button small" onClick={()=>onMove(current)}>移动目录</button>
+          {current.can_delete&&<button type="button" className="button small danger" onClick={()=>onDelete(current)}>删除目录</button>}
+        </div>}
+      </header>
+      <div className="knowledge-folder-controls">
+        <form className="filters" onSubmit={e=>{e.preventDefault();onSearch(query.trim());}}>
+          <label className="search"><Icon name="search"/><input aria-label="在当前目录搜索" placeholder="搜索本目录的标题或正文"
+            value={query} maxLength={160} onChange={e=>setQuery(e.target.value)}/></label>
+          <button className="button small">搜索本目录</button>
+          {keyword&&<button className="button small" type="button" onClick={()=>{setQuery('');onSearch('');}}>清除筛选</button>}
+        </form>
+        <div className="segmented reading-tabs" role="group" aria-label="知识文件视图">
+          <button type="button" aria-pressed={view==='list'} onClick={()=>onView('list')}>列表</button>
+          <button type="button" aria-pressed={view==='cards'} onClick={()=>onView('cards')}>卡片</button>
+        </div>
+      </div>
+      <FolderPager pagination={pagination} busy={busy} onPage={onPage} onLimit={onLimit}/>
+    </div>
+    {!keyword&&children.length>0&&<div className="knowledge-folder-links">
       {children.map(node=><button type="button" className="button small" key={node.id} onClick={()=>selectFolder(node.id)}>
         <Icon name="files"/> {node.name}</button>)}
     </div>}
-    {items.length>0?<div className="knowledge-summary-grid">
-      {items.map(item=><article className="knowledge-summary-card" key={item.id}>
-        <button type="button" onClick={()=>selectItem(item.id)}><Icon name="artifact"/>{item.title}</button>
-        <small>{[item.author_name,item.authored_on||item.compiled_on,item.group_name].filter(Boolean).join(' · ')}</small>
-        {item.body?.trim()?<p>{item.body.trim()}</p>:item.attachment&&<p>{item.attachment.filename}</p>}
-      </article>)}
-    </div>:null}
-    {!items.length&&!children.length&&drafts.isPending&&<Loading/>}
-    <ErrorMessage error={drafts.error}/>
-    {(mine.length>0||before||next)&&<section aria-label="我的待发布草稿">
-      <h3>我的待发布草稿</h3>
-      <div className="knowledge-summary-grid">{mine.map(item=><article className="knowledge-summary-card" key={item.id}>
-        <button type="button" onClick={()=>openDraft(item.id,folder)}><Icon name="artifact"/>{item.title}</button>
-        <small>待发布{item.attachment?.filename?' · '+item.attachment.filename:''}</small>
-      </article>)}</div>
-      <ReadingPager previous={before?()=>setHistory(history.slice(0,-1)):undefined}
-        next={next?()=>setHistory([...history,next]):undefined}/>
-    </section>}
-    {!items.length&&!children.length&&drafts.isSuccess&&!mine.length&&!before&&!next&&<Empty title="当前目录暂无可查看的知识"/>}
+    {loading?<Loading/>:!pageError&&(items.length>0?
+      <div className={view==='list'?'knowledge-file-list':'knowledge-summary-grid'} aria-label="本目录已发布文件">
+        {items.map(renderFile)}
+      </div>:<Empty title={keyword?'本目录没有匹配的已发布文件':'本目录暂无已发布文件'}/>)}
+    {!keyword&&<><ErrorMessage error={drafts.error}/>
+      {(mine.length>0||before||next)&&<section aria-label="我的待发布草稿">
+        <h3>我的待发布草稿</h3>
+        <ReadingPager previous={before?()=>setHistory(history.slice(0,-1)):undefined}
+          next={next?()=>setHistory([...history,next]):undefined}/>
+        <div className="knowledge-summary-grid">{mine.map(item=><article className="knowledge-summary-card" key={item.id}>
+          <button type="button" onClick={()=>openDraft(item.id,folder)}><Icon name="artifact"/>{item.title}</button>
+          <small>待发布{item.attachment?.filename?' · '+item.attachment.filename:''}</small>
+        </article>)}</div>
+      </section>}
+    </>}
   </section>;
 }

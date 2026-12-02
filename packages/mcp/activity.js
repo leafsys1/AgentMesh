@@ -83,6 +83,27 @@ function rpcResult(message) {
   return 'TOOL_ERROR';
 }
 
+const organizationTools=new Set(['org_knowledge_search','knowledge_browse','org_knowledge_write','org_knowledge_withdraw','org_memory_retain','org_memory_recall']);
+const documentId=value=>typeof value==='string'&&/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value)?value:null;
+
+function organizationResult(entry,reply){
+  if(!organizationTools.has(entry.toolName)||entry.resultCode!=='OK')return;
+  const data=reply?.result?.structuredContent?.data;
+  if(!data){entry.resultCode='INVALID_RESPONSE';return;}
+  entry.knowledgeId=documentId(data.knowledge_id??data.item?.id);
+  if(entry.toolName==='org_knowledge_write'&&data.state==='published')entry.orgResult='published';
+  if(entry.toolName==='org_knowledge_withdraw'&&data.state==='withdrawn')entry.orgResult='withdrawn';
+  if(entry.toolName==='org_memory_retain')entry.orgResult=data.index_state==='indexed'?'indexed':'queued';
+  if(['org_knowledge_search','org_memory_recall'].includes(entry.toolName)&&Array.isArray(data.items)){
+    entry.hits=data.items.length;
+    entry.orgResult=entry.hits?'hit':'miss';
+    if(entry.toolName==='org_memory_recall'){
+      entry.backendState=['available','unavailable','degraded','not_configured'].includes(data.hindsight?.state)?data.hindsight.state:null;
+      if(!entry.hits&&entry.backendState!=='available')entry.orgResult='unavailable';
+    }
+  }
+}
+
 export function captureMcpResult(activity,status,body) {
   if(!activity||status>=400||!body?.length) return;
   try {
@@ -90,9 +111,10 @@ export function captureMcpResult(activity,status,body) {
     const replies=Array.isArray(message)?message:[message];
     activity.resultCode=replies.map(rpcResult).find(code=>code!=='OK')??'OK';
     activity.handshake=activity.operation==='initialize'&&activity.resultCode==='OK'&&Boolean(message?.result?.serverInfo);
-    for(const entry of activity.entries??[]) {
-      const reply=replies.find(reply=>reply?.id===entry.rpcId);
+    for(const entry of activity.entries??[activity]) {
+      const reply=activity.entries?replies.find(reply=>reply?.id===entry.rpcId):replies[0];
       entry.resultCode=reply?rpcResult(reply):null;
+      organizationResult(entry,reply);
       entry.handshake=entry.operation==='initialize'&&entry.resultCode==='OK'&&Boolean(reply?.result?.serverInfo);
     }
   } catch {
@@ -105,13 +127,27 @@ export async function recordMcpActivity(activity,httpStatus) {
   const entries=(activity.entries??[activity]).map((entry,ordinal)=>({
     ordinal,request_id:entry.requestId,category:entry.category,operation:entry.operation,tool_name:entry.toolName,
     client_name:entry.clientName,client_version:entry.clientVersion,handshake:Boolean(entry.handshake),
-    result_code:httpStatus>=400?'HTTP_'+httpStatus:entry.resultCode??'OK',
+    org_action:organizationTools.has(entry.toolName)?entry.toolName:null,
+    org_result:entry.orgResult??null,knowledge_id:entry.knowledgeId??null,hits:entry.hits??null,
+    backend_state:entry.backendState??null,
+    result_code:httpStatus>=400?'HTTP_'+httpStatus:entry.resultCode??(organizationTools.has(entry.toolName)?'NO_TOOL_RECEIPT':'OK'),
   }));
   // One database round trip for a batch. Never serialize RPC bodies or raw headers.
   await db.query(`WITH incoming AS (
     SELECT x.*,row_number() OVER (PARTITION BY category ORDER BY ordinal DESC) AS position
     FROM jsonb_to_recordset($2::jsonb) AS x(ordinal int,request_id uuid,category text,operation text,
-      tool_name text,client_name text,client_version text,handshake boolean,result_code text)
+      tool_name text,client_name text,client_version text,handshake boolean,result_code text,org_action text,
+      org_result text,knowledge_id uuid,hits integer,backend_state text)
+  ), org_events AS (
+    INSERT INTO memory_activity(member_id,token_id,request_id,knowledge_id,org_action,operation,channel,result,
+      result_code,hits,semantic_hits,backend_state,client_name,client_version)
+    SELECT token.member_id,token.id,i.request_id,i.knowledge_id,i.org_action,
+      CASE WHEN i.org_action='org_memory_recall' THEN 'recall' ELSE 'knowledge' END,'mcp',
+      CASE WHEN $3>=500 OR i.result_code IN ('INTERNAL_ERROR','DEPENDENCY_UNAVAILABLE','NO_TOOL_RECEIPT','INVALID_RESPONSE') OR i.result_code LIKE 'HINDSIGHT_%' THEN 'failed'
+        WHEN i.result_code<>'OK' THEN 'rejected' ELSE coalesce(i.org_result,'success') END,
+      NULLIF(i.result_code,'OK'),i.hits,CASE WHEN i.org_action='org_memory_recall' THEN i.hits END,
+      i.backend_state,i.client_name,i.client_version
+    FROM incoming i JOIN access_tokens token ON token.id=$1 WHERE i.org_action IS NOT NULL
   ), recorded AS (
     INSERT INTO mcp_token_activity(token_id,request_id,category,operation,tool_name,client_name,client_version,http_status,result_code)
     SELECT $1,request_id,category,operation,tool_name,client_name,client_version,$3,result_code

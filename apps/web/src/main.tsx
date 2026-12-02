@@ -1,5 +1,5 @@
 import {TaskLogsPage} from './task-logs';
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider,useQueryClient } from '@tanstack/react-query';
 import { ApiError, ErrorMessage, Field, Icon, Link, Loading, api, go, useData, useRoute, type Identity } from './core';
@@ -11,11 +11,12 @@ import { ResultsPage, ResultDetailPage } from './results-page';
 import { ProjectMemoryPage } from './project-memory';
 import { McpLogsPage } from './mcp-logs';
 import { RepositoriesPage } from './repositories';
-import { HelpPage } from './help';
 import { BrandMark, MeshVisual } from './mesh-visual';
 import './style.css';
 import './mesh.css';
 import './reading-workspace.css';
+
+const HelpPage=lazy(()=>import('./help').then(module=>({default:module.HelpPage})));
 
 const sections=[
   {title:'工作空间',links:[['/','成果看板','home'],['/tasks','团队任务','board'],['/agents','智能体','terminal']]},
@@ -103,7 +104,7 @@ function Layout({me}:{me:Identity}){
     if(pathname==='/resources')return <ResourcesPage me={me}/>;
     if(pathname==='/repositories')return <RepositoriesPage me={me}/>;
     if(pathname==='/access')return <AccessPage/>;
-    if(pathname==='/help')return <HelpPage/>;
+    if(pathname==='/help')return <Suspense fallback={<Loading/>}><HelpPage/></Suspense>;
     if(pathname==='/logs/mcp')return <McpLogsPage key={route}/>;
     if(pathname==='/members'&&isAdmin)return <MembersPage me={me}/>;
     if(pathname==='/audit'&&isAdmin)return <AuditPage/>;

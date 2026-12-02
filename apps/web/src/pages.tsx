@@ -1,7 +1,7 @@
 import {onboardingPrompt} from './onboarding';
 import {useDailyRuns} from './daily-status';
 import {fileAccept,KnowledgeReader,uploadKnowledge} from './knowledge-content';
-import {FolderField,FolderOverview,KnowledgeTree,MoveFolderForm,folderPath,type FilePosition,type Folder,type FolderPlacement} from './knowledge-folders';
+import {FolderField,FolderOverview,KnowledgeTree,MoveFolderForm,folderPageSizes,folderPath,useKnowledgeDrag,type FilePosition,type Folder,type FolderPlacement} from './knowledge-folders';
 import { Fragment, useEffect, useState, type ReactNode } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import accountLimits from '../../../packages/contracts/account-limits.json';
@@ -131,7 +131,7 @@ export function AccessPage(){
       <Panel title="入口与诊断">
         <dl className="facts stacked"><dt>组织 MCP</dt><dd className="mono">{mcp}</dd><dt>授权记忆 API</dt><dd className="mono">{mem}/api/v1/memory/recall</dd>
           <dt>记忆后端</dt><dd><Badge value={caps.data?.memory?.state||'unknown'}/></dd><dt>授权方式</dt><dd>个人组织访问令牌</dd></dl>
-        <p className="muted">工作台通过独立的员工令牌确认身份，按任务及共享授权筛选可召回的资料。获准写入的工作摘要在 Hindsight 中按知识条目分库。</p>
+        <p className="muted">工作台通过独立的员工令牌确认身份，按任务及共享授权筛选可召回的资料。新任务记忆按任务分库，独立组织知识共用一个 Hindsight 库。</p>
         <button className="button" onClick={()=>void caps.refetch()}>刷新平台能力</button>
         <p className="muted">已接入的员工可复用现有令牌，原位升级或补装会话续传适配。</p>
         <button type="button" className="button" onClick={()=>setResumePrompt(true)}>升级或补装续传适配</button>
@@ -269,6 +269,8 @@ export function KnowledgePage({me}:{me:Identity}){
     [error,setError]=useState<unknown>(null),[draft,setDraft]=useState('');
   const [tab,setTab]=useState<'knowledge'|'drafts'|'collections'>('knowledge'),[current,setCurrent]=useState('');
   const [history,setHistory]=useState<string[]>([]),[folder,setFolder]=useState('root');
+  const [folderPage,setFolderPage]=useState(1),[folderLimit,setFolderLimit]=useState(folderPageSizes[0]);
+  const [folderKeyword,setFolderKeyword]=useState(''),[folderView,setFolderView]=useState<'list'|'cards'>('list');
   const [creatingFolder,setCreatingFolder]=useState(false),[moving,setMoving]=useState<Row|null>(null);
   const [deletingFolder,setDeletingFolder]=useState<Folder|null>(null);
   const [renamingFolder,setRenamingFolder]=useState<Folder|null>(null),[movingFolder,setMovingFolder]=useState<Folder|null>(null);
@@ -277,9 +279,11 @@ export function KnowledgePage({me}:{me:Identity}){
   const folders=directories.data?.folders||[];
   const before=history.at(-1);
   const library=tab==='knowledge',reading=tab!=='collections',searching=library&&Boolean(value);
+  const browsing=library&&!searching;
   const scope=library?'library':'drafts';
-  const filter=new URLSearchParams({scope_selector:scope,...(library?{folder}:{}),...(before?{before}:{})});
-  const list=useData<{items:Row[];next_cursor:string|null;hindsight:Row}>('/knowledge?'+filter,reading&&!searching);
+  const filter=new URLSearchParams({scope_selector:scope,...(library?{folder,page:String(folderPage),limit:String(folderLimit),
+    ...(folderKeyword?{query:folderKeyword}:{})}:before?{before}:{})});
+  const list=useData<{items:Row[];next_cursor?:string|null;pagination?:LogPagination;hindsight:Row}>('/knowledge?'+filter,reading&&!searching);
   const search=useData<{items:Row[];hindsight:Row}>('/knowledge/search?q='+encodeURIComponent(value)+'&scope_selector=library',searching);
   const sets=useData('/sharing-collections',!reading),body=searching?search:list,cache=useQueryClient();
   const {runs}=useDailyRuns('knowledge'),serverDate=useData('/daily-date');
@@ -290,7 +294,7 @@ export function KnowledgePage({me}:{me:Identity}){
   const detail=useData('/knowledge/'+focused,Boolean(focused));
   useEffect(()=>{
     setLinkedItem(linked);
-    if(linked){setTab('knowledge');setValue('');setQuery('');setCurrent(linked);setHistory([]);}
+    if(linked){setTab('knowledge');setValue('');setQuery('');setCurrent(linked);setHistory([]);setFolderPage(1);setFolderKeyword('');}
   },[linked]);
   useEffect(()=>{
     if(linked&&detail.data?.id===linked){
@@ -302,7 +306,8 @@ export function KnowledgePage({me}:{me:Identity}){
     setError(null);
     try{await write(path,{});await cache.invalidateQueries({queryKey:['hub']});}catch(error){setError(error);}
   };
-  const reset=()=>{setCurrent('');setLinkedItem('');setHistory([]);};
+  const closeItem=()=>{setCurrent('');setLinkedItem('');};
+  const reset=()=>{closeItem();setHistory([]);setFolderPage(1);setFolderKeyword('');};
   const selectFolder=(id:string)=>{reset();setFolder(id);};
   const moveInTree=async(path:string,input:Row,onMoved:()=>void)=>{
     setMovePending(true);setError(null);
@@ -316,14 +321,15 @@ export function KnowledgePage({me}:{me:Identity}){
   const moveFolder=(id:string,destination:FolderPlacement)=>
     moveInTree('/knowledge/folders/'+id,{destination},()=>selectFolder(id));
   const moveFile=(id:string,target:string|null,position:FilePosition)=>
-    moveInTree('/knowledge/'+id+'/folder',{folder_id:target,position},()=>{setHistory([]);selectItem(id,target||'root');});
+    moveInTree('/knowledge/'+id+'/folder',{folder_id:target,position},()=>{if((target||'root')!==folder)selectFolder(target||'root');});
+  const drag=useKnowledgeDrag({folders,onMove:moveFolder,onMoveFile:moveFile,movePending});
   const selectItem=(id:string,path=folder)=>{
-    if(path!==folder){setFolder(path);setHistory([]);}
+    if(path!==folder){setFolder(path);setHistory([]);setFolderPage(1);setFolderKeyword('');}
     setCurrent(id);
     setLinkedItem(id);
   };
   const openDraft=(id:string,path:string)=>{
-    setTab('drafts');setQuery('');setValue('');setHistory([]);setFolder(path);setLinkedItem(id);setCurrent(id);
+    reset();setTab('drafts');setQuery('');setValue('');setFolder(path);setLinkedItem(id);setCurrent(id);
   };
   const next=!searching?list.data?.next_cursor:null;
   const listed=body.data?.items||[];
@@ -355,21 +361,21 @@ export function KnowledgePage({me}:{me:Identity}){
     <ErrorMessage error={error||(reading?detail.error||body.error||directories.error:sets.error)}/>
     {reading?<ReaderSplit key={value+'|'+scope}
       label={searching?'搜索结果':library?'知识目录':'待发布草稿'} entries={entries}
-      active={active||(library&&!searching?folder+'|'+(before||''):undefined)} onSelect={selectItem}
-      directoryContent={library&&!searching?<KnowledgeTree folders={folders} folder={folder} scope={scope} current={current}
-        entries={listed} selectFolder={selectFolder} selectItem={selectItem}
-        onMove={moveFolder} onMoveFile={moveFile} movePending={movePending}/>:undefined}
+      active={active||(browsing?folder+'|'+folderPage+'|'+folderKeyword:undefined)} onSelect={selectItem}
+      directoryContent={browsing?<KnowledgeTree folders={folders} folder={folder}
+        selectFolder={selectFolder} drag={drag} movePending={movePending}/>:undefined}
       directoryAction={library&&!searching&&(folder!=='root'||current||me.member.role!=='viewer')?<div className="row-actions">
         {(folder!=='root'||current)&&<button type="button" className="button small icon-button"
           aria-label="返回目录首页" title="返回目录首页" onClick={()=>selectFolder('root')}><Icon name="home"/></button>}
         {me.member.role!=='viewer'&&<button type="button" className="button small icon-button"
           aria-label="新建目录" title="新建目录" onClick={()=>setCreatingFolder(true)}><Icon name="plus"/></button>}
       </div>:undefined}
-      emptyTitle={library?'暂无匹配知识':'暂无待发布草稿'} footer={!searching&&<ReadingPager
+      emptyTitle={library?'暂无匹配知识':'暂无待发布草稿'} footer={!library&&<ReadingPager
         previous={history.length?()=>{setCurrent('');setLinkedItem('');setHistory(history.slice(0,-1));}:undefined}
         next={next?()=>{setCurrent('');setLinkedItem('');setHistory([...history,next]);}:undefined}/>}>
-      {body.isPending||focused&&detail.isPending?<Loading/>:row?<KnowledgeReader key={row.id} row={row}
+      {(!browsing&&body.isPending)||focused&&detail.isPending?<Loading/>:row?<KnowledgeReader key={row.id} row={row}
         header={<Badge value={row.state}/>} details={details} actions={<>
+        {browsing&&<button type="button" className="button small" onClick={closeItem}>返回本目录</button>}
         {row.can_move&&<button className="button small icon-button" type="button"
           aria-label="移动目录" title="移动目录" onClick={()=>setMoving(row)}><Icon name="files"/></button>}
         {row.can_publish&&<button className="button small primary"
@@ -380,7 +386,11 @@ export function KnowledgePage({me}:{me:Identity}){
         {me.member.role!=='viewer'&&row.member_id===me.member.id&&row.state==='draft'&&row.kind!=='memory'&&!row.attachment&&
           <button className="button small" onClick={()=>setDraft(row.id)}>编辑草稿</button>}
         {row.member_id===me.member.id&&<button className="button small danger" onClick={()=>void action('/knowledge/'+row.id+'/withdraw')}>撤回</button>}
-      </div>}/>:library&&!searching&&<FolderOverview key={folder} openDraft={openDraft} folders={folders} folder={folder} items={listed} selectFolder={selectFolder} selectItem={selectItem}
+      </div>}/>:browsing&&<FolderOverview key={folder} openDraft={openDraft} folders={folders} folder={folder} items={listed}
+          selectFolder={selectFolder} selectItem={selectItem} drag={drag} view={folderView} onView={setFolderView}
+          pagination={list.data?.pagination} busy={list.isFetching} loading={list.isPending} pageError={list.error}
+          onPage={setFolderPage} onLimit={limit=>{setFolderLimit(limit);setFolderPage(1);}}
+          keyword={folderKeyword} onSearch={query=>{setFolderKeyword(query);setFolderPage(1);}}
           onRename={setRenamingFolder} onMove={setMovingFolder} onDelete={setDeletingFolder}/>}
     </ReaderSplit>:<section className="panel reading-scroll reading-collection-list" aria-label="共享记录">
       {sets.isPending?<Loading/>:sets.data?.collections.length?sets.data.collections.map((set:Row)=><article className="summary" key={set.id}><strong>{set.name}</strong>

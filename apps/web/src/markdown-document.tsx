@@ -1,5 +1,5 @@
 import {useState} from 'react';
-import Markdown from 'react-markdown';
+import Markdown, {type Components} from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {copy,type Row} from './core';
 import './markdown-document.css';
@@ -22,19 +22,20 @@ export function reportMarkdown(report:Row) {
   ].join('\n\n');
 }
 
-export function MarkdownDocument({source}:{source:string}){
+export function MarkdownDocument({source,components}:{source:string;components?:Components}){
   return <div className="md-document"><Markdown skipHtml remarkPlugins={[remarkGfm]} components={{
     table:({node:_,...props})=><div className="md-table"><table {...props}/></div>,
     img:({alt})=><span>{alt}</span>,
+    ...components,
   }}>{source}</Markdown></div>;
 }
 
-export function CopyMarkdown({source}:{source:string}){
+export function CopyMarkdown({source,label='复制 Markdown'}:{source:string;label?:string}){
   const [feedback,setFeedback]=useState('');
   if(!source)return null;
   return <div className="md-copy">
     <button type="button" className="button small" onClick={()=>void copy(source).then(
-      ()=>setFeedback('已复制'),()=>setFeedback('复制失败'))}>复制 Markdown</button>
+      ()=>setFeedback('已复制'),()=>setFeedback('复制失败'))}>{label}</button>
     <span className="sr-only" role="status">{feedback}</span>
     {feedback&&<small aria-hidden="true">{feedback}</small>}
   </div>;

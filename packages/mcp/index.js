@@ -25,11 +25,11 @@ function makeServer(actor,request) {
     server.registerTool(name,{
       description:tool.desc,inputSchema:tool.schema,outputSchema:envelope,
       annotations:{readOnlyHint:Boolean(tool.read),idempotentHint:true,openWorldHint:false,
-        destructiveHint:name==='session_detach'},
+        destructiveHint:name==='session_detach'||name==='org_knowledge_withdraw'},
     },async args=>{
       try {
         const run=()=>invoke(name,actor,args);
-        const data=['knowledge_search','org_memory_recall'].includes(name)?await observeRecall({actor,requestId,channel:'mcp',taskId:args.task_id,
+        const data=name==='knowledge_search'?await observeRecall({actor,requestId,channel:'mcp',taskId:args.task_id,
           client:{name:request.mcpActivity?.clientName,version:request.mcpActivity?.clientVersion}},run):await run();
         const value=responseEnvelope(requestId,data);
         return {structuredContent:value,content:[{type:'text',text:JSON.stringify(value)}]};

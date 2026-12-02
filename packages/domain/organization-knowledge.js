@@ -9,7 +9,8 @@ import {dailyDate} from './daily.js';
 import * as memory from '../knowledge/gateway.js';
 
 const bank=process.env.HUB_ORG_KNOWLEDGE_BANK||'hub-org-knowledge';
-if(!/^hub-org-knowledge(?:-[a-z0-9-]+)?$/.test(bank)) throw new Error('Invalid organization knowledge bank');
+export {bank as organizationBank};
+if(bank!=='agentmesh-shared-inference-kb'&&!/^hub-org-knowledge(?:-[a-z0-9-]+)?$/.test(bank)) throw new Error('Invalid organization knowledge bank');
 const base='/v1/default/banks/'+bank;
 const tag='scope:agentmesh-organization';
 const published="k.state='published' AND k.kind='wiki' AND k.task_id IS NULL AND k.binding_id IS NULL AND k.checkpoint_id IS NULL AND k.daily_sources IS NULL";
@@ -20,10 +21,10 @@ async function topFolder(cx,actor,name) {
   const row=await one('SELECT id FROM knowledge_folders WHERE parent_id IS NULL AND name=$1',[name],cx);
   return row?.id??(await createFolder(cx,actor,{name,parent_id:null})).data.folder.id;
 }
-async function queueIndex(cx,row){
+async function queueIndex(cx,row,actor){
   if(!row.organization_memory||!['pending','working','indexed'].includes(row.index_state)){
     await cx.query("UPDATE knowledge SET organization_memory=true,index_state='pending' WHERE id=$1",[row.id]);
-    await enqueue(cx,'org_retain','org_retain:'+row.id+':'+randomUUID(),{knowledge_id:row.id,generation:row.generation});
+    await enqueue(cx,'org_retain','org_retain:'+row.id+':'+randomUUID(),{knowledge_id:row.id,generation:row.generation,requested_by:actor.id});
     return 'pending';
   }
   return row.index_state;
@@ -37,8 +38,17 @@ export async function publishOrganizationKnowledge(cx,actor,input) {
   });
   await knowledgeUpdate(cx,actor,{knowledge_id:item.id,action:'publish',confirm:true});
   const row=await one('SELECT id,generation,organization_memory,index_state FROM knowledge WHERE id=$1',[item.id],cx);
-  const index_state=await queueIndex(cx,row);
+  const index_state=await queueIndex(cx,row,actor);
   return {data:{knowledge_id:item.id,folder_id:item.folder_id,audience:'organization',state:'published',index_state}};
+}
+
+export async function withdrawOrganizationKnowledge(cx,actor,input) {
+  mayWrite(actor,2);
+  const row=await one(`SELECT k.id FROM knowledge k
+    WHERE k.id=$1 AND k.member_id=$2 AND ${published} AND k.authored_on IS NOT NULL
+    FOR UPDATE OF k`,[input.knowledge_id,actor.id],cx);
+  if(!row) throw hidden();
+  return knowledgeUpdate(cx,actor,{...input,action:'withdraw'});
 }
 
 export async function retainOrganizationKnowledge(cx,actor,input) {
@@ -50,7 +60,7 @@ export async function retainOrganizationKnowledge(cx,actor,input) {
   if(!row)throw hidden();
   credentialFree(row.title);credentialFree(row.body);
   ensure(row.body.trim(),'INVALID_INPUT','请选择含正文的组织知识',400);
-  const index_state=await queueIndex(cx,row);
+  const index_state=await queueIndex(cx,row,actor);
   return {data:{knowledge_id:row.id,folder_id:row.folder_id,index_state,audience:'organization'}};
 }
 

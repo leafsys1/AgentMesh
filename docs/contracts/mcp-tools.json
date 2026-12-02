@@ -1754,7 +1754,7 @@
     },
     {
       "name": "org_knowledge_write",
-      "description": "按 Skill 将选定的、获准全员共享的 Markdown 发布为独立组织知识，同时将同一文档排队写入组织 Hindsight。无需任务、绑定或网页 Cookie。folder_name 支持查找或创建同名顶层目录。用稳定请求键重试。",
+      "description": "按 Skill 将选定的、获准全员共享的 Markdown 发布为独立组织知识，同时将同一文档排队写入组织 Hindsight。单篇正文最多 100,000 个 Unicode 字符。无需任务、绑定或网页 Cookie。folder_name 支持查找或创建同名顶层目录。用稳定请求键重试。",
       "readOnly": false,
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1777,7 +1777,7 @@
           "body": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 8000
+            "maxLength": 100000
           },
           "folder_id": {
             "type": "string",
@@ -1795,6 +1795,37 @@
           "audience",
           "title",
           "body"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "org_knowledge_withdraw",
+      "description": "作者按用户指定的知识 ID 撤回本人已发布的独立组织知识。撤回后停止展示和检索，后台清理对应组织索引。每篇使用独立的 client_request_id，重试沿用原键。",
+      "readOnly": false,
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "client_request_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "knowledge_id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "confirm": {
+            "type": "boolean",
+            "const": true
+          }
+        },
+        "required": [
+          "client_request_id",
+          "knowledge_id",
+          "confirm"
         ],
         "additionalProperties": false
       }
