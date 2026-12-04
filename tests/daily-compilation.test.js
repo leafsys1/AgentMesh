@@ -1,16 +1,21 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {dailyDate,dueDailyKinds,queueDaily,noDailySources,finishDaily} from '../packages/domain/daily.js';
+import {dailyDate,dueDailyKinds,prepareDaily,queueDaily,noDailySources,finishDaily} from '../packages/domain/daily.js';
 import {formatDailyReport} from '../packages/knowledge/daily-compilation.js';
 
-test('daily schedule follows the server Beijing calendar and the 18/19 boundaries',()=>{
+test('only reports are scheduled after 18:00 Beijing time',()=>{
   const at=time=>new Date('2026-11-24T'+time+'Z');
   assert.deepEqual(dueDailyKinds(at('09:59:59')),[]);
   assert.deepEqual(dueDailyKinds(at('10:00:00')),['report']);
   assert.deepEqual(dueDailyKinds(at('10:59:59')),['report']);
-  assert.deepEqual(dueDailyKinds(at('11:00:00')),['report','knowledge']);
+  assert.deepEqual(dueDailyKinds(at('11:00:00')),['report']);
+  assert.deepEqual(dueDailyKinds(at('15:59:59')),['report']);
   assert.equal(dailyDate(at('16:00:00')),'2026-11-25');
   assert.deepEqual(dueDailyKinds(at('16:00:00')),[]);
+});
+
+test('queued scheduled knowledge is skipped before any source or model work',async()=>{
+  assert.deepEqual(await prepareDaily(null,{payload:{kind:'knowledge',trigger:'scheduled'}}),{skip:true});
 });
 
 test('daily report preserves long Markdown tables and complete plans',()=>{

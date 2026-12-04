@@ -230,10 +230,11 @@ export async function reserve(cx,actor,params) {
     'RESOURCE_LEASE_WINDOW','预约结束时间不能晚于资源租赁到期时间',400);
   const cards=[...new Set(params.cards)];
   ensure(cards.every(card=>resource.cards.includes(card)),'INVALID_CARD','选择的卡不在此资源内',400);
-  const collision=await one(`SELECT id FROM reservations WHERE resource_id=$1 AND cards&&$2::text[] AND released_at IS NULL
-    AND (end_at<=now() OR tstzrange(start_at,end_at,'[)')&&tstzrange($3,$4,'[)')) LIMIT 1`,
-    [resource.id,cards,params.start_at,params.end_at],cx);
-  ensure(!collision,'RESOURCE_CONFLICT','选定卡存在重叠预约或到期未核对的占用');
+  const duplicate=await one(`SELECT id FROM reservations
+    WHERE resource_id=$1 AND member_id=$2 AND task_id=$3 AND released_at IS NULL
+      AND cards && $4::text[] AND tstzrange(start_at,end_at,'[)') && tstzrange($5,$6,'[)')
+    LIMIT 1`,[resource.id,actor.id,task.id,cards,params.start_at,params.end_at],cx);
+  ensure(!duplicate,'RESOURCE_CONFLICT','你已为此任务预约了所选时段内的部分或全部卡');
   const row=await one('INSERT INTO reservations(resource_id,task_id,member_id,cards,start_at,end_at) VALUES($1,$2,$3,$4,$5,$6) RETURNING *',
     [resource.id,task.id,actor.id,cards,params.start_at,params.end_at],cx);
   await event(cx,actor,'resource_reserved',task.id,{reservation_id:row.id});

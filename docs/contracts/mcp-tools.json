@@ -2212,7 +2212,7 @@
     },
     {
       "name": "reservation_manage",
-      "description": "按员工明确要求登记或释放计算卡预约。reserve 填任务、资源、卡号、含时区的起止时间。release 填 reservation_id 和核对实际已释放的 evidence。缺字段时用一次交互补齐，预约台账与机器上的作业分别核对。",
+      "description": "按员工明确要求登记或释放计算卡预约。多个成员或任务可以在相同时段共享同一节点和卡号，各自登记和上报。reserve 填任务、资源、卡号、含时区的起止时间。release 填 reservation_id 和核对实际已释放的 evidence。缺字段时用一次交互补齐，预约台账与机器上的作业分别核对。",
       "readOnly": false,
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",

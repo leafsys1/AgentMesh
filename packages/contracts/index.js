@@ -306,7 +306,7 @@ export const tools = {
     read:true,schema:object({}),
   },
   reservation_manage: {
-    desc:'按员工明确要求登记或释放计算卡预约。reserve 填任务、资源、卡号、含时区的起止时间。release 填 reservation_id 和核对实际已释放的 evidence。缺字段时用一次交互补齐，预约台账与机器上的作业分别核对。',
+    desc:'按员工明确要求登记或释放计算卡预约。多个成员或任务可以在相同时段共享同一节点和卡号，各自登记和上报。reserve 填任务、资源、卡号、含时区的起止时间。release 填 reservation_id 和核对实际已释放的 evidence。缺字段时用一次交互补齐，预约台账与机器上的作业分别核对。',
     schema:object({...req,action:z.enum(['reserve','release']),task_id:optionalId,resource_id:optionalId,reservation_id:optionalId,
       cards:optional(z.array(text(24)).min(1).max(64)),start_at:optional(time),end_at:optional(time),evidence:optional(text(2000))})
       .superRefine((value,ctx)=>requireFields(value.action==='reserve'?['task_id','resource_id','cards','start_at','end_at']:['reservation_id','evidence'],value,ctx)),

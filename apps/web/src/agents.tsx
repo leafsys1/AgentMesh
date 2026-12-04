@@ -26,7 +26,9 @@ const failureLabels:Record<string,string>={
   AGENT_CONSOLE_ADMIN_FAILED:'CodexWeb 控制台验证失败。',
 };
 
-function AgentCard({agent,managedEnabled,launchEnabled,edit}:{agent:Agent;managedEnabled:boolean;launchEnabled:boolean;edit:()=>void}){
+function AgentCard({agent,managedEnabled,launchEnabled,edit}:{
+  agent:Agent;managedEnabled:boolean;launchEnabled:boolean;edit:()=>void;
+}){
   const cache=useQueryClient();
   const [busy,setBusy]=useState(false);
   const [copied,setCopied]=useState(false);
@@ -86,6 +88,7 @@ function AgentCard({agent,managedEnabled,launchEnabled,edit}:{agent:Agent;manage
 
 export function AgentsPage(){
   const [dialog,setDialog]=useState<Dialog>();
+  const [pendingRemoval,setPendingRemoval]=useState<Agent>();
   const data=useData<Registry>('/agents',true,4000);
   const registry=data.data;
   const external=dialog?.kind==='external';
@@ -116,7 +119,13 @@ export function AgentsPage(){
         defaultValue={dialog.agent?.external_url} placeholder="https://codexweb.example.com"/></Field>
         <Field label="访问密钥" hint={dialog.agent?'留空保留已保存的密钥。':'使用外部 CodexWeb 签发的访问密钥。'}>
           <input type="password" name="access_key" autoComplete="new-password" required={!dialog.agent} maxLength={512}/>
-        </Field></>:<p className="agent-detail">AgentMesh 将创建独立的 CodexWeb 并配置团队任务连接。首次使用模型时，在 CodexWeb 中登录自己的模型账号。</p>}
+        </Field>
+        {dialog.agent&&<button type="button" className="button small danger" onClick={()=>setPendingRemoval(dialog.agent)}>删除</button>}
+      </>:<p className="agent-detail">AgentMesh 将创建独立的 CodexWeb 并配置团队任务连接。首次使用模型时，在 CodexWeb 中登录自己的模型账号。</p>}
+    </ActionForm>}
+    {pendingRemoval&&<ActionForm title="删除外部智能体" label="确认删除" close={()=>setPendingRemoval(undefined)}
+      action={async(_,key)=>{await write('/agents/'+pendingRemoval.id,{},'DELETE',key);setDialog(undefined);}}>
+      <p>删除「{pendingRemoval.name}」在 AgentMesh 中的登记和已保存的访问密钥。</p>
     </ActionForm>}
   </section>;
 }

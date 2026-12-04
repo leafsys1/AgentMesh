@@ -569,7 +569,7 @@ export function ResourcesPage({me}:{me:Identity}){
     {modal?.kind==='reserve'&&<ActionForm title={'预约 '+modal.row?.label} close={()=>setModal(null)} action={(v,key)=>write('/reservations',{
       resource_id:modal.row?.id,task_id:val(v,'task_id'),cards:parts(val(v,'cards')),
       start_at:new Date(val(v,'start_at')).toISOString(),end_at:new Date(val(v,'end_at')).toISOString()},'POST',key)}>
-      <Field label="卡号（逗号分隔）"><input name="cards" defaultValue={modal.row?.cards.join(',')} required/></Field>
+      <Field label="卡号（逗号分隔）" hint="同一时段，多位成员可以为各自的任务预约相同卡号。"><input name="cards" defaultValue={modal.row?.cards.join(',')} required/></Field>
       <Field label="关联任务"><select name="task_id" required><option value="">选择任务</option>{tasks.data?.items.map(t=><option key={t.id} value={t.id}>{t.title}</option>)}</select></Field>
       <Field label="开始时间"><input name="start_at" type="datetime-local" required/></Field><Field label="结束时间"><input name="end_at" type="datetime-local" required/></Field>
     </ActionForm>}

@@ -283,6 +283,8 @@ app.post('/api/v1/agents',async r=>executeWrite(await browser(r),'agent_create',
 app.put('/api/v1/agents/:id',async r=>executeWrite(await browser(r),'agent_external_update',
   shape({...req,id,name:agentName,url:agentUrl,access_key:agentKey.optional()}).parse({...fromRequest(r),id:pathId(r)}),
   agents.updateExternal,agents.agentInputFingerprint));
+app.delete('/api/v1/agents/:id',r=>operation(r,'agent_external_delete',agents.deleteExternal,shape({...req,id}),
+  {...fromRequest(r),id:pathId(r)}));
 app.post('/api/v1/agents/:id/retry',async r=>operation(r,'agent_retry',agents.retryAgent,shape({...req,id}),
   {...fromRequest(r),id:pathId(r)}));
 app.post('/api/v1/agents/:id/key',async r=>agents.externalKey(await browser(r),pathId(r)));

@@ -339,3 +339,49 @@ test('Agent-created shared task can be reviewed by its owner', { skip: !origin, 
   await call(peerMcp, 'task_review', decision(delegatedSubmission), 'FORBIDDEN');
   assert.equal((await call(ownerMcp, 'task_review', decision(delegatedSubmission))).task_status, 'done');
 });
+
+test('shared compute reservations let two members report independent tasks on the same cards', {skip:!origin}, async t=>{
+  const owner=await signIn('admin',(await readFile(process.env.HUB_TEST_PASSWORD_FILE,'utf8')).trim());
+  const password=randomBytes(24).toString('base64url');
+  async function member(suffix){
+    const id='res-'+suffix+'-'+tag;
+    await post('/members',owner,{id,name:id,password,role:'member'});
+    const actor=await signIn(id,password);
+    const {client}=await connect(actor);
+    t.after(()=>client.close());
+    return {actor,client};
+  }
+  async function startTask({actor,client}){
+    const made=await callWrite(client,'task_create',{title:title(actor.id),goal:'共享计算资源验收',
+      acceptance:['分别提交检查点'],visibility:'project',native_session_ref:'res:'+actor.id,sharing_intent:'user_confirmed'});
+    const claimed=await callWrite(client,'task_claim',{task_id:made.task.id,binding_id:made.binding.id,expected_version:made.task.version});
+    return {id:made.task.id,run:{run_id:claimed.run.id,binding_id:claimed.binding.id,epoch:claimed.run.epoch}};
+  }
+  const a=await member('a'),b=await member('b');
+  const {data:{resource}}=await post('/resources',owner,{client_request_id:ids(),label:title('共享节点'),node:'qa-shared-'+tag,cards:['0','1']});
+  const window={resource_id:resource.id,cards:['0','1'],start_at:new Date().toISOString(),end_at:new Date(Date.now()+3600000).toISOString()};
+  const first=await startTask(a);
+  const {data:{reservation:ra}}=await post('/reservations',a.actor,{client_request_id:ids(),task_id:first.id,...window});
+  const second=await startTask(b);
+  const reserveB={client_request_id:ids(),action:'reserve',task_id:second.id,...window};
+  const {reservation:rb}=await call(b.client,'reservation_manage',reserveB);
+  assert.notEqual(rb.id,ra.id);
+  assert.equal((await call(b.client,'reservation_manage',reserveB)).reservation.id,rb.id);
+  await callWrite(b.client,'reservation_manage',{...window,task_id:second.id,action:'reserve'},'RESOURCE_CONFLICT');
+  await callWrite(b.client,'reservation_manage',{...window,cards:['9'],task_id:second.id,action:'reserve'},'INVALID_CARD');
+  const {data:board}=await web('/resources',{actor:owner});
+  assert.deepEqual(board.reservations.filter(r=>r.resource_id===resource.id).map(r=>r.id).sort(),[ra.id,rb.id].sort());
+  async function report(member,task,reservation){
+    const context={target:resource.node,card_ids:window.cards,reservation:reservation.id};
+    const reply=await callWrite(member.client,'run_report',{...task.run,checkpoint:{...cp('在共享节点提交进展'),execution_context:context}});
+    const detail=await call(member.client,'task_get',{task_id:task.id});
+    assert.ok(detail.checkpoints.some(c=>c.id===reply.checkpoint.id&&c.body.execution_context.reservation===reservation.id));
+  }
+  await Promise.all([report(a,first,ra),report(b,second,rb)]);
+  const {observations}=await call(b.client,'resource_list',{});
+  assert.deepEqual(observations.filter(r=>r.node===resource.node).map(r=>r.task_id).sort(),[first.id,second.id].sort());
+  await post('/reservations/'+ra.id+'/release',a.actor,{client_request_id:ids(),evidence:'本次验收任务已结束'});
+  const {data:after}=await web('/resources',{actor:owner});
+  assert.deepEqual(after.reservations.filter(r=>r.resource_id===resource.id).map(r=>r.id),[rb.id]);
+  await callWrite(b.client,'reservation_manage',{action:'release',reservation_id:rb.id,evidence:'乙的验收任务结束'});
+});

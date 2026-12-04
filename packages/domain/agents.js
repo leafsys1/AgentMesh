@@ -108,6 +108,13 @@ export async function updateExternal(cx,actor,input) {
   return {data:{agent_id:input.id}};
 }
 
+export async function deleteExternal(cx,actor,input) {
+  const row=await one("DELETE FROM agents WHERE id=$1 AND owner_id=$2 AND kind='external' RETURNING id",
+    [input.id,actor.id],cx);
+  if(!row) throw hidden();
+  return {data:{agent_id:row.id}};
+}
+
 export async function launchAgent(actor,id) {
   ensure(managedEnabled,'AGENT_ROUTE_UNAVAILABLE','托管智能体的 HTTPS 入口尚未启用',503);
   const row=await one("SELECT state FROM agents WHERE id=$1 AND owner_id=$2 AND kind='managed'",[id,actor.id]);

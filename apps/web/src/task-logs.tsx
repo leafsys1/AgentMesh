@@ -1,9 +1,9 @@
-import {useState} from 'react';
+import {useState,type ReactNode} from 'react';
 import {ActionForm,Badge,chineseDate,Empty,ErrorMessage,Field,Link,Loading,today,useData,write,type Identity,type Row} from './core';
 import {CopyMarkdown,MarkdownDocument,reportMarkdown,taskLogMarkdown} from './markdown-document';
 import {LogPager,ReadingHeader,ReaderSplit,type LogPagination} from './reading-workspace';
 
-export function TaskLogsPage({me}:{me:Identity}) {
+export function TaskLogsPage({me,tabs}:{me:Identity;tabs:ReactNode}) {
   const server=useData('/daily-date');
   const [day,setDay]=useState(''),[task,setTask]=useState(''),[page,setPage]=useState(1);
   const [archive,setArchive]=useState(false),[remove,setRemove]=useState<Row|null>(null);
@@ -16,7 +16,8 @@ export function TaskLogsPage({me}:{me:Identity}) {
   const entries=log.data?.entries||[];
   const row=entries.find(entry=>entry.id===current)||entries[0];
   const source=row?taskLogMarkdown(row,chineseDate(row.created_at,true)):'';
-  return <><ReadingHeader description="Agent 检查点、轮次与交接记录" controls={<div className="filters">
+  return <><ReadingHeader controls={<div className="filters">
+      {tabs}
       <Field label="日期"><input type="date" value={date} onChange={event=>{setDay(event.target.value);setTask('');changePage(1);}}/></Field>
       <Field label="任务"><select aria-label="筛选任务" value={task} onChange={event=>{setTask(event.target.value);changePage(1);}}>
         <option value="">当日所有授权任务</option>

@@ -11,10 +11,7 @@ const noSources=kind=>kind==='report'?noDailySources:noKnowledgeSources;
 const beijingDay=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'});
 const beijingHour=new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Shanghai',hour:'2-digit',hourCycle:'h23'});
 export const dailyDate=now=>beijingDay.format(now);
-export const dueDailyKinds=now=>{
-  const hour=Number(beijingHour.format(now));
-  return hour>=19?['report','knowledge']:hour>=18?['report']:[];
-};
+export const dueDailyKinds=now=>Number(beijingHour.format(now))>=18?['report']:[];
 
 const allowedInputs=(flag,source)=>`${source}->>'${flag}'='true'`;
 const sourceBounds=`x.stamp>=$2::date::timestamp AT TIME ZONE 'Asia/Shanghai'
@@ -113,13 +110,13 @@ export async function queueDaily(cx,actor,{kind,day,project_id,draft_group_id,pr
 }
 
 export async function scheduleDaily(cx,now=new Date()) {
-  for(const kind of dueDailyKinds(now)) {
-    const day=dailyDate(now);
-    await cx.query(`INSERT INTO jobs(kind,dedupe,payload)
-      SELECT 'daily_compilation','daily:'||$1||':'||m.id||':'||$2||':personal',
-       jsonb_build_object('kind',$1::text,'day',$2::text,'project_id',NULL,'member_id',m.id,'trigger','scheduled','format_revision',$3::int)
-      FROM members m WHERE m.active AND m.role<>'viewer' ON CONFLICT(dedupe) DO NOTHING`,[kind,day,reportDraft.format_revision]);
-    if(kind==='report') await cx.query(`WITH considered AS (
+  if(!dueDailyKinds(now).length) return;
+  const day=dailyDate(now);
+  await cx.query(`INSERT INTO jobs(kind,dedupe,payload)
+    SELECT 'daily_compilation','daily:report:'||m.id||':'||$1||':personal',
+     jsonb_build_object('kind','report','day',$1::text,'project_id',NULL,'member_id',m.id,'trigger','scheduled','format_revision',$2::int)
+    FROM members m WHERE m.active AND m.role<>'viewer' ON CONFLICT(dedupe) DO NOTHING`,[day,reportDraft.format_revision]);
+  await cx.query(`WITH considered AS (
       SELECT j.id,(j.state='done' AND NOT ${reportResultExists('j')}) AS requeue
       FROM jobs j JOIN members m ON m.id=j.payload->>'member_id'
       WHERE j.kind='daily_compilation' AND j.dedupe='daily:report:'||m.id||':'||$1||':personal'
@@ -135,7 +132,6 @@ export async function scheduleDaily(cx,now=new Date()) {
       finished_at=CASE WHEN c.requeue THEN NULL ELSE j.finished_at END,
       error=CASE WHEN c.requeue THEN NULL ELSE j.error END
     FROM considered c WHERE j.id=c.id`,[day,reportDraft.format_revision]);
-  }
 }
 
 export async function dailyRuns(cx,actor,kind) {
@@ -211,6 +207,7 @@ function sourcePacket(rows,kind) {
 
 export async function prepareDaily(cx,job) {
   const scope=job.payload;
+  if(scope.kind==='knowledge'&&scope.trigger==='scheduled') return {skip:true};
   const actor=await one('SELECT id,role,name FROM members WHERE id=$1 AND active AND role<>\'viewer\'',[scope.member_id],cx);
   if(!actor) return {skip:true};
   if(scope.project_id) {

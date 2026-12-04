@@ -20,15 +20,19 @@ const HelpPage=lazy(()=>import('./help').then(module=>({default:module.HelpPage}
 
 const sections=[
   {title:'工作空间',links:[['/','成果看板','home'],['/tasks','团队任务','board'],['/agents','智能体','terminal']]},
-  {title:'成果与资源',links:[['/artifacts','产物和记忆','artifact'],['/task-logs','任务检查点','logs'],['/knowledge','知识','knowledge'],['/reports','日报','reports'],['/resources','计算资源','resources'],['/repositories','仓库看板','code']]},
+  {title:'成果与资源',links:[['/task-logs','任务检查点','logs'],['/knowledge','知识','knowledge'],['/reports','日报','reports'],['/resources','计算资源','resources'],['/repositories','仓库看板','code']]},
   {title:'组织管理',links:[['/access','MCP 接入','access'],['/logs/mcp','日志查看','logs'],['/members','成员与设置','people'],['/audit','操作审计','audit']]},
 ];
-function ArtifactsAndMemoryPage({me,memory}:{me:Identity;memory:boolean}){
-  const tabs=<nav className="segmented reading-tabs reading-route-tabs" aria-label="产物和记忆视图">
-    <Link to="/artifacts" aria-current={memory?undefined:'page'}>产物</Link>
-    <Link to="/project-memory" aria-current={memory?'page':undefined}>项目记忆</Link>
+function TaskActivityPage({me,view}:{me:Identity;view:string|null}){
+  const selected=view==='artifacts'||view==='memory'?view:'checkpoints';
+  const tabs=<nav className="segmented reading-tabs reading-route-tabs" aria-label="任务检查点视图">
+    <Link to="/task-logs" aria-current={selected==='checkpoints'?'page':undefined}>检查点</Link>
+    <Link to="/task-logs?view=artifacts" aria-current={selected==='artifacts'?'page':undefined}>产物</Link>
+    <Link to="/task-logs?view=memory" aria-current={selected==='memory'?'page':undefined}>项目记忆</Link>
   </nav>;
-  return memory?<ProjectMemoryPage me={me} tabs={tabs}/>:<ArtifactsPage tabs={tabs}/>;
+  if(selected==='artifacts')return <ArtifactsPage tabs={tabs}/>;
+  if(selected==='memory')return <ProjectMemoryPage me={me} tabs={tabs}/>;
+  return <TaskLogsPage me={me} tabs={tabs}/>;
 }
 
 function Login(){
@@ -60,24 +64,30 @@ function Login(){
   </main>;
 }
 function Layout({me}:{me:Identity}){
-  const route=useRoute(),pathname=route.split('?')[0],cache=useQueryClient();
+  const route=useRoute(),[pathname,search]=route.split('?'),cache=useQueryClient();
   const [drawer,setDrawer]=useState(false);
   const legacyProject=pathname==='/projects';
-  const memory=pathname==='/project-memory';
+  const legacyActivity=pathname==='/artifacts'?'artifacts':pathname==='/project-memory'?'memory':null;
+  const activity=pathname==='/task-logs'||Boolean(legacyActivity);
   const taskWorkspace=pathname==='/'||pathname==='/tasks'||legacyProject;
   const taskId=/^\/tasks\/([a-f0-9-]{36})$/.exec(pathname)?.[1];
   const resultId=/^\/results\/([a-f0-9-]{36})$/.exec(pathname)?.[1];
   const taskData=useData('/tasks/'+(taskId||''),Boolean(taskId));
   useEffect(()=>{
     if(legacyProject)go('/tasks'+route.slice('/projects'.length),true);
-  },[legacyProject,route]);
+    if(legacyActivity){
+      const params=new URLSearchParams(search);
+      params.set('view',legacyActivity);
+      go('/task-logs?'+params,true);
+    }
+  },[legacyProject,legacyActivity,route,search]);
   const notices=useData('/notifications',true,12000);
   const isAdmin=['admin','owner'].includes(me.member.role);
   const count=notices.data?.notifications?.filter((n:{read_at?:string})=>!n.read_at).length||0;
-  const navPath=resultId?'/':taskId||legacyProject?'/tasks':memory?'/artifacts':pathname;
+  const navPath=resultId?'/':taskId||legacyProject?'/tasks':activity?'/task-logs':pathname;
   const group=sections.find(g=>g.links.some(([url])=>url===navPath));
   const item=group?.links.find(([url])=>url===navPath);
-  const memoryLogs=pathname==='/logs/mcp'&&new URLSearchParams(route.split('?')[1]).get('view')==='memory';
+  const memoryLogs=pathname==='/logs/mcp'&&new URLSearchParams(search).get('view')==='memory';
   useEffect(()=>{setDrawer(false);},[pathname]);
   useEffect(()=>{
     const events=new EventSource('/api/v1/events');
@@ -97,8 +107,7 @@ function Layout({me}:{me:Identity}){
     if(pathname==='/tasks'||legacyProject)return <WorkPage me={me} key="team"/>;
     if(pathname==='/agents')return <AgentsPage/>;
     if(taskId)return <TaskPage key={taskId} me={me} id={taskId}/>;
-    if(pathname==='/artifacts'||memory)return <ArtifactsAndMemoryPage me={me} memory={memory}/>;
-    if(pathname==='/task-logs')return <TaskLogsPage me={me}/>;
+    if(activity)return <TaskActivityPage me={me} view={legacyActivity??new URLSearchParams(search).get('view')}/>;
     if(pathname==='/knowledge')return <KnowledgePage me={me}/>;
     if(pathname==='/reports')return <ReportsPage me={me}/>;
     if(pathname==='/resources')return <ResourcesPage me={me}/>;

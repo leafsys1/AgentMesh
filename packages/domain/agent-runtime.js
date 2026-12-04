@@ -11,7 +11,7 @@ import { createToken } from '../auth/index.js';
 import { db, one, transaction } from '../database/index.js';
 import { agentOrigin, managedEnabled, seal, unseal } from './agents.js';
 
-const image='leafsys1/codexweb@sha256:c165e652372b6d2b1d8d186284a92a9c89babaf0ae36740ffce8c0e7f3b3af77';
+const imageRepository='leafsys1/codexweb';
 const run=promisify(execFile);
 const uid=process.getuid();
 const gid=process.getgid();
@@ -147,15 +147,23 @@ async function proxyOptions() {
   return ['--env-file',file,'--add-host',proxyHost];
 }
 
+async function latestAgentImage() {
+  try {
+    // Resolve the release tag on each provisioning run, then create by digest so
+    // a concurrent pull cannot change which image is used for this instance.
+    const {stdout}=await docker(['pull',imageRepository+':latest'],180000);
+    const digest=/^Digest: (sha256:[a-f0-9]{64})$/m.exec(stdout)?.[1];
+    if(digest) return imageRepository+'@'+digest;
+  } catch { /* Show the provisioning error without passing on registry output. */ }
+  throw failure('AGENT_IMAGE_PULL_FAILED');
+}
+
 // Used by provisioning and by host-side maintenance when reusing an existing
 // workspace, volume mounts and reserved port.
 export async function createAgentContainer(row,root,name,publishedPort) {
   const egress=await proxyOptions();
   const paths=await configureAgent(row,root);
-  if(!await docker(['image','inspect',image]).catch(()=>null)) {
-    try { await docker(['pull',image],180000); }
-    catch { throw failure('AGENT_IMAGE_PULL_FAILED'); }
-  }
+  const image=await latestAgentImage();
   const network='agentmesh-'+row.id;
   if(!await docker(['network','inspect',network]).catch(()=>null)) {
     await docker(['network','create','--label','org.agentmesh.instance='+row.id,network]);

@@ -84,6 +84,11 @@ test('real Docker instance creates persistent state and grants one-time owner SS
     await wait(1000);
   }
   assert.equal(row.state,'ready',row.failure||row.state);
+  const imageRef=(await docker('inspect',container,'--format','{{.Config.Image}}')).stdout.trim();
+  assert.match(imageRef,/^leafsys1\/codexweb@sha256:[a-f0-9]{64}$/);
+  const expectedDigest=process.env.HUB_TEST_CODEXWEB_DIGEST;
+  if(expectedDigest) assert.equal(imageRef,'leafsys1/codexweb@'+expectedDigest);
+
   if(process.env.HUB_AGENT_PROXY_REQUIRED==='1') {
     const config=JSON.parse((await docker('container','inspect',container)).stdout)[0];
     assert.ok(config.HostConfig.ExtraHosts.includes('host.docker.internal:host-gateway'));
