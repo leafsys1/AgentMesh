@@ -12,8 +12,10 @@ function credentialKey() {
 export function resourceRequestFingerprint(input) {
   const digest=value=>createHmac('sha256',credentialKey()).update('resource-password-request\0').update(value).digest('hex');
   const next={...input};
-  if(typeof next.password==='string')next.password=digest(next.password);
-  if(typeof next.jump_password==='string')next.jump_password=digest(next.jump_password);
+  for(const field of ['password','jump_password','private_key','jump_private_key',
+    'private_key_passphrase','jump_private_key_passphrase']) {
+    if(typeof next[field]==='string')next[field]=digest(next[field]);
+  }
   return next;
 }
 
@@ -69,4 +71,35 @@ export async function saveJumpPassword(cx,id,password) {
 
 export async function readJumpPassword(cx,id) {
   return readPassword(cx,'resource_jump_passwords',id,'jump:');
+}
+
+// Each secret has a distinct AAD domain, so ciphertext cannot be moved between
+// credential types, hops, or resource IDs. Undefined preserves; null deletes.
+export async function saveResourcePrivateKey(cx,id,value) {
+  if(value===undefined)return;
+  await writePassword(cx,'resource_private_keys',id,value===null?null:seal(id,value,'private-key:'));
+}
+export async function readResourcePrivateKey(cx,id) {
+  return readPassword(cx,'resource_private_keys',id,'private-key:');
+}
+export async function saveJumpPrivateKey(cx,id,value) {
+  if(value===undefined)return;
+  await writePassword(cx,'resource_jump_private_keys',id,value===null?null:seal(id,value,'jump-private-key:'));
+}
+export async function readJumpPrivateKey(cx,id) {
+  return readPassword(cx,'resource_jump_private_keys',id,'jump-private-key:');
+}
+export async function saveResourceKeyPassphrase(cx,id,value) {
+  if(value===undefined)return;
+  await writePassword(cx,'resource_private_key_passphrases',id,value===null?null:seal(id,value,'private-key-passphrase:'));
+}
+export async function readResourceKeyPassphrase(cx,id) {
+  return readPassword(cx,'resource_private_key_passphrases',id,'private-key-passphrase:');
+}
+export async function saveJumpKeyPassphrase(cx,id,value) {
+  if(value===undefined)return;
+  await writePassword(cx,'resource_jump_private_key_passphrases',id,value===null?null:seal(id,value,'jump-private-key-passphrase:'));
+}
+export async function readJumpKeyPassphrase(cx,id) {
+  return readPassword(cx,'resource_jump_private_key_passphrases',id,'jump-private-key-passphrase:');
 }

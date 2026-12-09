@@ -1,9 +1,11 @@
-import { execFile } from 'node:child_process';
-import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { isIP } from 'node:net';
 import path from 'node:path';
 import { many, one } from '../database/index.js';
-import { readJumpPassword, readResourcePassword } from './resource-passwords.js';
+import { readJumpPassword, readResourcePassword, readResourcePrivateKey, readJumpPrivateKey,
+  readResourceKeyPassphrase, readJumpKeyPassphrase } from './resource-passwords.js';
 
 // 每张卡的状态判定：先看健康，再看算力占用，最后看是否被进程占着但不计算。
 export const COMPUTING_AICORE = 5;
@@ -113,25 +115,64 @@ export function summarizeCards(cards, processes = []) {
   });
 }
 
-function sshOptions(knownHosts) {
-  return ['-o', 'BatchMode=no', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'UserKnownHostsFile=' + knownHosts,
-    '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'PubkeyAuthentication=no',
-    '-o', 'PreferredAuthentications=password,keyboard-interactive', '-o', 'NumberOfPasswordPrompts=1'];
+const shellQuote = value => "'" + String(value).replace(/'/g, "'\\''") + "'";
+const sshConfigQuote = value => '"' + String(value).replace(/%/g, '%%').replace(/[\\"]/g, '\\$&') + '"';
+
+function sshOptions(knownHosts, keyFile, password) {
+  const methods = [keyFile && 'publickey', password && 'password,keyboard-interactive'].filter(Boolean).join(',');
+  return ['-F', '/dev/null', '-o', 'BatchMode=no', '-o', 'StrictHostKeyChecking=accept-new',
+    '-o', 'UserKnownHostsFile=' + sshConfigQuote(knownHosts), '-o', 'ConnectTimeout=10',
+    '-o', 'ServerAliveInterval=15', '-o', 'NumberOfPasswordPrompts=1',
+    '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none',
+    '-o', 'PubkeyAuthentication=' + (keyFile ? 'yes' : 'no'),
+    '-o', 'PreferredAuthentications=' + methods, ...(keyFile ? ['-i', keyFile] : [])];
 }
 
-// 密码只经由环境变量和临时 askpass 脚本传递，不出现在进程参数里。
-async function askpassScript() {
-  const directory = await mkdtemp(path.join(tmpdir(), 'hub-probe-'));
-  const file = path.join(directory, 'askpass.sh');
-  await writeFile(file, '#!/bin/sh\nprintf "%s\\n" "$HUB_PROBE_SECRET"\n', { mode: 0o700 });
-  await chmod(file, 0o700);
-  return { file, cleanup: () => rm(directory, { recursive: true, force: true }) };
+// The private directory and files are never included as secret values in argv.
+// Separate askpass programs route password and key-passphrase prompts per hop.
+async function prepareHop(directory, name, password, key, passphrase) {
+  const passwordFile = path.join(directory, name + '-password');
+  const passphraseFile = path.join(directory, name + '-passphrase');
+  const askpass = path.join(directory, name + '-askpass');
+  await writeFile(passwordFile, password || '', { mode: 0o600 });
+  await writeFile(passphraseFile, passphrase || '', { mode: 0o600 });
+  await writeFile(askpass, '#!/bin/sh\ncase "$1" in\n  *assphrase*) exec cat < ' + shellQuote(passphraseFile)
+    + ' ;;\n  *) exec cat < ' + shellQuote(passwordFile) + ' ;;\nesac\n', { mode: 0o700 });
+  let keyFile = null;
+  if (key) {
+    keyFile = path.join(directory, name + '-key');
+    // OpenSSH requires a terminating newline for several private key formats.
+    await writeFile(keyFile, key.endsWith('\n') ? key : key + '\n', { mode: 0o600 });
+  }
+  return { askpass, keyFile };
 }
 
 async function run(command, args, { env, timeout }) {
   return new Promise(resolve => {
-    execFile(command, args, { env, timeout, maxBuffer: 8 * 1024 * 1024, killSignal: 'SIGKILL' },
-      (error, stdout, stderr) => resolve({ error, stdout: stdout || '', stderr: stderr || '' }));
+    let timedOut = false, error = null, size = 0;
+    const stdout = [], stderr = [];
+    // spawn's detached option creates the group. execFile does not reliably forward it.
+    const child = spawn(command, args, { env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const killGroup = () => {
+      try { if (child.pid) process.kill(-child.pid, 'SIGKILL'); else child.kill('SIGKILL'); }
+      catch { child.kill('SIGKILL'); }
+    };
+    const timer = setTimeout(() => { timedOut = true; killGroup(); }, timeout);
+    const collect = output => chunk => {
+      size += chunk.length;
+      if (size > 8 * 1024 * 1024) {
+        error = Object.assign(new Error('SSH output limit exceeded'), { code: 'OUTPUT_LIMIT' });
+        killGroup();
+      } else output.push(chunk);
+    };
+    child.stdout.on('data', collect(stdout));
+    child.stderr.on('data', collect(stderr));
+    child.on('error', err => { error = err; });
+    child.on('close', (code, signal) => {
+      clearTimeout(timer);
+      if (!error && (code !== 0 || signal)) error = new Error('SSH failed');
+      resolve({ error, stdout: Buffer.concat(stdout).toString('utf8'), stderr: Buffer.concat(stderr).toString('utf8'), timedOut });
+    });
   });
 }
 
@@ -140,44 +181,83 @@ export function remoteAddress(resource) {
     account: resource.account_name || 'root' };
 }
 
-export async function probeResource(resource, credentials, { knownHosts, timeout = 30000, command = 'npu-smi info' } = {}) {
+function validAddress({ host, port, account }) {
+  // In particular, prevent ssh option, ProxyCommand shell and %-token injection.
+  return typeof account === 'string' && /^[A-Za-z0-9_][A-Za-z0-9_.@-]*\$?$/.test(account)
+    && !host.includes('%') && (/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(host) || isIP(host) === 6)
+    && Number.isInteger(port) && port > 0 && port <= 65535;
+}
+
+function redact(value, credentials) {
+  let text = String(value || '');
+  const secrets = Object.values(credentials || {}).filter(secret => typeof secret === 'string' && secret.length);
+  // Redact full values first, then individual private-key lines if stderr echoed only a part.
+  for (const secret of secrets.flatMap(secret => [secret, ...(secret.includes('\n') ? secret.split(/\r?\n/).filter(line => line.length >= 8) : [])]))
+    text = text.split(secret).join('[REDACTED]');
+  return text;
+}
+
+export async function probeResource(resource, credentials, { knownHosts, timeout = 60000, command = 'npu-smi info' } = {}) {
   const target = remoteAddress(resource);
   if (!target.host) return { state: 'unreachable', message: '未登记 IP 地址' };
-  if (!credentials?.password) return { state: 'unreachable', message: '未登记登录密码' };
+  if (!credentials?.password && !credentials?.private_key) return { state: 'unreachable', message: '未登记登录密码或私钥' };
+  if (!validAddress(target)) return { state: 'unreachable', message: '目标机地址、端口或账号无效' };
+  const jump = resource.jump_host ? { host: String(resource.jump_host).trim(), port: Number(resource.jump_port || 22),
+    account: resource.jump_account || 'root' } : null;
+  if (jump && !validAddress(jump)) return { state: 'unreachable', message: '跳板机地址、端口或账号无效' };
+  if (jump && !credentials.jump_password && !credentials.jump_private_key)
+    return { state: 'unreachable', message: '未登记跳板机密码或私钥' };
   const hosts = knownHosts || path.join(tmpdir(), 'hub-probe-known-hosts');
-  const options = sshOptions(hosts);
-  const destination = target.account + '@' + target.host;
-  const env = { ...process.env, PATH: process.env.PATH || '/usr/bin:/bin' };
-  let askpass = null;
+  let directory;
   try {
-    if (resource.jump_host) {
-      const jump = { host: String(resource.jump_host).trim(), port: Number(resource.jump_port || 22),
-        account: resource.jump_account || 'root' };
-      if (!credentials.jump_password) return { state: 'unreachable', message: '未登记跳板机密码' };
-      askpass = await askpassScript();
-      // 两跳：ProxyCommand 里用 sshpass 只认证第一跳，外层 ssh 用 askpass 只认证第二跳；
-      // 两个密码分别走环境变量和临时脚本，都不出现在进程参数表里。
-      const proxy = ['sshpass', '-e', 'ssh', ...options, '-p', String(jump.port), '-W', '%h:%p',
-        jump.account + '@' + jump.host].join(' ');
-      Object.assign(env, { SSHPASS: credentials.jump_password, SSH_ASKPASS: askpass.file,
-        SSH_ASKPASS_REQUIRE: 'force', DISPLAY: ':0', HUB_PROBE_SECRET: credentials.password });
-      const { error, stdout, stderr } = await run('ssh',
-        ['-p', String(target.port), ...options, '-o', 'ProxyCommand=' + proxy, destination, command], { env, timeout });
-      return interpret({ error, stdout, stderr });
+    // ssh checks -i paths before expanding % tokens, so %% does not work there.
+    // Use a percent-free base rather than letting TMPDIR become an ssh token.
+    const tempBase = tmpdir().includes('%') ? '/tmp' : tmpdir();
+    directory = await mkdtemp(path.join(tempBase, 'hub-probe-'));
+    const targetHop = await prepareHop(directory, 'target', credentials.password, credentials.private_key, credentials.private_key_passphrase);
+    const options = sshOptions(hosts, targetHop.keyFile, credentials.password);
+    const env = { ...process.env, PATH: process.env.PATH || '/usr/bin:/bin', SSH_ASKPASS: targetHop.askpass,
+      SSH_ASKPASS_REQUIRE: 'force', DISPLAY: ':0' };
+    delete env.HUB_RESOURCE_CREDENTIAL_KEY;
+    delete env.SSHPASS;
+    delete env.HUB_PROBE_SECRET;
+    if (jump) {
+      const jumpHop = await prepareHop(directory, 'jump', credentials.jump_password, credentials.jump_private_key, credentials.jump_private_key_passphrase);
+      const proxyFile = path.join(directory, 'proxy');
+      const proxyArgs = ['ssh', ...sshOptions(hosts, jumpHop.keyFile, credentials.jump_password), '-p', String(jump.port),
+        '-l', jump.account, '-W', '[' + target.host + ']:' + target.port, jump.host];
+      // Only a quoted, generated file path is passed to the ProxyCommand shell.
+      // The wrapper itself contains only shell-quoted non-secret values.
+      await writeFile(proxyFile, '#!/bin/sh\nSSH_ASKPASS=' + shellQuote(jumpHop.askpass)
+        + '; export SSH_ASKPASS\nexec ' + proxyArgs.map(shellQuote).join(' ') + '\n', { mode: 0o700 });
+      options.push('-o', 'ProxyCommand=' + shellQuote(proxyFile).replace(/%/g, '%%'));
     }
-    const { error, stdout, stderr } = await run('sshpass',
-      ['-e', 'ssh', '-p', String(target.port), ...options, destination, command],
-      { env: { ...env, SSHPASS: credentials.password }, timeout });
-    return interpret({ error, stdout, stderr });
+    const result = await run('ssh', ['-p', String(target.port), ...options, '-l', target.account, target.host, command], { env, timeout });
+    return interpret({ ...result, stdout: redact(result.stdout, credentials), stderr: redact(result.stderr, credentials), timeout });
+  } catch {
+    return { state: 'unreachable', message: '采集失败：无法准备或启动 SSH' };
   } finally {
-    if (askpass) await askpass.cleanup();
+    if (directory) await rm(directory, { recursive: true, force: true });
   }
 }
 
-export function interpret({ error, stdout, stderr }) {
-  if (error) {
-    const detail = String(stderr || error.message || '').trim().split(/\r?\n/).filter(Boolean).slice(-1)[0] || '';
-    return { state: 'unreachable', message: detail.slice(0, 300) };
+// Ignore execFile's command echo; it is not an actionable failure reason.
+function failureDetail(stderr) {
+  return String(stderr || '').trim().split(/\r?\n/).map(line => line.trim())
+    .filter(line => line && !line.startsWith('Command failed:')).slice(-1)[0] || '';
+}
+
+export function interpret({ error, stdout, stderr, timedOut = false, timeout = 0 }) {
+  if (error || timedOut) {
+    const failed = message => ({ state: 'unreachable', timedOut, message });
+    if (timedOut) return failed('采集超时：' + Math.round(timeout / 1000) + ' 秒内没有拿到 npu-smi 输出（机器繁忙或网络抖动，下一轮会重试）');
+    if (error?.code === 'ENOENT') return failed('采集失败：未找到 SSH 程序');
+    const detail = failureDetail(stderr);
+    if (/Permission denied|Authentication failed|Too many authentication failures/i.test(detail))
+      return failed('登录被拒绝：' + detail.slice(0, 200));
+    if (/Connection timed out|Connection refused|Connection closed|No route to host|Could not resolve hostname|kex_exchange_identification/i.test(detail))
+      return failed('连不上目标机：' + detail.slice(0, 200));
+    return failed(detail ? '采集失败：' + detail.slice(0, 200) : '采集失败：ssh 非零退出且没有输出');
   }
   const parsed = parseNpuSmi(stdout);
   if (!parsed.cards.length) return { state: 'unknown', message: '未能解析 npu-smi 输出', cards: [], processes: [] };
@@ -189,7 +269,9 @@ export function interpret({ error, stdout, stderr }) {
 }
 
 export async function resourceCredentials(cx, id) {
-  return { password: await readResourcePassword(cx, id), jump_password: await readJumpPassword(cx, id) };
+  return { password: await readResourcePassword(cx, id), jump_password: await readJumpPassword(cx, id),
+    private_key: await readResourcePrivateKey(cx, id), jump_private_key: await readJumpPrivateKey(cx, id),
+    private_key_passphrase: await readResourceKeyPassphrase(cx, id), jump_private_key_passphrase: await readJumpKeyPassphrase(cx, id) };
 }
 
 // 采集结果整卡覆盖：卡被移除或新增时，旧行不会残留成假状态。
@@ -218,12 +300,17 @@ export async function recordProbe(cx, resource, result) {
   return rows;
 }
 
-export async function probeOne(cx, id) {
+export async function probeOne(cx, id, { probe = probeResource, wait = ms => new Promise(resolve => setTimeout(resolve, ms)) } = {}) {
   const resource = await one(`SELECT id,label,node,cards,port,ip_address,account_name,jump_host,jump_port,jump_account
     FROM resources WHERE id=$1`, [id], cx);
   if (!resource) return { state: 'skipped' };
   const credentials = await resourceCredentials(cx, id);
-  const result = await probeResource(resource, credentials);
+  let result = await probe(resource, credentials);
+  // Retry only a timeout, once; record only the final result.
+  if (result.timedOut) {
+    await wait(2000);
+    result = await probe(resource, credentials);
+  }
   await recordProbe(cx, resource, result);
   return result;
 }

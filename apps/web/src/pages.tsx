@@ -1,8 +1,9 @@
 import {onboardingPrompt} from './onboarding';
+import {formatResourceLogin} from './resource-login';
 import {useDailyRuns} from './daily-status';
 import {fileAccept,KnowledgeReader,uploadKnowledge} from './knowledge-content';
 import {FolderField,FolderOverview,KnowledgeTree,MoveFolderForm,folderPageSizes,folderPath,useKnowledgeDrag,type FilePosition,type Folder,type FolderPlacement} from './knowledge-folders';
-import { Fragment, useEffect, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import accountLimits from '../../../packages/contracts/account-limits.json';
 import { ActionForm, Badge, Empty, ErrorMessage, Field, Icon, Link, Loading, MemberSelect, Panel,
@@ -444,23 +445,53 @@ export function KnowledgePage({me}:{me:Identity}){
   </>;
 }
 
+const keyAccept='.pem,.key,.ppk,text/plain,application/x-pem-file';
+
 function localLeaseTime(value?:string) {
   if(!value)return '';
   const date=new Date(value);
   return new Date(date.getTime()-date.getTimezoneOffset()*60000).toISOString().slice(0,19);
 }
 
-function ResourcePassword({resource,close}:{resource:Row;close:()=>void}){
-  const [result,setResult]=useState<{password:string|null}|null>(null),[error,setError]=useState<unknown>(null);
-  useEffect(()=>{
-    const abort=new AbortController();
-    void api<{password:string|null}>('/resources/'+resource.id+'/credentials','POST',{}, {signal:abort.signal})
-      .then(setResult).catch(error=>{if(!abort.signal.aborted)setError(error);});
-    return ()=>abort.abort();
-  },[resource.id]);
-  return <ActionForm title={'资源密码 · '+resource.label} close={close} label="关闭" action={async()=>{}}>
-    {error?<ErrorMessage error={error}/>:!result?<Loading/>:
-      result.password?<CopyBlock text={result.password} label="复制密码"/>:<p>尚未保存密码。</p>}
+function ResourceLoginCopy({resource,close,onCopied}:{resource:Row;close:()=>void;onCopied:()=>void}){
+  return <ActionForm title={'复制登录方式 · '+resource.label} close={close} label="确认复制"
+    action={async()=>{
+      // 每次复制都重新向服务端授权；不缓存明文，也不在页面上展示私钥。
+      const credentials=await api<Row>('/resources/'+resource.id+'/credentials','POST',{});
+      await copy(formatResourceLogin(credentials));
+      onCopied();
+    }}>
+    <p>复制内容包含地址、端口、账户以及已保存的密码、私钥和私钥口令；有跳板机时包含两跳的信息。</p>
+    <p className="muted">这些内容可用于终端或交给可信 Agent。剪贴板包含敏感凭据，请勿粘贴到公开聊天或日志中。</p>
+  </ActionForm>;
+}
+
+function CredentialPolicyEditor({groups,policy,close}:{groups:Row[];policy:Row;close:()=>void}){
+  const [selected,setSelected]=useState<string[]>(policy.group_ids||[]);
+  const [confirmAll,setConfirmAll]=useState(false);
+  const allSelected=groups.some(group=>group.all_members&&selected.includes(group.id));
+  return <ActionForm title="登录方式群组权限" close={close} wide
+    action={async(_,key)=>{
+      if(allSelected&&!confirmAll)throw new Error('请选择确认，允许全体成员复制所有资源的登录凭据。');
+      await write('/resources/credential-policy',{group_ids:selected,expected_version:policy.version},'PUT',key);
+    }}>
+    <p>统一设置所有计算资源（包括今后新增资源）的登录方式可复制范围。管理员和所有者始终可复制；未选择群组时仅管理员和所有者可复制。</p>
+    <p className="muted">所选群组的有效成员可以复制完整密码、私钥和跳板机凭据。撤销权限只阻止后续复制，无法收回已经复制的内容；必要时请轮换凭据。</p>
+    <div className="checks" role="group" aria-label="允许复制登录方式的群组">
+      {groups.length?groups.map(group=><label key={group.id}><input type="checkbox" checked={selected.includes(group.id)}
+        onChange={event=>setSelected(current=>event.target.checked?[...current,group.id]:current.filter(id=>id!==group.id))}/>
+        <span>{group.name}{group.all_members?'（所有当前及未来有效成员，包括查看者）':''}</span></label>):<p>暂无群组，可在成员与设置中创建。</p>}
+    </div>
+    {allSelected&&<label className="checkline"><input type="checkbox" checked={confirmAll} onChange={event=>setConfirmAll(event.target.checked)}/>
+      我确认允许所有有效成员复制所有计算资源的登录凭据</label>}
+  </ActionForm>;
+}
+
+function CredentialPolicyDialog({close}:{close:()=>void}){
+  const policy=useData('/resources/credential-policy'),groups=useData<{groups:Row[]}>('/groups');
+  if(policy.data&&groups.data)return <CredentialPolicyEditor groups={groups.data.groups} policy={policy.data} close={close}/>;
+  return <ActionForm title="登录方式群组权限" close={close} label="关闭" action={async()=>{}}>
+    {policy.error||groups.error?<ErrorMessage error={policy.error||groups.error}/>:<Loading/>}
   </ActionForm>;
 }
 
@@ -499,13 +530,43 @@ function CardStateStrip({resource}:{resource:Row}){
 function ResourceForm({row,kind,close,onSave}:{row?:Row;kind:string;close:()=>void;
   onSave:(values:Row,key:string)=>Promise<unknown>}){
   const [jump,setJump]=useState(Boolean(row?.jump_host));
+  const [targetKey,setTargetKey]=useState(''),[jumpKey,setJumpKey]=useState('');
+  const [keyErrors,setKeyErrors]=useState<Record<string,string>>({});
+  const [keyLoading,setKeyLoading]=useState<Record<string,boolean>>({});
+  const generations=useRef<Record<string,number>>({});
+  const loadKey=async(file:File|undefined,hop:'target'|'jump')=>{
+    const generation=(generations.current[hop]||0)+1;generations.current[hop]=generation;
+    const setKey=hop==='target'?setTargetKey:setJumpKey;
+    setKey('');setKeyErrors(current=>({...current,[hop]:''}));
+    if(!file){setKeyLoading(current=>({...current,[hop]:false}));return;}
+    if(file.size>64*1024){setKeyLoading(current=>({...current,[hop]:false}));setKeyErrors(current=>({...current,[hop]:'私钥文件不能超过 64 KiB。'}));return;}
+    setKeyLoading(current=>({...current,[hop]:true}));
+    try{
+      const text=await file.text();
+      if(generations.current[hop]!==generation)return;
+      if(!text.trim())throw new Error('私钥文件为空。');
+      setKey(text);
+    }catch(error){if(generations.current[hop]===generation)setKeyErrors(current=>({...current,[hop]:error instanceof Error?error.message:'无法读取私钥文件。'}));}
+    finally{if(generations.current[hop]===generation)setKeyLoading(current=>({...current,[hop]:false}));}
+  };
   return <ActionForm title={kind==='edit'?'编辑计算资源':'登记计算资源'} close={close} wide
     keepOpenLabel={kind==='create'?'继续添加':undefined}
-    keepOpenNote="密码与跳板机设置会沿用，改完参数直接保存即可。"
+    keepOpenNote="密码、私钥与跳板机设置会沿用，请核对后再添加下一台。"
     action={(v,key)=>{
     const password=val(v,'password'),clear=val(v,'clear_password')==='on',lease=val(v,'lease_expires_at');
-    const jumpPassword=val(v,'jump_password');
-    if(clear&&password)throw new Error('请在清除密码和设置新密码之间选择一项。');
+    const jumpPassword=val(v,'jump_password'),clearJumpPassword=val(v,'clear_jump_password')==='on';
+    const clearKey=val(v,'clear_private_key')==='on',clearJumpKey=val(v,'clear_jump_private_key')==='on';
+    const passphrase=val(v,'private_key_passphrase'),jumpPassphrase=val(v,'jump_private_key_passphrase');
+    if(keyLoading.target||(jump&&keyLoading.jump))throw new Error('私钥文件尚在读取，请稍后保存。');
+    if(keyErrors.target||(jump&&keyErrors.jump))throw new Error(keyErrors.target||keyErrors.jump);
+    if((clear&&password)||(jump&&clearJumpPassword&&jumpPassword))throw new Error('请在清除密码和设置新密码之间选择一项。');
+    if((clearKey&&targetKey)||(jump&&clearJumpKey&&jumpKey))throw new Error('请在清除私钥和上传新私钥之间选择一项。');
+    if((passphrase&&val(v,'clear_key_passphrase')==='on')||(jump&&jumpPassphrase&&val(v,'clear_jump_key_passphrase')==='on'))
+      throw new Error('请在清除私钥口令和设置新口令之间选择一项。');
+    if((passphrase||val(v,'clear_key_passphrase')==='on')&&clearKey)throw new Error('清除目标机私钥时不能同时修改其口令。');
+    if(jump&&(jumpPassphrase||val(v,'clear_jump_key_passphrase')==='on')&&clearJumpKey)throw new Error('清除跳板机私钥时不能同时修改其口令。');
+    if(passphrase&&!targetKey&&!row?.has_private_key)throw new Error('请先上传目标机私钥再设置私钥口令。');
+    if(jump&&jumpPassphrase&&!jumpKey&&!row?.has_jump_private_key)throw new Error('请先上传跳板机私钥再设置私钥口令。');
     return onSave({
       label:val(v,'label'),node:val(v,'node'),cards:parts(val(v,'cards')),tags:parts(val(v,'tags')),verified:val(v,'verified')==='on',
       ip_address:val(v,'ip_address').trim()||null,port:Number(val(v,'port'))||22,
@@ -516,7 +577,11 @@ function ResourceForm({row,kind,close,onSave}:{row?:Row;kind:string;close:()=>vo
       customer:val(v,'customer').trim()||null,notes:val(v,'notes').trim()||null,
       lease_expires_at:lease?new Date(lease).toISOString():null,
       password:clear?null:password||undefined,
-      jump_password:jump?(jumpPassword||undefined):null,
+      private_key:clearKey?null:targetKey||undefined,
+      private_key_passphrase:clearKey||val(v,'clear_key_passphrase')==='on'?null:passphrase|| (targetKey?null:undefined),
+      jump_password:jump?(clearJumpPassword?null:jumpPassword||undefined):null,
+      jump_private_key:jump?(clearJumpKey?null:jumpKey||undefined):null,
+      jump_private_key_passphrase:jump?(clearJumpKey||val(v,'clear_jump_key_passphrase')==='on'?null:jumpPassphrase||(jumpKey?null:undefined)):null,
     },key);
   }}>
     <div className="form-grid">
@@ -525,8 +590,16 @@ function ResourceForm({row,kind,close,onSave}:{row?:Row;kind:string;close:()=>vo
       <Field label="地址（IP 或域名）" hint="堡垒机可以填域名，例如 bastion.aiops.baai.ac.cn。"><input name="ip_address" maxLength={255} spellCheck={false} defaultValue={row?.ip_address||''}/></Field>
       <Field label="SSH 端口"><input name="port" type="number" min={1} max={65535} defaultValue={row?.port??22}/></Field>
       <Field label="账户"><input name="account_name" autoComplete="off" maxLength={128} defaultValue={row?.account_name||''}/></Field>
-      <Field label="密码" hint={row?.has_password?'留空保留原密码，仅管理员可查看。':'仅管理员可查看。'}>
+      <Field label="密码" hint={row?.has_password?'留空保留原密码；可只填密码、只传私钥，或两者都填。':'可只填密码、只传私钥，或两者都填。'}>
         <input name="password" type="password" autoComplete="new-password" maxLength={1024}/></Field>
+      <Field label="私钥（可选）" hint={row?.has_private_key?'已保存私钥；重新上传会替换，点下面的复选框可清除。':'OpenSSH 或 PEM 私钥，支持带口令的私钥，最大 64 KiB。'}>
+        <input type="file" accept={keyAccept} onChange={event=>void loadKey(event.target.files?.[0],'target')}/>
+        {keyLoading.target&&<small role="status">正在读取私钥…</small>}
+        {keyErrors.target&&<small className="field-error" role="alert">{keyErrors.target}</small>}
+        {targetKey&&<small>已读取：{String(targetKey).split('\n')[0].slice(0,60)}</small>}
+      </Field>
+      <Field label="私钥口令（可选）" hint={row?.has_key_passphrase?'已保存口令，留空保持不变。':'私钥本身带口令时填写；这不是登录密码。'}>
+        <input name="private_key_passphrase" type="password" autoComplete="new-password" maxLength={1024}/></Field>
       <Field label="归属客户"><input name="customer" maxLength={160} defaultValue={row?.customer||''}/></Field>
       <Field label="租赁到期时间（本机时区）"><input name="lease_expires_at" type="datetime-local" step="1" defaultValue={localLeaseTime(row?.lease_expires_at)}/></Field>
       <Field label="卡号（逗号分隔）"><input name="cards" required defaultValue={row?.cards?.join(',')||''}/></Field>
@@ -538,10 +611,23 @@ function ResourceForm({row,kind,close,onSave}:{row?:Row;kind:string;close:()=>vo
         <input name="jump_host" maxLength={45} spellCheck={false} defaultValue={row?.jump_host||''} required={jump}/></Field>
       <Field label="跳板机端口"><input name="jump_port" type="number" min={1} max={65535} defaultValue={row?.jump_port??22}/></Field>
       <Field label="跳板机账户"><input name="jump_account" autoComplete="off" maxLength={128} defaultValue={row?.jump_account||''} required={jump}/></Field>
-      <Field label="跳板机密码" hint={row?.has_jump_password?'留空保留原密码。':'仅管理员可查看。'}>
+      <Field label="跳板机密码" hint={row?.has_jump_password?'留空保留原密码。':'可只填密码、只传私钥，或两者都填。'}>
         <input name="jump_password" type="password" autoComplete="new-password" maxLength={1024}/></Field>
+      <Field label="跳板机私钥（可选）" hint={row?.has_jump_private_key?'已保存跳板机私钥；重新上传会替换。':'仅当第一跳需要私钥时上传，最大 64 KiB。'}>
+        <input type="file" accept={keyAccept} onChange={event=>void loadKey(event.target.files?.[0],'jump')}/>
+        {keyLoading.jump&&<small role="status">正在读取私钥…</small>}
+        {keyErrors.jump&&<small className="field-error" role="alert">{keyErrors.jump}</small>}
+        {jumpKey&&<small>已读取：{String(jumpKey).split('\n')[0].slice(0,60)}</small>}
+      </Field>
+      <Field label="跳板机私钥口令（可选）" hint={row?.has_jump_key_passphrase?'已保存口令，留空保持不变。':'跳板机私钥本身带口令时填写。'}>
+        <input name="jump_private_key_passphrase" type="password" autoComplete="new-password" maxLength={1024}/></Field>
     </div>}
     {row?.has_password&&<label className="checkline"><input type="checkbox" name="clear_password"/>清除已保存的目标机密码</label>}
+    {row?.has_jump_password&&jump&&<label className="checkline"><input type="checkbox" name="clear_jump_password"/>清除已保存的跳板机密码</label>}
+    {row?.has_private_key&&<label className="checkline"><input type="checkbox" name="clear_private_key"/>清除已保存的目标机私钥</label>}
+    {row?.has_jump_private_key&&jump&&<label className="checkline"><input type="checkbox" name="clear_jump_private_key"/>清除已保存的跳板机私钥</label>}
+    {row?.has_key_passphrase&&<label className="checkline"><input type="checkbox" name="clear_key_passphrase"/>清除目标机私钥口令</label>}
+    {row?.has_jump_key_passphrase&&jump&&<label className="checkline"><input type="checkbox" name="clear_jump_key_passphrase"/>清除跳板机私钥口令</label>}
     <Field label="标签（逗号分隔）"><input name="tags" defaultValue={row?.tags?.join(',')||''}/></Field>
     <Field label="备注"><textarea name="notes" rows={3} maxLength={2000} defaultValue={row?.notes||''}/></Field>
     <label className="checkline"><input type="checkbox" name="verified" defaultChecked={row?.verification==='verified'}/>已人工核对节点和卡号</label>
@@ -551,6 +637,7 @@ function ResourceForm({row,kind,close,onSave}:{row?:Row;kind:string;close:()=>vo
 export function ResourcesPage({me}:{me:Identity}){
   const data=useData('/resources',true,15000),tasks=useData<{items:Row[]}>('/tasks?limit=50');
   const [modal,setModal]=useState<{kind:string;row?:Row}|null>(null);
+  const [copied,setCopied]=useState('');
   const canManage=['owner','admin'].includes(me.member.role);
   const [view,setView]=useState<'nodes'|'reservations'|'observations'>('nodes');
   const [pages,setPages]=useState<string[]>([]);
@@ -565,9 +652,11 @@ export function ResourcesPage({me}:{me:Identity}){
   return <><ReadingHeader controls={<div className="resource-tabs"><ReadingTabs label="计算资源视图"
     tabs={ [['nodes','节点与卡'],['reservations','预约记录'],['observations','任务上报线索']] } value={view} onChange={setView}/></div>}
     actions={canManage&&<div className="row-actions">
+      <button className="button small" onClick={()=>setModal({kind:'policy'})}>登录方式权限</button>
       <button className="button small" onClick={async()=>{await api('/resources/probe','POST',{});}}>立即采集</button>
       <button className="button primary" onClick={()=>setModal({kind:'create'})}>登记资源</button></div>}/>
     <ErrorMessage error={data.error}/>
+    {copied&&<div className="notice-ok" role="status">{copied} <button type="button" className="button small" onClick={()=>setCopied('')}>关闭提示</button></div>}
     <p className="resource-legend">卡状态：{[['computing','计算中'],['allocated','占用未计算'],['idle','空闲'],['unhealthy','健康异常'],['unknown','采集异常']]
       .map(([state,label])=><span key={state} className={'card-pill '+state}><i className="dot"/>{label}</span>)}
       <small className="sub">每 5 分钟采集一次，本页每 15 秒自动刷新</small></p>
@@ -592,7 +681,7 @@ export function ResourcesPage({me}:{me:Identity}){
         <div className="row-actions">
           {me.member.role!=='viewer'&&r.lease_status!=='reclaimed'&&<button className="button small" onClick={()=>setModal({kind:'reserve',row:r})}>预约计算卡</button>}
           {canManage&&<button className="button small" onClick={()=>setModal({kind:'edit',row:r})}>编辑资源</button>}
-          {canManage&&r.has_password&&<button className="button small" onClick={()=>setModal({kind:'credentials',row:r})}>查看密码</button>}
+          {r.can_copy_credentials&&<button className="button small" onClick={()=>setModal({kind:'login',row:r})}>复制登录方式</button>}
         </div></article>)}</div>:<Panel><Empty title="暂无登记节点"/></Panel>
       ):view==='reservations'?<Panel>
         <ErrorMessage error={history.error}/>
@@ -619,7 +708,9 @@ export function ResourcesPage({me}:{me:Identity}){
         </article>;
       }):<Empty title="暂无资源线索" description="员工在授权检查点中填写目标机和卡位后，这里会显示可核对的线索。"/>}
     </Panel>}</div>
-    {modal?.kind==='credentials'&&modal.row&&<ResourcePassword resource={modal.row} close={()=>setModal(null)}/>}
+    {modal?.kind==='login'&&modal.row&&<ResourceLoginCopy resource={modal.row} close={()=>setModal(null)}
+      onCopied={()=>{setModal(null);setCopied('已复制「'+(modal.row?.label||'')+'」的登录方式。粘贴到终端或交给 Agent 即可登录。');}}/>}
+    {modal?.kind==='policy'&&<CredentialPolicyDialog close={()=>setModal(null)}/>}
     {(modal?.kind==='create'||modal?.kind==='edit')&&<ResourceForm key={modal.row?.id||'create'} kind={modal.kind} row={modal.row}
       close={()=>setModal(null)} onSave={(fields:Row,key:string)=>modal.kind==='edit'
         ?write('/resources/'+modal.row?.id,{...fields,expected_version:modal.row?.version},'PATCH',key)

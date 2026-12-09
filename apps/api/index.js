@@ -3,7 +3,7 @@ import { agentLoopbackIngress, mountAgentGateway } from './agent-gateway.js';
 import {excelContentPolicy} from '../../packages/knowledge/office-preview.js';
 import Fastify from 'fastify';
 import { z } from 'zod';
-import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, createPrivateKey, randomUUID, timingSafeEqual } from 'node:crypto';
 import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -672,7 +672,20 @@ app.post('/api/v1/reports/generate',r=>operation(r,'report_generate',reports.rep
 app.post('/api/v1/reports/:id/:action',r=>operation(r,'report_update',reports.reportUpdate,
   shape({...req,report_id:id,action:z.enum(['edit','publish','delete']),body:text(64000,0).optional(),expected_body:text(64000,0).optional(),confirm:z.boolean().optional(),group_id:id.optional()})
     .refine(v=>v.action!=='edit'||typeof v.body==='string'),{...r.body,report_id:pathId(r),action:r.params.action}));
-app.get('/api/v1/resources',async r=>admin.reservations(db,await browser(r)));
+app.get('/api/v1/resources',async r=>{
+  const actor=await browser(r);
+  return transaction(cx=>admin.reservations(cx,actor));
+});
+app.get('/api/v1/resources/credential-policy',async r=>{
+  verifyCredentialTransport(r);
+  const actor=await browser(r);
+  return transaction(cx=>admin.credentialPolicy(cx,actor));
+});
+app.put('/api/v1/resources/credential-policy',async r=>{
+  verifyCredentialTransport(r);
+  return operation(r,'resource_credential_policy_update',admin.setCredentialPolicy,
+    shape({...req,expected_version:z.number().int().positive(),group_ids:z.array(id).max(200)}));
+});
 app.get('/api/v1/overview',async r=>overview(db,await browser(r)));
 // 管理员可手动催一次采集，用于首次登记后立即看到卡状态。
 app.post('/api/v1/resources/probe',async r=>{
@@ -682,6 +695,45 @@ app.post('/api/v1/resources/probe',async r=>{
 });
 app.get('/api/v1/reservations',async r=>admin.reservationHistory(db,await browser(r),
   shape({before:id.optional()}).parse(r.query).before));
+// Restrict key input to bounded, canonical private-key envelopes. OpenSSH keys
+// are not parseable by Node's createPrivateKey; verify their binary magic instead.
+export function validResourcePrivateKey(value) {
+  if(typeof value!=='string'||Buffer.byteLength(value,'utf8')>64*1024||value.includes('\0')) return false;
+  const normalized=value.replace(/\r\n/g,'\n');
+  const match=/^-----BEGIN (OPENSSH PRIVATE KEY|PRIVATE KEY|ENCRYPTED PRIVATE KEY|RSA PRIVATE KEY|EC PRIVATE KEY)-----\n([\s\S]+)\n-----END \1-----(?:\n)?$/.exec(normalized);
+  if(!match) return false;
+  const [,type,body]=match;
+  const lines=body.split('\n');
+  let encrypted=false;
+  if(lines[0]==='Proc-Type: 4,ENCRYPTED') {
+    if(!['RSA PRIVATE KEY','EC PRIVATE KEY'].includes(type)||!/^DEK-Info: [A-Z0-9-]+,[0-9A-Fa-f]{16,32}$/.test(lines[1]||'')||lines[2]!=='') return false;
+    encrypted=true; lines.splice(0,3);
+  }
+  if(!lines.length||lines.some(line=>line.length<1||line.length>76||!/^[A-Za-z0-9+/]+={0,2}$/.test(line))) return false;
+  const base64=lines.join('');
+  if(base64.length%4!==0||!/^[A-Za-z0-9+/]+={0,2}$/.test(base64)) return false;
+  const bytes=Buffer.from(base64,'base64');
+  if(bytes.length<32||bytes.toString('base64')!==base64) return false;
+  if(type==='OPENSSH PRIVATE KEY') {
+    if(!bytes.subarray(0,15).equals(Buffer.from('openssh-key-v1\0'))) return false;
+    let offset=15;
+    const uint32=()=>{if(offset+4>bytes.length) throw new Error(); const n=bytes.readUInt32BE(offset);offset+=4;return n;};
+    const field=()=>{const size=uint32();if(size>bytes.length-offset) throw new Error();const b=bytes.subarray(offset,offset+size);offset+=size;return b;};
+    try {
+      const cipher=field().toString('ascii'), kdf=field().toString('ascii'), opts=field();
+      const count=uint32(), pub=field(), priv=field();
+      if(offset!==bytes.length||count!==1||pub.length<16||priv.length<16) return false;
+      if(cipher==='none') return kdf==='none'&&opts.length===0&&priv.readUInt32BE(0)===priv.readUInt32BE(4);
+      return /^[a-z0-9@.\-]+$/.test(cipher)&&kdf==='bcrypt'&&opts.length>=12;
+    } catch { return false; }
+  }
+  if(encrypted) return true;
+  if(bytes[0]!==0x30) return false;
+  if(type==='ENCRYPTED PRIVATE KEY') return true;
+  try { createPrivateKey(value); return true; } catch { return false; }
+}
+const privateKey=z.string().refine(validResourcePrivateKey,'私钥格式无效或超过 64 KiB').nullable().optional();
+const keyPassphrase=z.string().min(1).max(1024).refine(value=>!value.includes('\0')).nullable().optional();
 // 登录地址既可能是 IP，也可能是堡垒机域名，所以不按 ipv4/ipv6 校验。
 const endpoint=z.string().trim().min(1).max(255).regex(/^[A-Za-z0-9._:\-]+$/,'地址只允许字母、数字、点、横线和冒号');
 const resourceFields={label:text(120),node:text(160),cards:z.array(text(24)).min(1).max(64),tags:z.array(text(32)).max(20).default([]),
@@ -690,16 +742,24 @@ const resourceFields={label:text(120),node:text(160),cards:z.array(text(24)).min
   jump_port:z.number().int().min(1).max(65535).nullable().optional(),jump_account:text(128).nullable().optional(),
   customer:text(160).nullable().optional(),lease_expires_at:z.iso.datetime({offset:true}).nullable().optional(),
   notes:text(2000).nullable().optional(),password:z.string().min(1).max(1024).nullable().optional(),
-  jump_password:z.string().min(1).max(1024).nullable().optional()};
+  jump_password:z.string().min(1).max(1024).nullable().optional(),private_key:privateKey,jump_private_key:privateKey,
+  private_key_passphrase:keyPassphrase,jump_private_key_passphrase:keyPassphrase};
 async function resourceRequest(r,name,fn,schema,input=fromRequest(r)) {
   const actor=await browser(r);
   orgAdmin(actor);
   const fields=schema.parse(input);
-  if(typeof fields.password==='string'||typeof fields.jump_password==='string')verifyCredentialTransport(r);
+  if(['password','jump_password','private_key','jump_private_key','private_key_passphrase','jump_private_key_passphrase']
+    .some(key=>fields[key]!==undefined)) verifyCredentialTransport(r);
   return executeWrite(actor,name,fields,fn,resourceRequestFingerprint);
 }
 function verifyCredentialTransport(r) {
-  ensure(secure(r)||browserPreview(r)||loopback(r),'HTTPS_REQUIRED','请通过 HTTPS 管理计算资源密码',426);
+  // Do not treat a local reverse proxy or preview hostname as proof of TLS.
+  // Direct loopback access is permitted only on a loopback Host without proxy headers.
+  const localHost=new Set(['127.0.0.1:'+browserPort,'localhost:'+browserPort,'[::1]:'+browserPort]);
+  const forwarded=['forwarded','x-forwarded-for','x-forwarded-host','x-forwarded-proto','via']
+    .some(name=>r.headers[name]!==undefined);
+  ensure(secure(r)||(loopback(r)&&localHost.has(routeHost(r))&&!forwarded),
+    'HTTPS_REQUIRED','请通过 HTTPS 管理计算资源凭据',426);
 }
 app.post('/api/v1/resources',r=>resourceRequest(r,'resource_create',admin.createResource,
   shape({...req,...resourceFields,verified:z.boolean().optional()})));

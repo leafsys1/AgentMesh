@@ -4,7 +4,9 @@ import { credentialFree,mayWrite,project,projectRoles,taskAccess,visibleTask } f
 import { ensure,forbid,hidden } from './errors.js';
 import { event,notify } from './journal.js';
 import { canManageTask,expectVersion,reopenReview } from './tasks.js';
-import {readJumpPassword,readResourcePassword,saveJumpPassword,saveResourcePassword} from './resource-passwords.js';
+import {readJumpPassword,readResourcePassword,saveJumpPassword,saveResourcePassword,
+  readResourcePrivateKey,saveResourcePrivateKey,readJumpPrivateKey,saveJumpPrivateKey,
+  readResourceKeyPassphrase,saveResourceKeyPassphrase,readJumpKeyPassphrase,saveJumpKeyPassphrase} from './resource-passwords.js';
 import {resourceHealthRows} from './resource-probe.js';
 
 export async function directory(cx,actor) {
@@ -29,6 +31,8 @@ export async function groupList(cx,actor) {
 
 export async function groupSave(cx,actor,params) {
   orgAdmin(actor);
+  // Group membership and policy grants must not change during a disclosure.
+  await cx.query('SELECT singleton FROM resource_credential_policy WHERE singleton FOR UPDATE');
   let group;
   if(params.group_id) {
     group=await one("UPDATE groups SET name=$2 WHERE id=$1 AND NOT all_members RETURNING *",[params.group_id,credentialFree(params.name)],cx);
@@ -139,8 +143,47 @@ export async function answer(cx,actor,params) {
 }
 
 const resourceSummary=`id,label,node,cards,tags,verification,checked_at,version,customer,lease_expires_at,notes,
-  port,jump_host,jump_port,jump_account,health_state,health_message,health_checked_at,
+  health_state,health_message,health_checked_at,
   CASE WHEN lease_expires_at<=now() THEN 'reclaimed' ELSE 'available' END AS lease_status`;
+
+async function credentialPolicyLock(cx,mode='SHARE') {
+  // Also acquired by groupSave: no grant or membership revocation can race a reveal.
+  const policy=await one(`SELECT version FROM resource_credential_policy WHERE singleton FOR ${mode}`,[],cx);
+  ensure(policy,'RESOURCE_CREDENTIALS_UNAVAILABLE','凭据权限设置不可用',503);
+  return policy;
+}
+async function currentCredentialActor(cx,actor) {
+  ensure(actor.source==='web','FORBIDDEN','仅工作台账号可查看凭据',403);
+  const member=await one('SELECT id,role FROM members WHERE id=$1 AND active AND deleted_at IS NULL FOR SHARE',[actor.id],cx);
+  ensure(member,'UNAUTHENTICATED','组织成员资格已失效',401);
+  return {...actor,...member};
+}
+async function credentialAllowed(cx,actor) {
+  if(['owner','admin'].includes(actor.role)) return true;
+  return Boolean(await one(`SELECT 1 FROM resource_credential_policy_groups p JOIN groups g ON g.id=p.group_id
+    WHERE g.all_members OR EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id=g.id AND gm.member_id=$1) LIMIT 1`,[actor.id],cx));
+}
+export async function credentialPolicy(cx,actor) {
+  actor=await currentCredentialActor(cx,actor);
+  orgAdmin(actor);
+  const policy=await credentialPolicyLock(cx);
+  const groups=await many('SELECT group_id FROM resource_credential_policy_groups ORDER BY group_id',[],cx);
+  return {group_ids:groups.map(group=>group.group_id),version:policy.version};
+}
+export async function setCredentialPolicy(cx,actor,params) {
+  ensure(actor.source==='web','FORBIDDEN','仅工作台账号可管理凭据权限',403);
+  orgAdmin(actor);
+  const policy=await credentialPolicyLock(cx,'UPDATE');
+  ensure(policy.version===params.expected_version,'VERSION_CONFLICT','凭据权限设置已变化，请刷新后重试',409);
+  ensure(params.group_ids.length===new Set(params.group_ids).size,'INVALID_GROUP','群组不可重复',400);
+  const groups=await many('SELECT id FROM groups WHERE id=ANY($1::uuid[]) ORDER BY id',[params.group_ids],cx);
+  ensure(groups.length===params.group_ids.length,'INVALID_GROUP','请选择有效群组',400);
+  await cx.query('DELETE FROM resource_credential_policy_groups');
+  for(const group of groups) await cx.query('INSERT INTO resource_credential_policy_groups(group_id) VALUES($1)',[group.id]);
+  const next=await one('UPDATE resource_credential_policy SET version=version+1 WHERE singleton RETURNING version',[],cx);
+  // executeWrite records the policy change in the audit table and only these nonsecret values in its receipt.
+  return {data:{group_ids:groups.map(group=>group.id),version:next.version}};
+}
 const resourceMetadata=(params,previous={})=>{
   const pick=name=>credentialFree(params[name]===undefined?previous[name]??null:params[name]);
   return [pick('ip_address'),pick('port')??22,pick('account_name'),pick('jump_host'),pick('jump_port'),
@@ -161,6 +204,10 @@ export async function createResource(cx,actor,params) {
   ensure(row,'RESOURCE_EXISTS','资源名称已存在');
   await saveResourcePassword(cx,row.id,params.password);
   await saveJumpPassword(cx,row.id,params.jump_password);
+  await saveResourcePrivateKey(cx,row.id,params.private_key);
+  await saveJumpPrivateKey(cx,row.id,params.jump_private_key);
+  await saveResourceKeyPassphrase(cx,row.id,params.private_key_passphrase);
+  await saveJumpKeyPassphrase(cx,row.id,params.jump_private_key_passphrase);
   return {data:{resource:row}};
 }
 export async function editResource(cx,actor,params) {
@@ -182,25 +229,51 @@ export async function editResource(cx,actor,params) {
     ...resourceMetadata(params,current)],cx);
   await saveResourcePassword(cx,current.id,params.password);
   await saveJumpPassword(cx,current.id,params.jump_password);
+  await saveResourcePrivateKey(cx,current.id,params.private_key);
+  await saveJumpPrivateKey(cx,current.id,params.jump_private_key);
+  await saveResourceKeyPassphrase(cx,current.id,params.private_key_passphrase);
+  await saveJumpKeyPassphrase(cx,current.id,params.jump_private_key_passphrase);
   return {data:{resource:row}};
 }
 
 export async function resourceCredentials(cx,actor,id) {
-  orgAdmin(actor);
-  const resource=await one('SELECT id FROM resources WHERE id=$1 FOR SHARE',[id],cx);
+  actor=await currentCredentialActor(cx,actor);
+  await credentialPolicyLock(cx);
+  ensure(await credentialAllowed(cx,actor),'FORBIDDEN','无权查看计算资源凭据',403);
+  const resource=await one(`SELECT id,label,ip_address,port,account_name,jump_host,jump_port,jump_account
+    FROM resources WHERE id=$1 FOR SHARE`,[id],cx);
   if(!resource)throw hidden();
   const password=await readResourcePassword(cx,id);
+  const jump_password=await readJumpPassword(cx,id);
+  const private_key=await readResourcePrivateKey(cx,id);
+  const jump_private_key=await readJumpPrivateKey(cx,id);
+  const private_key_passphrase=await readResourceKeyPassphrase(cx,id);
+  const jump_private_key_passphrase=await readJumpKeyPassphrase(cx,id);
   await cx.query("INSERT INTO audit(actor,action,target,result) VALUES($1,'resource_credentials_view',$2,'committed')",[actor.id,id]);
-  return {password};
+  return {...resource,password,jump_password,private_key,jump_private_key,private_key_passphrase,jump_private_key_passphrase};
 }
 
 export async function reservations(cx,actor) {
-  const adminFields=actor.source==='web'&&['admin','owner'].includes(actor.role)?
-    ',ip_address,account_name,EXISTS(SELECT 1 FROM resource_passwords p WHERE p.resource_id=r.id) AS has_password,'+
-    'EXISTS(SELECT 1 FROM resource_jump_passwords p WHERE p.resource_id=r.id) AS has_jump_password':'';
+  // The actor's cached role is only a hint; use current membership for list fields.
+  const membership=actor.source==='web'?await one(`SELECT m.role,
+    (m.role IN ('owner','admin') OR EXISTS (SELECT 1 FROM resource_credential_policy_groups p
+      JOIN groups g ON g.id=p.group_id WHERE g.all_members OR EXISTS
+      (SELECT 1 FROM group_members gm WHERE gm.group_id=g.id AND gm.member_id=m.id))) AS can_copy
+    FROM members m WHERE m.id=$1 AND m.active AND m.deleted_at IS NULL FOR SHARE OF m`,[actor.id],cx):null;
+  if(actor.source==='web') ensure(membership,'UNAUTHENTICATED','组织成员资格已失效',401);
+  const adminFields=membership&&['admin','owner'].includes(membership.role)?
+    `,ip_address,port,account_name,jump_host,jump_port,jump_account,
+    EXISTS(SELECT 1 FROM resource_passwords p WHERE p.resource_id=r.id) AS has_password,
+    EXISTS(SELECT 1 FROM resource_jump_passwords p WHERE p.resource_id=r.id) AS has_jump_password,
+    EXISTS(SELECT 1 FROM resource_private_keys p WHERE p.resource_id=r.id) AS has_private_key,
+    EXISTS(SELECT 1 FROM resource_jump_private_keys p WHERE p.resource_id=r.id) AS has_jump_private_key,
+    EXISTS(SELECT 1 FROM resource_private_key_passphrases p WHERE p.resource_id=r.id) AS has_key_passphrase,
+    EXISTS(SELECT 1 FROM resource_jump_private_key_passphrases p WHERE p.resource_id=r.id) AS has_jump_key_passphrase`:'';
+  // This hint is not an authorization decision: every reveal rechecks in its transaction.
+  const canCopy=Boolean(membership?.can_copy);
   const resources=await many(`SELECT ${resourceSummary}${adminFields} FROM resources r ORDER BY label`,[],cx);
   const cards=await resourceHealthRows(cx,actor.source==='web'?resources:[]);
-  return {resources:resources.map(resource=>({...resource,cards_status:cards.filter(card=>card.resource_id===resource.id)
+  return {resources:resources.map(resource=>({...resource,...(actor.source==='web'?{can_copy_credentials:canCopy}:{}),cards_status:cards.filter(card=>card.resource_id===resource.id)
       .map(({resource_id,...card})=>card)})),
     reservations:await reservationRows(cx,actor,actor.source==='web'?'current':'mcp'),
     observations:await many(`SELECT * FROM (
