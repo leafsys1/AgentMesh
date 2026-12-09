@@ -49,14 +49,16 @@ function HoverTip({ tip }: { tip: Tip }) {
   </div>, document.body);
 }
 
-function CardPill({ card }: { card: Row }) {
+// 总览里一行要塞 8 个卡，只留卡号和状态色（颜色对应上面固定的图例），完整状态放进 title。
+function CardPill({ card, compact = false }: { card: Row; compact?: boolean }) {
   const label = cardStateText[card.state] || card.state;
   const detail = [label, card.aicore != null ? 'AICore ' + card.aicore + '%' : '',
     card.hbm_total_mb ? 'HBM ' + Math.round(card.hbm_used_mb / 1024) + '/' + Math.round(card.hbm_total_mb / 1024) + 'G' : '',
     card.processes?.length ? card.processes.map((process: Row) => process.name).join('、') : '', card.message || '']
     .filter(Boolean).join(' · ');
-  return <span className={'card-pill ' + card.state} title={detail}><i className="dot" />
-    <span className="card-pill-text">{card.card} 号 · {label}</span></span>;
+  const title = (compact ? card.card + ' 号 · ' : '') + detail;
+  return <span className={'card-pill ' + card.state} title={title} aria-label={card.card + ' 号 · ' + label}><i className="dot" />
+    <span className="card-pill-text">{compact ? card.card : card.card + ' 号 · ' + label}</span></span>;
 }
 
 function FeedZone({ feed }: { feed: Row }) {
@@ -100,7 +102,7 @@ function ResourceZone({ resources }: { resources: Row[] }) {
             {resource.health_checked_at ? ' · ' + relative(resource.health_checked_at) : ''}</small>
         </div>
         <div className="resource-cards">
-          {(resource.cards || []).slice().sort((a: Row, b: Row) => Number(a.card) - Number(b.card)).map((card: Row) => <CardPill key={card.card} card={card} />)}
+          {(resource.cards || []).slice().sort((a: Row, b: Row) => Number(a.card) - Number(b.card)).map((card: Row) => <CardPill key={card.card} card={card} compact />)}
         </div>
         {!(resource.cards || []).length && <p className="resource-empty">还没有采集到卡状态，下一轮采集后自动更新</p>}
       </li>)}

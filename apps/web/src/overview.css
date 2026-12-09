@@ -40,17 +40,17 @@
 .resource-line:last-child{border-bottom:0;padding-bottom:0}
 .resource-line-head{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;font-size:.85rem}
 .resource-cards{display:flex;flex-wrap:wrap;gap:5px}
-/* 左侧整列很高：资源块按内容高度排布（16 die 的机器一行就要 200 多像素，均分会把
-   8 卡机器撑出大片空白并挤掉后面的资源），超出一屏时整列自身滚动 */
-.panel-resources .overview-scroll{display:flex;flex-direction:column;container-type:inline-size}
-.panel-resources .resource-list{flex:1;display:grid;grid-auto-rows:minmax(70px,auto);align-content:start;gap:8px}
-.panel-resources .resource-line{justify-content:center;padding:10px 12px;border:1px solid #efecf7;
+/* 左侧整列：资源块按内容高度排布（均分会把 8 卡机器撑出大片空白并挤掉后面的资源），
+   超出一屏时整列自身滚动；图例钉在滚动区顶部，往下翻时「哪种颜色是哪种状态」始终可见 */
+.panel-resources .overview-scroll{display:flex;flex-direction:column}
+.panel-resources .overview-counts{position:sticky;top:0;z-index:2;background:#fff;padding:1px 0 6px}
+.panel-resources .resource-list{flex:1;display:grid;grid-auto-rows:minmax(56px,auto);align-content:start;gap:7px}
+.panel-resources .resource-line{justify-content:center;padding:7px 9px;border:1px solid #efecf7;
   border-radius:10px;background:#fcfbff}
-/* 每行固定 4 张逻辑卡：910C 一卡双 die 的机器 16 die 正好排满 4 行，不会留下一个孤零零的
-   第 17 格；8 卡机器则是规整的 2 行。左栏窄到摆不开 4 个卡号时退回 3 列，避免卡号被截断。 */
-.panel-resources .resource-cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:5px}
-@container (max-width:510px){.panel-resources .resource-cards{grid-template-columns:repeat(3,minmax(0,1fr))}}
-.panel-resources .card-pill{justify-content:center;min-width:0;padding:2px 7px;gap:4px}
+/* 一行固定 8 张逻辑卡：910C 一卡双 die 的机器 16 die 正好 2 行，8 卡机器就 1 行；
+   8 列放不下「N 号 · 状态」全文，卡上只留状态色圆点和卡号，完整状态见悬停提示 */
+.panel-resources .resource-cards{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:4px}
+.panel-resources .card-pill{justify-content:center;min-width:0;padding:1px 4px;gap:3px;font-size:.72rem;border-radius:6px}
 .card-pill-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .resource-empty{margin:0;flex:1;display:grid;place-items:center;border:1px dashed #e4dff3;border-radius:9px;
   background:#fbfaff;color:#9a92ad;font-size:.78rem}
