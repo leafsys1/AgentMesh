@@ -785,12 +785,47 @@ function MemberSettingsForm({member,canSetAdmin,canSendMail,close,onSaved}:{
   </ActionForm>;
 }
 
+function GroupForm({row,close}:{row?:Row;close:()=>void}){
+  const people=useData<{members:Row[]}>('/members');
+  const existing:string[]=row?.members||[];
+  const [selected,setSelected]=useState<string[]>(existing);
+  const directory=people.data?.members||[];
+  // 已停用但仍留在群组里的账号也列出来，避免保存时被静默丢掉。
+  const options=[...directory.map(member=>({id:String(member.id),name:String(member.name||member.id),role:String(member.role||'')})),
+    ...existing.filter(id=>!directory.some(member=>String(member.id)===id)).map(id=>({id,name:id+'（已停用）',role:''}))];
+  const toggle=(id:string,on:boolean)=>setSelected(current=>on?[...current.filter(item=>item!==id),id]:current.filter(item=>item!==id));
+  return <ActionForm title={row?'编辑群组':'新建组织群组'} close={close} wide
+    action={(v,key)=>write('/groups',{group_id:row?.id,name:val(v,'name'),members:selected},'POST',key)}>
+    <Field label="名称"><input name="name" defaultValue={row?.name} required maxLength={80}/></Field>
+    <div className="member-field">
+      <b>成员</b>
+      <div className="member-field-head">
+        <small className="muted">已选 {selected.length} 人</small>
+        <span className="row-actions">
+          <button type="button" className="button small" onClick={()=>setSelected(options.map(option=>option.id))}>全选</button>
+          <button type="button" className="button small" onClick={()=>setSelected([])}>清空</button>
+        </span>
+      </div>
+      <div className="member-picker" role="group" aria-label="选择群组成员">
+        {people.isPending?<Loading/>:people.error?<ErrorMessage error={people.error}/>:
+          options.length?options.map(option=><label className="member-option" key={option.id}>
+            <input type="checkbox" checked={selected.includes(option.id)} onChange={event=>toggle(option.id,event.target.checked)}/>
+            <span className="member-name">{option.name}</span>
+            <small className="sub">{option.id}{option.role?' · '+option.role:''}</small>
+          </label>):<p className="muted">还没有可加入的成员。</p>}
+      </div>
+      <small className="muted">群组用于项目授权和登录方式可见范围，保存后立即生效。</small>
+    </div>
+  </ActionForm>;
+}
+
 export function MembersPage({me}:{me:Identity}){
   const system=useData('/system',true,30000),groups=useData('/groups');const cache=useQueryClient();
   const model=system.data?.knowledge_model;
   const [modal,setModal]=useState<{kind:string;row?:Row}|null>(null),[error,setError]=useState<unknown>(null);
   const [credential,setCredential]=useState<Row|null>(null);
   const [savedSettings,setSavedSettings]=useState<Row|null>(null);
+  const memberNames=new Map<string,string>((system.data?.members||[]).map((member:Row)=>[String(member.id),String(member.name||member.id)]));
   const ops=async(id:string,active:boolean)=>{
     try{await api('/members/'+id,'PATCH',{active});await cache.invalidateQueries({queryKey:['hub']});}catch(e){setError(e);}
   };
@@ -815,7 +850,10 @@ export function MembersPage({me}:{me:Identity}){
                 <button className="button small danger" onClick={()=>setModal({kind:'delete',row:m})}>删除</button></div>}</td></tr>)}</tbody></table></div>
       </Panel>
       <Panel title="群组" aside={<button className="button small" onClick={()=>setModal({kind:'group'})}>新建群组</button>}>
-        {groups.data?.groups.map((g:Row)=><article className="summary" key={g.id}><strong>{g.name}</strong><p className="muted">{g.all_members?'当前全部有效成员':g.members.join('、')||'暂无成员'}</p>
+        {groups.data?.groups.map((g:Row)=><article className="summary" key={g.id}><strong>{g.name}</strong>
+          {g.all_members?<p className="muted">当前全部有效成员</p>:
+            (g.members||[]).length?<div className="member-scroll">{g.members.map((id:string)=>
+              <span className="chip" key={id} title={id}>{memberNames.get(id)||id}</span>)}</div>:<p className="muted">暂无成员</p>}
           {!g.all_members&&<button className="button small" onClick={()=>setModal({kind:'group',row:g})}>编辑群组</button>}</article>)}
       </Panel>
     </div>
@@ -857,11 +895,7 @@ export function MembersPage({me}:{me:Identity}){
     </ActionForm>}
     {modal?.kind==='settings'&&modal.row&&<MemberSettingsForm member={modal.row} canSetAdmin={me.member.role==='owner'}
       canSendMail={system.data?.member_password_mail===true} close={()=>setModal(null)} onSaved={setSavedSettings}/>}
-    {modal?.kind==='group'&&<ActionForm title={modal.row?'编辑群组':'新建组织群组'} close={()=>setModal(null)}
-      action={(v,key)=>write('/groups',{group_id:modal.row?.id,name:val(v,'name'),members:parts(val(v,'members'))},'POST',key)}>
-      <Field label="名称"><input name="name" defaultValue={modal.row?.name} required/></Field>
-      <Field label="成员账号（逗号分隔）"><textarea name="members" defaultValue={modal.row?.members.join(', ')} rows={4}/></Field>
-    </ActionForm>}
+    {modal?.kind==='group'&&<GroupForm key={modal.row?.id||'new'} row={modal.row} close={()=>setModal(null)}/>}
   </>;
 }
 export function NotificationsPage(){

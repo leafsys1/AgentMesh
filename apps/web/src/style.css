@@ -131,6 +131,17 @@ textarea{resize:vertical;width:100%}
 .error{background:#fff0ef;color:#9a2535;border:1px solid #f0cace;padding:9px 11px;border-radius:8px;margin:9px 0;font-size:.9rem}
 .notice-ok{background:#eefaf3;color:#1b6b46;border:1px solid #c3e7d5;padding:9px 11px;border-radius:8px;margin:0 0 9px;font-size:.88rem}
 .field-error{display:block;color:#9a2535;font-size:.8rem;margin-top:4px}
+/* 群组成员：勾选列表放在固定高度的小框里滚动，成员再多也不会把弹窗/页面撑高 */
+.member-field{display:grid;gap:6px;font-size:.9rem;margin:0 0 13px}
+.member-field>b{font-weight:640}
+.member-field-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.member-picker{max-height:240px;overflow:auto;border:1px solid var(--stroke);border-radius:9px;background:#fcfbff;padding:4px 10px}
+.member-option{display:flex;align-items:baseline;gap:8px;padding:5px 2px;border-bottom:1px solid #f4f1fa;font-size:.88rem;cursor:pointer}
+.member-option:last-child{border-bottom:0}
+.member-option input{margin:0;width:auto;accent-color:var(--accent)}
+.member-option .sub{margin-left:auto;font-size:.76rem;color:var(--muted)}
+.member-name{font-weight:600}
+.member-scroll{display:flex;flex-wrap:wrap;gap:5px;max-height:104px;overflow:auto;margin:6px 0 2px;padding-right:2px}
 .loading{display:flex;align-items:center;justify-content:center;gap:8px;padding:23px;color:var(--muted)}
 .spinner{display:inline-block;width:18px;height:18px;border-radius:50%;border:2px solid #ded6f3;border-top-color:var(--accent);animation:spin .8s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}.boot{min-height:90vh;display:grid;place-items:center}

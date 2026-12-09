@@ -94,7 +94,8 @@
 }
 @media(max-width:1100px){
   .overview{height:auto;min-height:0}
-  .overview-grid{grid-template-columns:minmax(0,1fr);grid-template-rows:none;grid-template-areas:"feed" "resources" "side"}
+  /* 单列后先看到计算资源占用：手机上一屏内最常看的是卡状态，PR/Issue 往后排。 */
+  .overview-grid{grid-template-columns:minmax(0,1fr);grid-template-rows:none;grid-template-areas:"resources" "feed" "side"}
   .overview-side{grid-template-rows:none}
   .overview-panel{max-height:60vh}
 }
