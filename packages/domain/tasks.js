@@ -109,9 +109,10 @@ export async function taskSearch(cx,actor,input) {
     LEFT JOIN projects origin ON origin.id=t.legacy_private_project_id
     WHERE ${taskSearchScope} AND ($5::text IS NULL OR t.status=$5)
     AND (NOT $9::boolean OR ${canClaim})
+    AND ($10::text IS NULL OR ($10='none' AND t.assignee_id IS NULL) OR t.assignee_id=$10)
     AND ($6::bigint IS NULL OR t.number<$6) ORDER BY t.number DESC LIMIT $7`,
     [actor.id,f.project_id ?? null,input.query ?? '',Boolean(f.mine),f.status ?? null,input.cursor ?? null,input.limit+1,
-      actor.role!=='viewer',Boolean(f.claimable)],cx);
+      actor.role!=='viewer',Boolean(f.claimable),f.assignee ?? null],cx);
   const items=rows.slice(0,input.limit).map(row=>({...shortTask(row),can_reopen_review:canReopenReview(actor,row)}));
   return {items,next_cursor:rows.length>input.limit ? items.at(-1).number : null};
 }

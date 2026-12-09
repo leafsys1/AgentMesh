@@ -424,7 +424,7 @@ app.patch('/api/v1/projects/:id',r=>operation(r,'project_edit',admin.projectEdit
 
 const queryTask=r=>{
   const q=r.query||{};
-  return {query:q.q,filters:{project_id:q.project_id,status:q.status,mine:q.mine==='1'},cursor:q.cursor,limit:q.limit===undefined?undefined:Number(q.limit)};
+  return {query:q.q,filters:{project_id:q.project_id,status:q.status,mine:q.mine==='1',assignee:q.assignee},cursor:q.cursor,limit:q.limit===undefined?undefined:Number(q.limit)};
 };
 app.get('/api/v1/results',async r=>results.resultCards(db,await browser(r),shape({
   query:text(160,0).optional(),limit:z.coerce.number().int().min(1).max(48).optional(),
@@ -661,6 +661,15 @@ app.get('/api/v1/reports',async r=>({reports:await reports.reportList(db,await b
   archive:r.query.archive==='1',day:z.iso.date().optional().parse(r.query.day),
 })}));
 app.get('/api/v1/reports/groups',async r=>({groups:await reports.reportGroups(db,await browser(r))}));
+app.get('/api/v1/reports/preference',async r=>{
+  const actor=await browser(r);
+  return transaction(cx=>reports.reportPreference(cx,actor));
+});
+app.post('/api/v1/reports/preference',async r=>{
+  const actor=await browser(r);
+  const input=shape({auto_publish:z.boolean(),publish_group_id:id.nullable().optional()}).parse(r.body);
+  return transaction(cx=>reports.setReportPreference(cx,actor,input));
+});
 app.post('/api/v1/knowledge/manual',r=>operation(r,'knowledge_create_manual',knowledge.createManualKnowledge,
   shape({...req,day:z.iso.date(),title:text(160),body:text(8000),folder_id:id.nullable().optional()})));
 app.post('/api/v1/knowledge/compile',r=>operation(r,'knowledge_compile',(cx,actor,input)=>queueDaily(cx,actor,{...input,kind:'knowledge'}),

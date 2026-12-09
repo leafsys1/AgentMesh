@@ -1,5 +1,5 @@
 import { useEffect,useState } from 'react';
-import { ActionForm, Badge, ErrorMessage, Field, Loading,
+import { ActionForm, Badge, ErrorMessage, Field, Loading, api,
   today, useData, useRoute, val, write, type Identity, type Row } from './core';
 
 import {useDailyRuns} from './daily-status';
@@ -18,6 +18,14 @@ export function ReportsPage({me}:{me:Identity}) {
   const route=useRoute();
   const [current,setCurrent]=useState(()=>new URLSearchParams(route.split('?')[1]).get('item')||'');
   const {runs}=useDailyRuns('report'),serverDate=useData('/daily-date');
+  const preference=useData<{auto_publish:boolean;publish_group_id:string|null}>('/reports/preference');
+  const autoPublish=Boolean(preference.data?.auto_publish);
+  const toggleAutoPublish=async(enable:boolean)=>{
+    setModal(null);
+    if(enable) { setModal({kind:'preference'}); return; }
+    try { await api('/reports/preference','POST',{auto_publish:false}); await preference.refetch(); }
+    catch(error) { setSubmission({message:error instanceof Error?error.message:'保存失败，请稍后重试'}); }
+  };
   const [day,setDay]=useState(''),[body,setBody]=useState<string|null>(null);
   const [prompt,setPrompt]=useState(reportDraft.default_prompt);
   const [submission,setSubmission]=useState<{message:string}|null>(null);
@@ -37,7 +45,15 @@ export function ReportsPage({me}:{me:Identity}) {
   const canPublish=own&&(!row?.project_id||projects.some(p=>p.id===row.project_id))&&row?.state==='draft'&&Boolean(source)&&['done','skipped',undefined].includes(row.generation_state)&&me.member.role!=='viewer';
   return <><ReadingHeader description="每天 18:00（北京时间）自动整理日报"
     controls={submission&&<span className="muted" role="status">{submission.message}</span>}
-    actions={me.member.role!=='viewer'&&<button className="button primary" onClick={()=>{setMode('manual');setDay('');setBody(null);setPrompt(reportDraft.default_prompt);setModal({kind:'create'});}}>新建日报</button>}/>
+    actions={me.member.role!=='viewer'&&<div className="row-actions">
+      <label className={'auto-publish'+(autoPublish?' on':'')}
+        title={autoPublish?'已开启：自动整理的日报会直接发布到所选群组':'默认只生成草稿，需要你手动发布'}>
+        <input type="checkbox" checked={autoPublish} disabled={preference.isPending}
+          onChange={event=>void toggleAutoPublish(event.target.checked)}/>
+        <span>自动发布日报</span>
+      </label>
+      <button className="button primary" onClick={()=>{setMode('manual');setDay('');setBody(null);setPrompt(reportDraft.default_prompt);setModal({kind:'create'});}}>新建日报</button>
+    </div>}/>
     <ErrorMessage error={data.error}/>
     <ReaderSplit label="日报目录" entries={reports.map(report=>({
       id:report.id,title:reportTitle(report),meta:reportMeta(report),mark:<Badge value={report.state}/>,
@@ -106,6 +122,16 @@ export function ReportsPage({me}:{me:Identity}) {
       <PublicationAudience initial={modal.row?.draft_group_id} required={!modal.row?.project_id}
         empty={modal.row?.project_id?'项目授权成员':'请选择群组或部门全员'}/>
       <p className="muted">含受限来源的自动日报会按所选受众的权限生成共享版。</p>
+    </ActionForm>}
+    {modal?.kind==='preference'&&<ActionForm title="自动发布日报" close={()=>setModal(null)} label="开启自动发布"
+      action={async(v)=>{
+        await api('/reports/preference','POST',{auto_publish:true,publish_group_id:val(v,'group_id')||null});
+        await preference.refetch();
+        setSubmission({message:'已开启自动发布：每天整理完成后会直接发布到所选群组'});
+      }}>
+      <p>开启后，每天 18:00 自动整理出来的日报会直接发布到你选择的群组；关闭时只生成草稿，需要你手动发布。</p>
+      <PublicationAudience initial={preference.data?.publish_group_id||''}/>
+      <p className="muted">发布后该群组成员即可看到。可随时点回开关关闭，关闭只影响之后生成的日报。</p>
     </ActionForm>}
     {modal?.kind==='delete'&&<ActionForm title="删除日报" close={()=>setModal(null)} label="确认删除"
       action={(_,key)=>write('/reports/'+modal.row?.id+'/delete',{expected_body:modal.row?.state==='withdrawn'?undefined:modal.row?.body},'POST',key)}>

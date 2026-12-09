@@ -92,7 +92,7 @@ function ReopenReviewForm({task,close}:{task:Row;close:()=>void}){
 }
 
 export function WorkPage({me,mine=false}:{me:Identity;mine?:boolean}){
-  const [search,setSearch]=useState(''),[stage,setStage]=useState(''),[view,setView]=useState(mine?'table':'board');
+  const [search,setSearch]=useState(''),[stage,setStage]=useState(''),[assignee,setAssignee]=useState(''),[view,setView]=useState(mine?'table':'board');
   const [cursor,setCursor]=useState(''),[history,setHistory]=useState<string[]>([]),[modal,setModal]=useState('');
   const [reopening,setReopening]=useState<Row|null>(null);
   const route=useRoute(),projectId=new URLSearchParams(route.split('?')[1]).get('project')||'';
@@ -103,16 +103,19 @@ export function WorkPage({me,mine=false}:{me:Identity;mine?:boolean}){
   if(search)scope.set('q',search);
   if(project)scope.set('project_id',project.id);
   const counts=useData<{counts:Record<string,number>}>('/tasks/status-counts?'+scope,mine);
+  const members=useData<{members:Row[]}>('/members');
   const query=new URLSearchParams(scope);
   query.set('limit','50');
   if(mine)query.set('mine','1');
   if(stage)query.set('status',stage);
+  if(assignee)query.set('assignee',assignee);
   if(cursor)query.set('cursor',cursor);
   const result=useData<{items:Row[];next_cursor:string|null}>('/tasks?'+query),rows=result.data?.items||[];
   const showBoard=view==='board'&&stage!=='cancelled';
   const groups=workStatuses.filter(state=>state!=='cancelled'&&(state!=='draft'||rows.some(row=>row.status===state)));
   const reset=()=>{setCursor('');setHistory([]);};
   const changeStage=(value:string)=>{setStage(value);reset();};
+  const changeAssignee=(value:string)=>{setAssignee(value);reset();};
   const next=result.data?.next_cursor;
   return <>
     <header className="reading-toolbar work-toolbar">
@@ -125,6 +128,11 @@ export function WorkPage({me,mine=false}:{me:Identity;mine?:boolean}){
         }}><option value="">所有授权项目</option>{projects.map(p=><option value={p.id} key={p.id}>{p.name}</option>)}</select>}
         <select aria-label="任务状态" value={stage} onChange={e=>changeStage(e.target.value)}>
           <option value="">全部状态</option>{workStatuses.map(value=><option key={value} value={value}>{pretty(value)}</option>)}</select>
+        <select aria-label="负责人" value={assignee} onChange={e=>changeAssignee(e.target.value)}
+          title="按负责人筛选任务">
+          <option value="">全部负责人</option>
+          <option value="none">未指派</option>
+          {members.data?.members.map(member=><option key={member.id} value={member.id}>{member.name}</option>)}</select>
       </div>
       {mine&&<div className="work-counts" role="group" aria-label="任务状态统计">{workCountStatuses.map(state=>
         <button key={state} type="button" className="work-count" aria-pressed={stage===state} onClick={()=>changeStage(stage===state?'':state)}>

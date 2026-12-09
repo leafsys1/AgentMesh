@@ -21,6 +21,7 @@ import { scheduleGitHubSync,syncGitHub } from '../../packages/domain/github-moni
 import { probeOne,scheduleResourceProbes } from '../../packages/domain/resource-probe.js';
 import { scheduleGitHubFeed,syncGitHubFeed } from '../../packages/domain/github-feed.js';
 import { finishResult,prepareResult } from '../../packages/domain/results.js';
+import { autoPublishScheduled } from '../../packages/domain/reports.js';
 
 const shutdown=new AbortController();
 for(const signal of ['SIGINT','SIGTERM']) process.once(signal,()=>shutdown.abort());
@@ -202,6 +203,15 @@ async function dailyCompilation(job) {
     if(prepared.error) return {state:'failed',error:prepared.error};
     const {output,telemetry}=await compileDaily(prepared);
     const applied=await transaction(cx=>finishDaily(cx,job,prepared,output,telemetry));
+    // 定时整理出来的草稿，作者若选择自动发布就直接发出去；发布失败不影响生成。
+    if(applied&&prepared.scope?.kind==='report'&&job.payload.trigger==='scheduled') {
+      const saved=await one('SELECT payload FROM jobs WHERE id=$1',[job.id],db);
+      const reportId=saved?.payload?.result_ids?.[0];
+      if(reportId) await transaction(cx=>autoPublishScheduled(cx,reportId)).catch(error=>{
+        console.error('Daily auto publish failed',error.code||error.name);
+        return false;
+      });
+    }
     return {state:applied?'done':'skipped',...(applied?{}:{error:'DAILY_SOURCE_CHANGED',telemetry})};
   } catch(error) {
     return {state:'failed',error:String(error.code||error.name).slice(0,80),telemetry:error.modelRun};

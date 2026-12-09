@@ -132,6 +132,11 @@ textarea{resize:vertical;width:100%}
 .notice-ok{background:#eefaf3;color:#1b6b46;border:1px solid #c3e7d5;padding:9px 11px;border-radius:8px;margin:0 0 9px;font-size:.88rem}
 .field-error{display:block;color:#9a2535;font-size:.8rem;margin-top:4px}
 /* 群组成员：勾选列表放在固定高度的小框里滚动，成员再多也不会把弹窗/页面撑高 */
+/* 自动发布开关：勾选状态用实心胶囊表示，跟表格里的筛选控件同高 */
+.auto-publish{display:inline-flex;align-items:center;gap:6px;padding:6px 10px;border:1px solid var(--stroke);
+  border-radius:8px;background:#fff;font-size:.86rem;color:#49405f;cursor:pointer;user-select:none}
+.auto-publish input{margin:0;accent-color:var(--accent)}
+.auto-publish.on{background:#eefaf3;border-color:#c3e7d5;color:#1b6b46;font-weight:640}
 .member-field{display:grid;gap:6px;font-size:.9rem;margin:0 0 13px}
 .member-field>b{font-weight:640}
 .member-field-head{display:flex;align-items:center;justify-content:space-between;gap:8px}

@@ -56,6 +56,45 @@ async function sourcesValid(cx,actor,row,lock=false) {
 }
 export const reportGroups=publicationGroups;
 
+// 每个人自己的日报偏好：默认只生成草稿，开启后才在定时整理完成后直接发布。
+export async function reportPreference(cx,actor) {
+  const row=await one('SELECT auto_publish,publish_group_id FROM member_report_preferences WHERE member_id=$1',[actor.id],cx);
+  return {auto_publish:Boolean(row?.auto_publish),publish_group_id:row?.publish_group_id??null};
+}
+
+export async function setReportPreference(cx,actor,params) {
+  ensure(actor.role!=='viewer','FORBIDDEN','查看者不生成日报',403);
+  const autoPublish=Boolean(params.auto_publish);
+  let groupId=params.publish_group_id??null;
+  if(autoPublish) {
+    ensure(groupId,'REPORT_GROUP_REQUIRED','请选择自动发布到的群组',400);
+    await reportGroup(cx,actor,groupId);
+  } else {
+    groupId=groupId??null;
+  }
+  const row=await one(`INSERT INTO member_report_preferences(member_id,auto_publish,publish_group_id,updated_at)
+    VALUES($1,$2,$3,now()) ON CONFLICT(member_id) DO UPDATE SET auto_publish=EXCLUDED.auto_publish,
+    publish_group_id=EXCLUDED.publish_group_id,updated_at=now() RETURNING auto_publish,publish_group_id`,
+    [actor.id,autoPublish,groupId],cx);
+  return {auto_publish:row.auto_publish,publish_group_id:row.publish_group_id??null};
+}
+
+// 定时整理生成的草稿：作者开了自动发布就直接发布到其选定的群组；失败只跳过，不影响生成结果。
+export async function autoPublishScheduled(cx,reportId) {
+  const row=await one('SELECT *,day::text AS day FROM reports WHERE id=$1 FOR UPDATE',[reportId],cx);
+  if(!row||row.state!=='draft') return false;
+  const preference=await reportPreference(cx,{id:row.member_id});
+  if(!preference.auto_publish||!preference.publish_group_id) return false;
+  const author=await one('SELECT id,name,role FROM members WHERE id=$1 AND active AND deleted_at IS NULL',[row.member_id],cx);
+  if(!author||author.role==='viewer') return false;
+  const actor={...author,source:'web'};
+  if(!await sourcesValid(cx,actor,row,true)) return false;
+  const snapshot=await groupSnapshot(cx,actor,row,preference.publish_group_id);
+  await cx.query("UPDATE reports SET state='published',published_group_id=$2,group_snapshot=$3,draft_group_id=NULL WHERE id=$1 AND state='draft'",
+    [row.id,preference.publish_group_id,snapshot?json(snapshot):null]);
+  return true;
+}
+
 async function reportGroup(cx,actor,groupId) {
   const group=(await reportGroups(cx,actor)).find(item=>item.id===groupId);
   ensure(group,'REPORT_GROUP_REQUIRED','请选择你所在的群组或部门全员',400);

@@ -138,7 +138,8 @@ export const tools = {
     read: true, schema: object({
       query: text(120,0).optional(),
       filters: object({ project_id: optionalId, status: taskStatus.nullish().transform(value=>value??undefined), mine: z.boolean().optional(),
-        claimable:z.boolean().optional().describe('只返回当前账号有权限领取的待领任务，包括未指派的任务。') }).optional(),
+        claimable:z.boolean().optional().describe('只返回当前账号有权限领取的待领任务，包括未指派的任务。'),
+        assignee:z.string().regex(/^(none|[a-z][a-z0-9-]{0,31})$/).optional().describe('按负责人账号筛选；传 none 表示只看未指派任务。') }).optional(),
       cursor: z.string().regex(/^\d{1,16}$/).nullish().transform(value=>value&&Number(value)>0?value:undefined),
       limit: z.number().int().min(1).max(50).default(20),
     }),
