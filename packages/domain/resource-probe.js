@@ -38,29 +38,42 @@ export function parseNpuSmi(text) {
     }
     if (!/^\d+$/.test(head[0] ?? '')) continue;
     if (/^[0-9A-Fa-f]{4}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-9A-Fa-f]$/.test(cells[1] || '')) {
-      // 芯片行：算力核占用、显存与 HBM 用量。
+      // 芯片行：算力核占用、显存与 HBM 用量。第一列是「Chip Phy-ID」两列——910C 一卡双 die，
+      // Phy-ID 就是 0-15 的逻辑卡号；单 die 机型只有 Chip 一列，逻辑卡号沿用所属 NPU 编号。
       const numbers = (cells[2] || '').match(/\d+(?:\.\d+)?/g)?.map(Number) ?? [];
       const [aicore, memUsed, memTotal, hbmUsed, hbmTotal] = numbers;
-      // 芯片行的第一列是芯片序号，归属最近一个设备行；多芯片型号据此累加到同一张卡。
       if (!current) continue;
-      current.chips.push({ bus: cells[1], aicore: aicore ?? 0, mem_used_mb: memUsed ?? 0, mem_total_mb: memTotal ?? 0,
-        hbm_used_mb: hbmUsed ?? 0, hbm_total_mb: hbmTotal ?? 0 });
+      const [chip, die] = head.length > 1 ? [head[0], head[1]] : [head[0], current.npu];
+      current.chips.push({ chip, die, bus: cells[1], aicore: aicore ?? 0, mem_used_mb: memUsed ?? 0,
+        mem_total_mb: memTotal ?? 0, hbm_used_mb: hbmUsed ?? 0, hbm_total_mb: hbmTotal ?? 0 });
       continue;
     }
-    // 设备行：编号、型号、健康状态。
-    current = { npu: head[0], name: head[1] || '', health: cells[1] || 'unknown', chips: [] };
-    devices.set(head[0], current);
+    // 设备行：编号、型号、健康状态。多 die 机型每颗 die 都会重打一次设备表头，
+    // 表头里的 Health 是 "-"，按 NPU 编号合并，保留第一行的真实健康值。
+    const npu = head[0];
+    const health = cells[1] || 'unknown';
+    const device = devices.get(npu);
+    if (device) {
+      if (health !== '-' && (device.health === '-' || !device.health)) device.health = health;
+      current = device;
+    } else {
+      current = { npu, name: head[1] || '', health, chips: [] };
+      devices.set(npu, current);
+    }
   }
-  return {
-    cards: [...devices.values()].map(device => {
-      const aicore = Math.max(0, ...device.chips.map(chip => chip.aicore || 0));
-      return { card: device.npu, name: device.name, health: device.health, aicore,
-        hbm_used_mb: device.chips.reduce((sum, chip) => sum + (chip.hbm_used_mb || 0), 0),
-        hbm_total_mb: device.chips.reduce((sum, chip) => sum + (chip.hbm_total_mb || 0), 0),
-        chips: device.chips.length };
-    }),
-    processes,
-  };
+  const cards = [];
+  for (const device of devices.values()) {
+    // 一颗 die 一条卡记录：逻辑卡号取 Phy-ID，芯片的显存与算力占用各自独立。
+    for (const chip of device.chips) {
+      cards.push({ card: chip.die, npu: device.npu, chip: chip.chip, name: device.name, health: device.health,
+        aicore: chip.aicore || 0, hbm_used_mb: chip.hbm_used_mb || 0, hbm_total_mb: chip.hbm_total_mb || 0, chips: 1 });
+    }
+    if (!device.chips.length) {
+      cards.push({ card: device.npu, npu: device.npu, chip: null, name: device.name, health: device.health,
+        aicore: 0, hbm_used_mb: 0, hbm_total_mb: 0, chips: 0 });
+    }
+  }
+  return { cards, processes };
 }
 
 // 登记的卡号既可能是单个号码，也可能是区间（现场就是 "0-7" 这种写法）。
@@ -91,7 +104,9 @@ export function classifyCard(card, processes = []) {
 
 export function summarizeCards(cards, processes = []) {
   return (cards ?? []).map(card => {
-    const owned = processes.filter(process => process.npu === card.card);
+    // 进程行给的是「NPU 芯片」两个编号，按 die 归属；单 die 机型只看 NPU。
+    const owned = processes.filter(process => String(process.npu) === String(card.npu ?? card.card)
+      && (card.chip === null || card.chip === undefined || String(process.chip) === String(card.chip)));
     return { card: card.card, state: classifyCard(card, owned), health: card.health,
       aicore: Math.round(card.aicore || 0), hbm_used_mb: card.hbm_used_mb || 0, hbm_total_mb: card.hbm_total_mb || 0,
       processes: owned.map(process => ({ pid: process.pid, name: process.name, memory_mb: process.memory_mb })) };

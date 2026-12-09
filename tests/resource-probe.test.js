@@ -51,3 +51,48 @@ test('无法解析的输出不抛异常，交由上层记为采集异常', () =>
   assert.deepEqual(parseNpuSmi('command not found'), { cards: [], processes: [] });
   assert.deepEqual(parseNpuSmi(''), { cards: [], processes: [] });
 });
+
+// 现场采集的真实输出（BAAI-103，昇腾 910C，一卡双 die：设备表头按 die 重复，第二行 Health 为 "-"，
+// 芯片行第一列是「Chip Phy-ID」，Phy-ID 才是 0-15 的逻辑卡号）。
+const DUAL_DIE = `+------------------------------------------------------------------------------------------------+
+| npu-smi 25.5.0                   Version: 25.5.0                                               |
++---------------------------+---------------+----------------------------------------------------+
+| NPU   Name                | Health        | Power(W)    Temp(C)           Hugepages-Usage(page)|
+| Chip  Phy-ID              | Bus-Id        | AICore(%)   Memory-Usage(MB)  HBM-Usage(MB)        |
++===========================+===============+====================================================+
+| 0     Ascend910           | OK            | 167.4       41                0    / 0             |
+| 0     0                   | 0000:9D:00.0  | 0           0    / 0          3175 / 65536         |
++------------------------------------------------------------------------------------------------+
+| 0     Ascend910           | -             | -           41                0    / 0             |
+| 1     1                   | 0000:9F:00.0  | 0           0    / 0          2896 / 65536         |
++===========================+===============+====================================================+
+| 1     Ascend910           | OK            | 163.1       40                0    / 0             |
+| 0     2                   | 0000:99:00.0  | 0           0    / 0          3183 / 65536         |
++------------------------------------------------------------------------------------------------+
+| 1     Ascend910           | -             | -           41                0    / 0             |
+| 1     3                   | 0000:9B:00.0  | 64          0    / 0          2885 / 65536         |
++===========================+===============+====================================================+
+| NPU     Chip              | Process id    | Process name       | Process memory(MB)    |
++===========================+===============+====================================================+
+| 0       1                 | 4711          | VLLMWorker_TP      | 2048                  |
++===========================+===============+====================================================+
+`;
+
+test('一卡双 die 的 910C 按 Phy-ID 拆成逻辑卡，健康值沿用设备表头', () => {
+  const parsed = parseNpuSmi(DUAL_DIE);
+  assert.deepEqual(parsed.cards.map(card => card.card), ['0', '1', '2', '3']);
+  assert.deepEqual(parsed.cards.map(card => card.npu), ['0', '0', '1', '1']);
+  assert.deepEqual(parsed.cards.map(card => card.chip), ['0', '1', '0', '1']);
+  assert.equal(parsed.cards.every(card => card.health === 'OK'), true);
+  assert.deepEqual(parsed.cards.map(card => card.hbm_used_mb), [3175, 2896, 3183, 2885]);
+  assert.equal(parsed.cards.every(card => card.hbm_total_mb === 65536), true);
+});
+
+test('die 级状态按各自 AICore 判定，进程按 NPU 芯片归属到对应 die', () => {
+  const parsed = parseNpuSmi(DUAL_DIE);
+  const cards = summarizeCards(parsed.cards, parsed.processes);
+  assert.deepEqual(cards.map(card => card.state), ['idle', 'allocated', 'idle', 'computing']);
+  assert.equal(cards[1].processes.length, 1);
+  assert.equal(cards[1].processes[0].pid, '4711');
+  assert.equal(cards[2].processes.length, 0);
+});
