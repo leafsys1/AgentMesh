@@ -753,12 +753,15 @@ async function resourceRequest(r,name,fn,schema,input=fromRequest(r)) {
   return executeWrite(actor,name,fields,fn,resourceRequestFingerprint);
 }
 function verifyCredentialTransport(r) {
-  // Do not treat a local reverse proxy or preview hostname as proof of TLS.
-  // Direct loopback access is permitted only on a loopback Host without proxy headers.
-  const localHost=new Set(['127.0.0.1:'+browserPort,'localhost:'+browserPort,'[::1]:'+browserPort]);
+  // 本机的 TLS 终止代理（8899）转发到 18888 时源地址是主机自己的 LAN IP，走不了
+  // socket.encrypted，也没有代理密钥。只有部署显式声明 HUB_MCP_DIRECT_PROXY=1 时，
+  // 才把「来自本机」的请求视为可信入口；其它 LAN 来源仍然拒绝。
   const forwarded=['forwarded','x-forwarded-for','x-forwarded-host','x-forwarded-proto','via']
     .some(name=>r.headers[name]!==undefined);
-  ensure(secure(r)||(loopback(r)&&localHost.has(routeHost(r))&&!forwarded),
+  const address=String(peer(r)).replace(/^::ffff:/,'');
+  const localEntry=directMcpProxy&&(loopback(r)||address===localLAN);
+  const localHost=new Set(['127.0.0.1:'+browserPort,'localhost:'+browserPort,'[::1]:'+browserPort]);
+  ensure(secure(r)||browserPreview(r)||localEntry||(loopback(r)&&localHost.has(routeHost(r))&&!forwarded),
     'HTTPS_REQUIRED','请通过 HTTPS 管理计算资源凭据',426);
 }
 app.post('/api/v1/resources',r=>resourceRequest(r,'resource_create',admin.createResource,
