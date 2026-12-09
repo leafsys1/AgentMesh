@@ -24,6 +24,8 @@ import { artifactDirectory, artifactPreview, download, storeUpload } from '../..
 import { myTaskStatusCounts, reviewSubmission, templates } from '../../packages/domain/tasks.js';
 import * as admin from '../../packages/domain/admin.js';
 import {resourceRequestFingerprint} from '../../packages/domain/resource-passwords.js';
+import {scheduleResourceProbes} from '../../packages/domain/resource-probe.js';
+import {overview} from '../../packages/domain/overview.js';
 import * as knowledge from '../../packages/domain/knowledge.js';
 import * as folders from '../../packages/domain/knowledge-folders.js';
 import {attachment,createKnowledgeAttachment,readKnowledgeUpload} from '../../packages/domain/knowledge-files.js';
@@ -671,17 +673,29 @@ app.post('/api/v1/reports/:id/:action',r=>operation(r,'report_update',reports.re
   shape({...req,report_id:id,action:z.enum(['edit','publish','delete']),body:text(64000,0).optional(),expected_body:text(64000,0).optional(),confirm:z.boolean().optional(),group_id:id.optional()})
     .refine(v=>v.action!=='edit'||typeof v.body==='string'),{...r.body,report_id:pathId(r),action:r.params.action}));
 app.get('/api/v1/resources',async r=>admin.reservations(db,await browser(r)));
+app.get('/api/v1/overview',async r=>overview(db,await browser(r)));
+// 管理员可手动催一次采集，用于首次登记后立即看到卡状态。
+app.post('/api/v1/resources/probe',async r=>{
+  const actor=await browser(r); orgAdmin(actor);
+  await transaction(cx=>scheduleResourceProbes(cx));
+  return {queued:true};
+});
 app.get('/api/v1/reservations',async r=>admin.reservationHistory(db,await browser(r),
   shape({before:id.optional()}).parse(r.query).before));
+// 登录地址既可能是 IP，也可能是堡垒机域名，所以不按 ipv4/ipv6 校验。
+const endpoint=z.string().trim().min(1).max(255).regex(/^[A-Za-z0-9._:\-]+$/,'地址只允许字母、数字、点、横线和冒号');
 const resourceFields={label:text(120),node:text(160),cards:z.array(text(24)).min(1).max(64),tags:z.array(text(32)).max(20).default([]),
-  ip_address:z.union([z.ipv4(),z.ipv6()]).nullable().optional(),account_name:text(128).nullable().optional(),
+  ip_address:endpoint.nullable().optional(),port:z.number().int().min(1).max(65535).optional(),
+  account_name:text(128).nullable().optional(),jump_host:endpoint.nullable().optional(),
+  jump_port:z.number().int().min(1).max(65535).nullable().optional(),jump_account:text(128).nullable().optional(),
   customer:text(160).nullable().optional(),lease_expires_at:z.iso.datetime({offset:true}).nullable().optional(),
-  notes:text(2000).nullable().optional(),password:z.string().min(1).max(1024).nullable().optional()};
+  notes:text(2000).nullable().optional(),password:z.string().min(1).max(1024).nullable().optional(),
+  jump_password:z.string().min(1).max(1024).nullable().optional()};
 async function resourceRequest(r,name,fn,schema,input=fromRequest(r)) {
   const actor=await browser(r);
   orgAdmin(actor);
   const fields=schema.parse(input);
-  if(typeof fields.password==='string')verifyCredentialTransport(r);
+  if(typeof fields.password==='string'||typeof fields.jump_password==='string')verifyCredentialTransport(r);
   return executeWrite(actor,name,fields,fn,resourceRequestFingerprint);
 }
 function verifyCredentialTransport(r) {

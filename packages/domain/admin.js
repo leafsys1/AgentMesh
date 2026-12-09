@@ -4,7 +4,8 @@ import { credentialFree,mayWrite,project,projectRoles,taskAccess,visibleTask } f
 import { ensure,forbid,hidden } from './errors.js';
 import { event,notify } from './journal.js';
 import { canManageTask,expectVersion,reopenReview } from './tasks.js';
-import {readResourcePassword,saveResourcePassword} from './resource-passwords.js';
+import {readJumpPassword,readResourcePassword,saveJumpPassword,saveResourcePassword} from './resource-passwords.js';
+import {resourceHealthRows} from './resource-probe.js';
 
 export async function directory(cx,actor) {
   const list=await many('SELECT id,name,role,active FROM members WHERE active ORDER BY name,id LIMIT 200',[],cx);
@@ -138,21 +139,28 @@ export async function answer(cx,actor,params) {
 }
 
 const resourceSummary=`id,label,node,cards,tags,verification,checked_at,version,customer,lease_expires_at,notes,
+  port,jump_host,jump_port,jump_account,health_state,health_message,health_checked_at,
   CASE WHEN lease_expires_at<=now() THEN 'reclaimed' ELSE 'available' END AS lease_status`;
-const resourceMetadata=(params,previous={})=>['ip_address','account_name','customer','lease_expires_at','notes'].map(name=>
-  credentialFree(params[name]===undefined?previous[name]??null:params[name]));
+const resourceMetadata=(params,previous={})=>{
+  const pick=name=>credentialFree(params[name]===undefined?previous[name]??null:params[name]);
+  return [pick('ip_address'),pick('port')??22,pick('account_name'),pick('jump_host'),pick('jump_port'),
+    pick('jump_account'),pick('customer'),pick('lease_expires_at'),pick('notes')];
+};
 
 export async function createResource(cx,actor,params) {
   orgAdmin(actor);
   ensure(params.cards.length===new Set(params.cards).size,'INVALID_INPUT','卡号不可重复',400);
   params.cards.forEach(credentialFree);
   params.tags.forEach(credentialFree);
-  const row=await one(`INSERT INTO resources(label,node,cards,tags,verification,checked_at,ip_address,account_name,customer,lease_expires_at,notes)
-    VALUES($1,$2,$3,$4,CASE WHEN $5 THEN 'verified' ELSE 'unknown' END,CASE WHEN $5 THEN now() END,$6,$7,$8,$9,$10)
+  const row=await one(`INSERT INTO resources(label,node,cards,tags,verification,checked_at,ip_address,port,account_name,
+      jump_host,jump_port,jump_account,customer,lease_expires_at,notes)
+    VALUES($1,$2,$3,$4,CASE WHEN $5 THEN 'verified' ELSE 'unknown' END,CASE WHEN $5 THEN now() END,
+      $6,$7,$8,$9,$10,$11,$12,$13,$14)
     ON CONFLICT DO NOTHING RETURNING ${resourceSummary}`,
   [credentialFree(params.label),credentialFree(params.node),params.cards,params.tags,params.verified===true,...resourceMetadata(params)],cx);
   ensure(row,'RESOURCE_EXISTS','资源名称已存在');
   await saveResourcePassword(cx,row.id,params.password);
+  await saveJumpPassword(cx,row.id,params.jump_password);
   return {data:{resource:row}};
 }
 export async function editResource(cx,actor,params) {
@@ -168,10 +176,12 @@ export async function editResource(cx,actor,params) {
   params.tags.forEach(credentialFree);
   const row=await one(`UPDATE resources SET label=$2,node=$3,cards=$4,tags=$5,verification=$6,
     checked_at=CASE WHEN $6='verified' THEN now() ELSE NULL END,version=version+1,
-    ip_address=$7,account_name=$8,customer=$9,lease_expires_at=$10,notes=$11 WHERE id=$1 RETURNING ${resourceSummary}`,
+    ip_address=$7,port=$8,account_name=$9,jump_host=$10,jump_port=$11,jump_account=$12,
+    customer=$13,lease_expires_at=$14,notes=$15 WHERE id=$1 RETURNING ${resourceSummary}`,
   [current.id,credentialFree(params.label),credentialFree(params.node),params.cards,params.tags,params.verified?'verified':'unknown',
     ...resourceMetadata(params,current)],cx);
   await saveResourcePassword(cx,current.id,params.password);
+  await saveJumpPassword(cx,current.id,params.jump_password);
   return {data:{resource:row}};
 }
 
@@ -186,8 +196,12 @@ export async function resourceCredentials(cx,actor,id) {
 
 export async function reservations(cx,actor) {
   const adminFields=actor.source==='web'&&['admin','owner'].includes(actor.role)?
-    ',host(ip_address) AS ip_address,account_name,EXISTS(SELECT 1 FROM resource_passwords p WHERE p.resource_id=r.id) AS has_password':'';
-  return {resources:await many(`SELECT ${resourceSummary}${adminFields} FROM resources r ORDER BY label`,[],cx),
+    ',ip_address,account_name,EXISTS(SELECT 1 FROM resource_passwords p WHERE p.resource_id=r.id) AS has_password,'+
+    'EXISTS(SELECT 1 FROM resource_jump_passwords p WHERE p.resource_id=r.id) AS has_jump_password':'';
+  const resources=await many(`SELECT ${resourceSummary}${adminFields} FROM resources r ORDER BY label`,[],cx);
+  const cards=await resourceHealthRows(cx,actor.source==='web'?resources:[]);
+  return {resources:resources.map(resource=>({...resource,cards_status:cards.filter(card=>card.resource_id===resource.id)
+      .map(({resource_id,...card})=>card)})),
     reservations:await reservationRows(cx,actor,actor.source==='web'?'current':'mcp'),
     observations:await many(`SELECT * FROM (
       SELECT DISTINCT ON(t.id) c.id,c.created_at,c.body->'execution_context'->>'target' AS node,

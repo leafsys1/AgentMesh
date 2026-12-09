@@ -64,7 +64,7 @@ async function uploadResult(id:string,file:ResultFile,content:File){
   }
 }
 
-function CreateResult({me,close}:{me:Identity;close:()=>void}){
+export function CreateResult({me,close}:{me:Identity;close:()=>void}){
   const [kind,setKind]=useState<SourceKind>('task'),[files,setFiles]=useState<File[]>([]);
   const [fileKey,setFileKey]=useState(''),[term,setTerm]=useState(''),[choice,setChoice]=useState('');
   const tasks=useData<{items:{id:string;number:string;title:string}[]}>('/tasks?limit=40&q='+encodeURIComponent(term),kind==='task');

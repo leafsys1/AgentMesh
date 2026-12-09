@@ -475,6 +475,76 @@ function reservationWindow(row:Row){
   return chineseDate(row.start_at,true)+' 至 '+chineseDate(row.end_at,true);
 }
 
+const cardStateLabel:Record<string,string>={idle:'空闲',allocated:'占用未计算',computing:'计算中',unhealthy:'健康异常',unknown:'采集异常'};
+const cardStateOrder=['computing','allocated','unhealthy','idle','unknown'];
+
+function CardStateStrip({resource}:{resource:Row}){
+  const cards:Row[]=resource.cards_status??[];
+  if(!cards.length)return <p className="muted resource-health">卡状态待采集{resource.health_message?' · '+resource.health_message:''}</p>;
+  return <>
+    <div className="resource-cards" aria-label={resource.label+' 每张卡的状态'}>
+      {cards.slice().sort((a,b)=>(cardStateOrder.indexOf(a.state)-cardStateOrder.indexOf(b.state))||Number(a.card)-Number(b.card))
+        .map(card=><span key={card.card} className={'card-pill '+card.state}
+          title={[cardStateLabel[card.state]||card.state,card.aicore!=null&&('AICore '+card.aicore+'%'),
+            card.hbm_total_mb?('HBM '+Math.round(card.hbm_used_mb/1024)+'/'+Math.round(card.hbm_total_mb/1024)+' GiB'):'',
+            card.processes?.length?card.processes.map((process:Row)=>process.name).join('、'):'',card.message||''].filter(Boolean).join(' · ')}>
+          <i className="dot"/>{card.card} 号 · {cardStateLabel[card.state]||card.state}
+        </span>)}
+    </div>
+    <p className="muted resource-health">{resource.health_checked_at?'采集于 '+chineseDate(resource.health_checked_at,true):'尚未采集'}
+      {resource.health_message?' · '+resource.health_message:''} · 每 5 分钟采集</p>
+  </>;
+}
+
+function ResourceForm({row,kind,close,onSave}:{row?:Row;kind:string;close:()=>void;
+  onSave:(values:Row,key:string)=>Promise<unknown>}){
+  const [jump,setJump]=useState(Boolean(row?.jump_host));
+  return <ActionForm title={kind==='edit'?'编辑计算资源':'登记计算资源'} close={close} wide action={(v,key)=>{
+    const password=val(v,'password'),clear=val(v,'clear_password')==='on',lease=val(v,'lease_expires_at');
+    const jumpPassword=val(v,'jump_password');
+    if(clear&&password)throw new Error('请在清除密码和设置新密码之间选择一项。');
+    return onSave({
+      label:val(v,'label'),node:val(v,'node'),cards:parts(val(v,'cards')),tags:parts(val(v,'tags')),verified:val(v,'verified')==='on',
+      ip_address:val(v,'ip_address').trim()||null,port:Number(val(v,'port'))||22,
+      account_name:val(v,'account_name').trim()||null,
+      jump_host:jump?val(v,'jump_host').trim()||null:null,
+      jump_port:jump?Number(val(v,'jump_port'))||22:null,
+      jump_account:jump?val(v,'jump_account').trim()||null:null,
+      customer:val(v,'customer').trim()||null,notes:val(v,'notes').trim()||null,
+      lease_expires_at:lease?new Date(lease).toISOString():null,
+      password:clear?null:password||undefined,
+      jump_password:jump?(jumpPassword||undefined):null,
+    },key);
+  }}>
+    <div className="form-grid">
+      <Field label="资源名称"><input name="label" required maxLength={120} defaultValue={row?.label||row?.node||''}/></Field>
+      <Field label="节点标识"><input name="node" required maxLength={160} defaultValue={row?.node||''}/></Field>
+      <Field label="地址（IP 或域名）" hint="堡垒机可以填域名，例如 bastion.aiops.baai.ac.cn。"><input name="ip_address" maxLength={255} spellCheck={false} defaultValue={row?.ip_address||''}/></Field>
+      <Field label="SSH 端口"><input name="port" type="number" min={1} max={65535} defaultValue={row?.port??22}/></Field>
+      <Field label="账户"><input name="account_name" autoComplete="off" maxLength={128} defaultValue={row?.account_name||''}/></Field>
+      <Field label="密码" hint={row?.has_password?'留空保留原密码，仅管理员可查看。':'仅管理员可查看。'}>
+        <input name="password" type="password" autoComplete="new-password" maxLength={1024}/></Field>
+      <Field label="归属客户"><input name="customer" maxLength={160} defaultValue={row?.customer||''}/></Field>
+      <Field label="租赁到期时间（本机时区）"><input name="lease_expires_at" type="datetime-local" step="1" defaultValue={localLeaseTime(row?.lease_expires_at)}/></Field>
+      <Field label="卡号（逗号分隔）"><input name="cards" required defaultValue={row?.cards?.join(',')||''}/></Field>
+    </div>
+    <label className="checkline"><input type="checkbox" checked={jump} onChange={event=>setJump(event.target.checked)}/>
+      经由跳板机登录（堡垒机 → 算力服务器，两跳）</label>
+    {jump&&<div className="form-grid jump-grid">
+      <Field label="跳板机地址" hint="第一跳。地址和端口相同的多台设备用不同账户区分时，可以重复登记。">
+        <input name="jump_host" maxLength={45} spellCheck={false} defaultValue={row?.jump_host||''} required={jump}/></Field>
+      <Field label="跳板机端口"><input name="jump_port" type="number" min={1} max={65535} defaultValue={row?.jump_port??22}/></Field>
+      <Field label="跳板机账户"><input name="jump_account" autoComplete="off" maxLength={128} defaultValue={row?.jump_account||''} required={jump}/></Field>
+      <Field label="跳板机密码" hint={row?.has_jump_password?'留空保留原密码。':'仅管理员可查看。'}>
+        <input name="jump_password" type="password" autoComplete="new-password" maxLength={1024}/></Field>
+    </div>}
+    {row?.has_password&&<label className="checkline"><input type="checkbox" name="clear_password"/>清除已保存的目标机密码</label>}
+    <Field label="标签（逗号分隔）"><input name="tags" defaultValue={row?.tags?.join(',')||''}/></Field>
+    <Field label="备注"><textarea name="notes" rows={3} maxLength={2000} defaultValue={row?.notes||''}/></Field>
+    <label className="checkline"><input type="checkbox" name="verified" defaultChecked={row?.verification==='verified'}/>已人工核对节点和卡号</label>
+  </ActionForm>;
+}
+
 export function ResourcesPage({me}:{me:Identity}){
   const data=useData('/resources',true,15000),tasks=useData<{items:Row[]}>('/tasks?limit=50');
   const [modal,setModal]=useState<{kind:string;row?:Row}|null>(null);
@@ -491,8 +561,13 @@ export function ResourcesPage({me}:{me:Identity}){
   }
   return <><ReadingHeader controls={<div className="resource-tabs"><ReadingTabs label="计算资源视图"
     tabs={ [['nodes','节点与卡'],['reservations','预约记录'],['observations','任务上报线索']] } value={view} onChange={setView}/></div>}
-    actions={canManage&&<button className="button primary" onClick={()=>setModal({kind:'create'})}>登记资源</button>}/>
+    actions={canManage&&<div className="row-actions">
+      <button className="button small" onClick={async()=>{await api('/resources/probe','POST',{});}}>立即采集</button>
+      <button className="button primary" onClick={()=>setModal({kind:'create'})}>登记资源</button></div>}/>
     <ErrorMessage error={data.error}/>
+    <p className="resource-legend">卡状态：{[['computing','计算中'],['allocated','占用未计算'],['idle','空闲'],['unhealthy','健康异常'],['unknown','采集异常']]
+      .map(([state,label])=><span key={state} className={'card-pill '+state}><i className="dot"/>{label}</span>)}
+      <small className="sub">每 5 分钟采集一次，本页每 15 秒自动刷新</small></p>
     <div className="reading-scroll" key={view}>{data.isPending?<Loading/>:view==='nodes'?(
       data.data?.resources.length?<div className="resource-grid">{data.data.resources.map((r:Row)=><article className="panel resource-card" key={r.id}>
         <div className="resource-card-title"><h3>{r.label}</h3>
@@ -502,9 +577,11 @@ export function ResourcesPage({me}:{me:Identity}){
         <p>{r.node} · 卡号 {r.cards.join('、')}</p><p className="muted">{r.tags.join(' · ')||'无标签'} {r.checked_at&&' · 核对于 '+chineseDate(r.checked_at,true)}</p>
         {(r.customer||r.lease_expires_at)&&<p className="muted">{[r.customer&&'归属客户 '+r.customer,
           r.lease_expires_at&&'租赁到期 '+chineseDate(r.lease_expires_at,true)].filter(Boolean).join(' · ')}</p>}
-        {canManage&&(r.ip_address||r.account_name)&&<p className="muted">{[r.ip_address&&'IP '+r.ip_address,
-          r.account_name&&'账户 '+r.account_name].filter(Boolean).join(' · ')}</p>}
+        {canManage&&(r.ip_address||r.account_name)&&<p className="muted">{[r.ip_address&&'地址 '+r.ip_address,
+          r.port&&r.port!==22&&'端口 '+r.port,r.account_name&&'账户 '+r.account_name,
+          r.jump_host&&'经跳板机 '+r.jump_host+(r.jump_port?':'+r.jump_port:'')].filter(Boolean).join(' · ')}</p>}
         {r.notes&&<p>{r.notes}</p>}
+        <CardStateStrip resource={r}/>
         {bookings.get(r.id)?.map(booking=><div className="resource-reservation" key={booking.id}>
           <strong>{booking.member_name}</strong> · 卡 {booking.cards.join('、')} · {reservationStatus(booking)}
           <small className="sub">有效期 {reservationWindow(booking)}</small>
@@ -540,32 +617,10 @@ export function ResourcesPage({me}:{me:Identity}){
       }):<Empty title="暂无资源线索" description="员工在授权检查点中填写目标机和卡位后，这里会显示可核对的线索。"/>}
     </Panel>}</div>
     {modal?.kind==='credentials'&&modal.row&&<ResourcePassword resource={modal.row} close={()=>setModal(null)}/>}
-    {(modal?.kind==='create'||modal?.kind==='edit')&&<ActionForm title={modal.kind==='edit'?'编辑计算资源':'登记计算资源'} close={()=>setModal(null)} wide
-      action={(v,key)=>{
-        const lease=val(v,'lease_expires_at'),password=val(v,'password'),clear=v.clear_password==='on';
-        if(clear&&password)throw new Error('请在清除密码和设置新密码之间选择一项。');
-        const fields={label:val(v,'label'),node:val(v,'node'),cards:parts(val(v,'cards')),tags:parts(val(v,'tags')),verified:v.verified==='on',
-          ip_address:val(v,'ip_address').trim()||null,account_name:val(v,'account_name').trim()||null,
-          customer:val(v,'customer').trim()||null,notes:val(v,'notes').trim()||null,
-          lease_expires_at:lease?new Date(lease).toISOString():null,password:clear?null:password||undefined};
-        return modal.kind==='edit'?write('/resources/'+modal.row?.id,{...fields,expected_version:modal.row?.version},'PATCH',key):write('/resources',fields,'POST',key);
-      }}>
-      <div className="form-grid">
-        <Field label="资源名称"><input name="label" required maxLength={120} defaultValue={modal.row?.label||modal.row?.node||''}/></Field>
-        <Field label="节点标识"><input name="node" required maxLength={160} defaultValue={modal.row?.node||''}/></Field>
-        <Field label="IP 地址"><input name="ip_address" maxLength={45} spellCheck={false} defaultValue={modal.row?.ip_address||''}/></Field>
-        <Field label="账户"><input name="account_name" autoComplete="off" maxLength={128} defaultValue={modal.row?.account_name||''}/></Field>
-        <Field label="密码" hint={modal.row?.has_password?'留空保留原密码，仅管理员可查看。':'仅管理员可查看。'}>
-          <input name="password" type="password" autoComplete="new-password" maxLength={1024}/></Field>
-        <Field label="归属客户"><input name="customer" maxLength={160} defaultValue={modal.row?.customer||''}/></Field>
-        <Field label="租赁到期时间（本机时区）"><input name="lease_expires_at" type="datetime-local" step="1" defaultValue={localLeaseTime(modal.row?.lease_expires_at)}/></Field>
-        <Field label="卡号（逗号分隔）"><input name="cards" required defaultValue={modal.row?.cards?.join(',')||''}/></Field>
-      </div>
-      {modal.row?.has_password&&<label className="checkline"><input type="checkbox" name="clear_password"/>清除已保存密码</label>}
-      <Field label="标签（逗号分隔）"><input name="tags" defaultValue={modal.row?.tags?.join(',')||''}/></Field>
-      <Field label="备注"><textarea name="notes" rows={3} maxLength={2000} defaultValue={modal.row?.notes||''}/></Field>
-      <label className="checkline"><input type="checkbox" name="verified" defaultChecked={modal.row?.verification==='verified'}/>已人工核对节点和卡号</label>
-    </ActionForm>}
+    {(modal?.kind==='create'||modal?.kind==='edit')&&<ResourceForm key={modal.row?.id||'create'} kind={modal.kind} row={modal.row}
+      close={()=>setModal(null)} onSave={(fields:Row,key:string)=>modal.kind==='edit'
+        ?write('/resources/'+modal.row?.id,{...fields,expected_version:modal.row?.version},'PATCH',key)
+        :write('/resources',fields,'POST',key)}/>}
     {modal?.kind==='reserve'&&<ActionForm title={'预约 '+modal.row?.label} close={()=>setModal(null)} action={(v,key)=>write('/reservations',{
       resource_id:modal.row?.id,task_id:val(v,'task_id'),cards:parts(val(v,'cards')),
       start_at:new Date(val(v,'start_at')).toISOString(),end_at:new Date(val(v,'end_at')).toISOString()},'POST',key)}>

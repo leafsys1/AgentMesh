@@ -1,0 +1,90 @@
+/* 总览：左侧整列计算资源占用，右上 PR/Issue，右下今日检查点与验收成果等分。 */
+.overview{display:flex;flex-direction:column;gap:10px;height:calc(100vh - 118px);min-height:520px}
+.overview-grid{display:grid;flex:1;min-height:0;gap:10px;
+  grid-template-columns:minmax(0,1fr) minmax(0,1.08fr);
+  grid-template-rows:minmax(0,1fr) minmax(0,1.02fr);
+  grid-template-areas:"resources feed" "resources side"}
+.area-feed{grid-area:feed}
+.area-resources{grid-area:resources}
+/* 右下角两块上下等分：今日检查点在上，验收成果在下 */
+.overview-side{grid-area:side;display:grid;grid-template-columns:minmax(0,1fr);
+  grid-template-rows:minmax(0,1fr) minmax(0,1fr);gap:10px;min-height:0}
+.overview-panel{display:flex;flex-direction:column;min-height:0;background:#fff;border:1px solid var(--stroke);
+  border-radius:11px;padding:10px 12px;box-shadow:var(--shadow);overflow:hidden}
+.overview-panel>h3{margin:0 0 6px;font-size:.9rem;display:flex;align-items:baseline;gap:8px;flex:0 0 auto}
+.overview-panel>h3 .sub{font-weight:400}
+.overview-scroll{flex:1;min-height:0;overflow:auto;padding-right:2px}
+.overview-note{margin:0 0 6px;font-size:.78rem}
+.overview-counts{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 8px}
+.overview-head-actions{display:flex;align-items:center;gap:6px;margin-left:auto}
+.overview-head-actions .button{padding:1px 8px;font-size:.74rem;line-height:1.5}
+.one-line{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+/* 仓库动态 */
+.feed-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:7px}
+.feed-item{border-bottom:1px solid #f0edf7;padding-bottom:6px}
+.feed-item:last-child{border-bottom:0;padding-bottom:0}
+.feed-head{display:flex;align-items:baseline;gap:6px;min-width:0}
+.feed-kind{flex:0 0 auto;font-size:.7rem;font-weight:700;border-radius:4px;padding:1px 5px;background:#eef0f3;color:#5c5766}
+.feed-kind.pull{background:#e6f2fa;color:#205c79}
+.feed-title{flex:1 1 auto;color:#2e2944;font-weight:600;font-size:.85rem;text-decoration:none}
+.feed-title:hover{color:var(--accent-ink,#6557d2);text-decoration:underline}
+.feed-repo{flex:0 0 auto;font-size:.72rem;white-space:nowrap}
+.feed-comment{margin:2px 0 0;font-size:.77rem;display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:6px;align-items:baseline}
+.feed-comment span{color:#4a4560}
+.feed-comment time{white-space:nowrap;font-size:.72rem;color:var(--muted)}
+
+/* 计算资源 */
+.resource-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:9px}
+.resource-line{display:flex;flex-direction:column;gap:4px;border-bottom:1px solid #f0edf7;padding-bottom:7px}
+.resource-line:last-child{border-bottom:0;padding-bottom:0}
+.resource-line-head{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;font-size:.85rem}
+.resource-cards{display:flex;flex-wrap:wrap;gap:5px}
+/* 左侧整列很高：资源块按可用高度均分，把底部空间铺满，不留大片空白 */
+.panel-resources .overview-scroll{display:flex;flex-direction:column}
+.panel-resources .resource-list{flex:1;display:grid;grid-auto-rows:minmax(70px,1fr);gap:8px}
+.panel-resources .resource-line{justify-content:center;padding:10px 12px;border:1px solid #efecf7;
+  border-radius:10px;background:#fcfbff}
+/* 卡片按格铺开，卡多时自动换行，把整块高度用满 */
+.panel-resources .resource-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:6px}
+.panel-resources .card-pill{justify-content:center;min-width:0}
+.card-pill-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.resource-empty{margin:0;flex:1;display:grid;place-items:center;border:1px dashed #e4dff3;border-radius:9px;
+  background:#fbfaff;color:#9a92ad;font-size:.78rem}
+
+/* 每条固定两行：标题行 + 摘要行（各一行，超长省略）；更多内容由悬停浮层显示，不在原地展开 */
+.overview-side .overview-scroll{display:flex;flex-direction:column}
+.mini-list{list-style:none;margin:0;padding:0;flex:1;min-height:0;display:grid;
+  grid-auto-rows:minmax(40px,1fr);gap:2px;align-content:stretch}
+.mini-card{display:flex;flex-direction:column;justify-content:center;gap:2px;min-height:0;overflow:hidden;padding:4px 7px;
+  border-radius:7px;border-bottom:1px solid #f4f1f9;cursor:pointer}
+.mini-card:hover{background:#f6f4fd;border-bottom-color:transparent}
+.mini-card:last-child{border-bottom:0}
+.mini-line{display:grid;grid-template-columns:auto auto minmax(0,1fr) auto auto;gap:7px;
+  align-items:baseline;font-size:.8rem;min-width:0}
+.mini-line.result{grid-template-columns:minmax(0,1fr) auto auto}
+.mini-name{color:#2e2944;font-weight:640;white-space:nowrap}
+.mini-task{color:#6a6280;white-space:nowrap;font-variant-numeric:tabular-nums}
+.mini-title{color:#2e2944;font-weight:600;min-width:0}
+.mini-time{color:var(--muted);white-space:nowrap;font-size:.73rem}
+.mini-count{min-width:18px;text-align:right;font-weight:700;font-variant-numeric:tabular-nums}
+.mini-summary{margin:0;color:#5f5872;font-size:.76rem;line-height:1.45;
+  display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:1;overflow:hidden}
+.mini-line .badge{font-size:.7rem;line-height:1.55;padding:0 5px;white-space:nowrap}
+.mini-empty{padding:4px 0}
+/* 悬停详情浮层：跟随鼠标，浮在内容之上，不占列表空间，指针穿透避免闪烁 */
+.hover-tip{position:fixed;z-index:80;width:322px;max-height:42vh;overflow:hidden;padding:9px 11px;
+  border-radius:10px;background:#fff;border:1px solid #e4dff3;box-shadow:0 12px 28px rgba(46,41,68,.18);
+  pointer-events:none;font-size:.78rem;line-height:1.5;color:#3d3752}
+.hover-tip-title{display:block;margin-bottom:4px;color:#2e2944;font-size:.83rem;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis}
+.hover-tip p{margin:0 0 3px;word-break:break-word;display:-webkit-box;-webkit-box-orient:vertical;
+  -webkit-line-clamp:5;overflow:hidden}
+.hover-tip p:last-child{margin-bottom:0;-webkit-line-clamp:2;color:#6a6382}
+
+@media(max-width:1100px){
+  .overview{height:auto;min-height:0}
+  .overview-grid{grid-template-columns:minmax(0,1fr);grid-template-rows:none;grid-template-areas:"feed" "resources" "side"}
+  .overview-side{grid-template-rows:none}
+  .overview-panel{max-height:60vh}
+}

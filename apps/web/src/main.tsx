@@ -8,6 +8,7 @@ import { AgentsPage } from './agents';
 import { AccessPage, ArtifactsPage, AuditPage, KnowledgePage, MembersPage, NotificationsPage, ResourcesPage } from './pages';
 import { ReportsPage } from './reports-page';
 import { ResultsPage, ResultDetailPage } from './results-page';
+import { OverviewPage } from './overview';
 import { ProjectMemoryPage } from './project-memory';
 import { McpLogsPage } from './mcp-logs';
 import { RepositoriesPage } from './repositories';
@@ -19,7 +20,7 @@ import './reading-workspace.css';
 const HelpPage=lazy(()=>import('./help').then(module=>({default:module.HelpPage})));
 
 const sections=[
-  {title:'工作空间',links:[['/','成果看板','home'],['/tasks','团队任务','board'],['/agents','智能体','terminal']]},
+  {title:'工作空间',links:[['/','总览','home'],['/tasks','团队任务','board'],['/agents','智能体','terminal']]},
   {title:'成果与资源',links:[['/task-logs','任务检查点','logs'],['/knowledge','知识','knowledge'],['/reports','日报','reports'],['/resources','计算资源','resources'],['/repositories','仓库看板','code']]},
   {title:'组织管理',links:[['/access','MCP 接入','access'],['/logs/mcp','日志查看','logs'],['/members','成员与设置','people'],['/audit','操作审计','audit']]},
 ];
@@ -102,7 +103,8 @@ function Layout({me}:{me:Identity}){
     return()=>{events.close();clearTimeout(refill);};
   },[me.member.id,cache]);
   function content(){
-    if(pathname==='/')return <ResultsPage me={me}/>;
+    if(pathname==='/')return <OverviewPage me={me}/>;
+    if(pathname==='/results')return <ResultsPage me={me}/>;
     if(resultId)return <ResultDetailPage me={me} id={resultId} key={resultId}/>;
     if(pathname==='/tasks'||legacyProject)return <WorkPage me={me} key="team"/>;
     if(pathname==='/agents')return <AgentsPage/>;
@@ -118,7 +120,7 @@ function Layout({me}:{me:Identity}){
     if(pathname==='/members'&&isAdmin)return <MembersPage me={me}/>;
     if(pathname==='/audit'&&isAdmin)return <AuditPage/>;
     if(pathname==='/notifications')return <NotificationsPage/>;
-    return <section><h2>页面无法访问</h2><Link className="button" to="/">回到成果看板</Link></section>;
+    return <section><h2>页面无法访问</h2><Link className="button" to="/">回到总览</Link></section>;
   }
   const reading=taskWorkspace||Boolean(taskId||resultId)||group===sections[1]||['/logs/mcp','/notifications'].includes(pathname)||pathname==='/audit'&&isAdmin;
   const pageTitle=pathname==='/notifications'?'站内通知':pathname==='/help'?'帮助':item?.[1]||'页面无法访问';

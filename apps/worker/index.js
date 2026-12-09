@@ -18,6 +18,8 @@ import { recordMemoryJob } from '../../packages/knowledge/activity.js';
 import { checkpointMemory, restoreCheckpointDelivery, scheduleDeliveryRepairs } from '../../packages/domain/delivery.js';
 import { HubError } from '../../packages/domain/errors.js';
 import { scheduleGitHubSync,syncGitHub } from '../../packages/domain/github-monitor.js';
+import { probeOne,scheduleResourceProbes } from '../../packages/domain/resource-probe.js';
+import { scheduleGitHubFeed,syncGitHubFeed } from '../../packages/domain/github-feed.js';
 import { finishResult,prepareResult } from '../../packages/domain/results.js';
 
 const shutdown=new AbortController();
@@ -28,8 +30,8 @@ async function claim(lane) {
   return transaction(cx=>one(`UPDATE jobs SET state='working',attempts=attempts+1,
     locked_until=now()+CASE WHEN kind='result_compile' THEN interval '20 minutes'
       WHEN kind='agent_provision' THEN interval '10 minutes'
-      WHEN kind IN ('daily_compilation','checkpoint_localize','github_sync') THEN interval '5 minutes' ELSE interval '3 minutes' END
-    WHERE id=(SELECT id FROM jobs WHERE (CASE WHEN kind IN ('daily_compilation','knowledge_preview','checkpoint_localize','github_sync','result_compile','agent_provision') THEN kind ELSE 'upkeep' END)=$1
+      WHEN kind IN ('daily_compilation','checkpoint_localize','github_sync','resource_probe','github_feed') THEN interval '5 minutes' ELSE interval '3 minutes' END
+    WHERE id=(SELECT id FROM jobs WHERE (CASE WHEN kind IN ('daily_compilation','knowledge_preview','checkpoint_localize','github_sync','result_compile','agent_provision','resource_probe','github_feed') THEN kind ELSE 'upkeep' END)=$1
       AND run_after<=now() AND
       (state IN('pending','retry') OR (state='working' AND locked_until<now()))
       ORDER BY run_after,created_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *`,[lane],cx));
@@ -186,7 +188,11 @@ async function housekeeping() {
     }
   });
   if(memory.configured) await scheduleDeliveryRepairs(db);
-  await transaction(cx=>scheduleDaily(cx));
+  await transaction(async cx=>{
+    await scheduleDaily(cx);
+    await scheduleResourceProbes(cx);
+    await scheduleGitHubFeed(cx);
+  });
 }
 
 async function dailyCompilation(job) {
@@ -224,6 +230,12 @@ const handlers={derive,retain,forget,org_retain:processOrganizationIndex,org_for
   result_compile:resultCompilation,agent_provision:provisionAgent,
   checkpoint_localize:job=>localizeCheckpointJob(db,job),
   github_sync:job=>syncGitHub(db,job.payload.repository,shutdown.signal),
+  github_feed:job=>syncGitHubFeed(db,job.payload.repository),
+  resource_probe:async job=>{
+    const result=await probeOne(db,job.payload.resource_id);
+    const error=result.state==='unreachable'?'RESOURCE_UNREACHABLE':result.state==='unknown'?'RESOURCE_PROBE_UNPARSED':null;
+    return {state:result.state==='skipped'?'skipped':'done',...(error?{error}:{})};
+  },
   knowledge_preview:job=>renderKnowledgePreview(db,job)};
 async function handle(job) {
   let result;
@@ -260,5 +272,5 @@ async function runLane(lane) {
     catch(error) {if(error.name!=='AbortError') throw error;}
   }
 }
-try {await Promise.all(['upkeep','daily_compilation','knowledge_preview','checkpoint_localize','github_sync','result_compile','agent_provision'].map(runLane));}
+try {await Promise.all(['upkeep','daily_compilation','knowledge_preview','checkpoint_localize','github_sync','github_feed','resource_probe','result_compile','agent_provision'].map(runLane));}
 finally {await db.end();}

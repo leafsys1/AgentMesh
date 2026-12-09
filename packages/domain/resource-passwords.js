@@ -8,38 +8,65 @@ function credentialKey() {
   return Buffer.from(value,'hex');
 }
 
+// 幂等指纹只保留密码的 HMAC，避免明文密码进入 operations 表。
 export function resourceRequestFingerprint(input) {
-  if(typeof input.password!=='string')return input;
-  return {...input,password:createHmac('sha256',credentialKey()).update('resource-password-request\0').update(input.password).digest('hex')};
+  const digest=value=>createHmac('sha256',credentialKey()).update('resource-password-request\0').update(value).digest('hex');
+  const next={...input};
+  if(typeof next.password==='string')next.password=digest(next.password);
+  if(typeof next.jump_password==='string')next.jump_password=digest(next.jump_password);
+  return next;
 }
 
-export async function saveResourcePassword(cx,id,password) {
-  if(password===undefined)return;
-  if(password===null) {
-    await cx.query('DELETE FROM resource_passwords WHERE resource_id=$1',[id]);
-    return;
-  }
+function seal(id,password,scope) {
   const nonce=randomBytes(12);
   const cipher=createCipheriv('aes-256-gcm',credentialKey(),nonce);
-  cipher.setAAD(Buffer.from(id));
+  cipher.setAAD(Buffer.from(scope+id));
   const sealed=Buffer.concat([cipher.update(password,'utf8'),cipher.final()]);
-  const payload=['v1',...[nonce,cipher.getAuthTag(),sealed].map(value=>value.toString('base64'))].join(':');
-  await cx.query(`INSERT INTO resource_passwords(resource_id,sealed_password) VALUES($1,$2)
-    ON CONFLICT(resource_id) DO UPDATE SET sealed_password=EXCLUDED.sealed_password`,[id,payload]);
+  return ['v1',...[nonce,cipher.getAuthTag(),sealed].map(value=>value.toString('base64'))].join(':');
 }
 
-export async function readResourcePassword(cx,id) {
-  const row=await one('SELECT sealed_password FROM resource_passwords WHERE resource_id=$1',[id],cx);
-  if(!row)return null;
-  const key=credentialKey();
+function open(id,payload,scope) {
   try {
-    const [version,nonce,tag,sealed]=row.sealed_password.split(':');
+    const [version,nonce,tag,sealed]=payload.split(':');
     if(version!=='v1')throw new Error('Unknown credential version');
-    const decipher=createDecipheriv('aes-256-gcm',key,Buffer.from(nonce,'base64'));
-    decipher.setAAD(Buffer.from(id));
+    const decipher=createDecipheriv('aes-256-gcm',credentialKey(),Buffer.from(nonce,'base64'));
+    decipher.setAAD(Buffer.from(scope+id));
     decipher.setAuthTag(Buffer.from(tag,'base64'));
     return Buffer.concat([decipher.update(Buffer.from(sealed,'base64')),decipher.final()]).toString('utf8');
   } catch {
     throw new HubError('RESOURCE_CREDENTIALS_UNAVAILABLE','计算资源密码暂时无法解密',503);
   }
+}
+
+async function writePassword(cx,table,id,password) {
+  if(password===null) {
+    await cx.query(`DELETE FROM ${table} WHERE resource_id=$1`,[id]);
+    return;
+  }
+  await cx.query(`INSERT INTO ${table}(resource_id,sealed_password) VALUES($1,$2)
+    ON CONFLICT(resource_id) DO UPDATE SET sealed_password=EXCLUDED.sealed_password`,[id,password]);
+}
+
+async function readPassword(cx,table,id,scope) {
+  const row=await one(`SELECT sealed_password FROM ${table} WHERE resource_id=$1`,[id],cx);
+  return row?open(id,row.sealed_password,scope):null;
+}
+
+export async function saveResourcePassword(cx,id,password) {
+  if(password===undefined)return;
+  await writePassword(cx,'resource_passwords',id,password===null?null:seal(id,password,''));
+}
+
+export async function readResourcePassword(cx,id) {
+  return readPassword(cx,'resource_passwords',id,'');
+}
+
+// 跳板机密码单独封存：作用域前缀不同，即使同一把密钥也不能与目标机密码互换解读。
+export async function saveJumpPassword(cx,id,password) {
+  if(password===undefined)return;
+  await writePassword(cx,'resource_jump_passwords',id,password===null?null:seal(id,password,'jump:'));
+}
+
+export async function readJumpPassword(cx,id) {
+  return readPassword(cx,'resource_jump_passwords',id,'jump:');
 }

@@ -308,3 +308,19 @@
   .reader-document>.knowledge-reader:not(:modal) .knowledge-reader-heading{flex:1 1 100%}
   .reader-document>.knowledge-reader:not(:modal) .knowledge-reader-tools{flex-wrap:wrap}
 }
+
+/* 计算资源：按卡状态条。颜色与徽章色板保持一致，空心表示未在计算。 */
+.resource-legend{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin:0 0 10px;font-size:.8rem;color:var(--muted)}
+.resource-legend .sub{margin-left:2px}
+.resource-cards{display:flex;flex-wrap:wrap;gap:5px}
+.resource-health{margin:0;font-size:.78rem}
+.card-pill{display:inline-flex;align-items:center;gap:5px;border-radius:14px;padding:2px 8px;font-size:.76rem;font-weight:640;
+  border:1px solid #e6e1f3;background:#f4f2fa;color:#5b5373;white-space:nowrap}
+.card-pill .dot{width:6px;height:6px;border-radius:50%;background:currentColor}
+.card-pill.idle{color:#166141;background:#e5f6e9;border-color:#ccebd4}
+.card-pill.allocated{color:#825718;background:#fff3dd;border-color:#f2e1bd}
+.card-pill.computing{color:#205c79;background:#e6f2fa;border-color:#cfe5f2}
+.card-pill.computing .dot{box-shadow:0 0 0 3px #bfe0f1}
+.card-pill.unhealthy{color:#a23347;background:#fbecef;border-color:#f5d4db}
+.card-pill.unknown{color:#5c5766;background:#eef0f3;border-color:#dde0e6}
+.jump-grid{padding:10px 12px;border:1px dashed #d9d3ea;border-radius:9px;background:#faf9fe}
