@@ -40,9 +40,10 @@
 .resource-line:last-child{border-bottom:0;padding-bottom:0}
 .resource-line-head{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;font-size:.85rem}
 .resource-cards{display:flex;flex-wrap:wrap;gap:5px}
-/* 左侧整列很高：资源块按可用高度均分，把底部空间铺满，不留大片空白 */
+/* 左侧整列很高：资源块按内容高度排布（16 die 的机器一行就要 200 多像素，均分会把
+   8 卡机器撑出大片空白并挤掉后面的资源），超出一屏时整列自身滚动 */
 .panel-resources .overview-scroll{display:flex;flex-direction:column}
-.panel-resources .resource-list{flex:1;display:grid;grid-auto-rows:minmax(70px,1fr);gap:8px}
+.panel-resources .resource-list{flex:1;display:grid;grid-auto-rows:minmax(70px,auto);align-content:start;gap:8px}
 .panel-resources .resource-line{justify-content:center;padding:10px 12px;border:1px solid #efecf7;
   border-radius:10px;background:#fcfbff}
 /* 卡片按格铺开，卡多时自动换行，把整块高度用满 */

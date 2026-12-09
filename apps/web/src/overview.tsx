@@ -96,7 +96,7 @@ function ResourceZone({ resources }: { resources: Row[] }) {
       {resources.map(resource => <li key={resource.id} className="resource-line">
         <div className="resource-line-head">
           <Link to="/resources">{resource.label}</Link>
-          <small className="sub">{resource.cards?.length ? resource.cards.length + ' 张卡' : '未采集'}
+          <small className="sub">{resource.cards?.length ? resource.cards.length + ' 个逻辑卡' : '未采集'}
             {resource.health_checked_at ? ' · ' + relative(resource.health_checked_at) : ''}</small>
         </div>
         <div className="resource-cards">
