@@ -499,7 +499,10 @@ function CardStateStrip({resource}:{resource:Row}){
 function ResourceForm({row,kind,close,onSave}:{row?:Row;kind:string;close:()=>void;
   onSave:(values:Row,key:string)=>Promise<unknown>}){
   const [jump,setJump]=useState(Boolean(row?.jump_host));
-  return <ActionForm title={kind==='edit'?'编辑计算资源':'登记计算资源'} close={close} wide action={(v,key)=>{
+  return <ActionForm title={kind==='edit'?'编辑计算资源':'登记计算资源'} close={close} wide
+    keepOpenLabel={kind==='create'?'继续添加':undefined}
+    keepOpenNote="密码与跳板机设置会沿用，改完参数直接保存即可。"
+    action={(v,key)=>{
     const password=val(v,'password'),clear=val(v,'clear_password')==='on',lease=val(v,'lease_expires_at');
     const jumpPassword=val(v,'jump_password');
     if(clear&&password)throw new Error('请在清除密码和设置新密码之间选择一项。');

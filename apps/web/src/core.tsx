@@ -88,23 +88,35 @@ export function Panel({children,title,aside}:{children:ReactNode;title?:string;a
 }
 export type Values=Record<string,FormDataEntryValue>;
 export const val=(v:Values,k:string)=>typeof v[k]==='string'?String(v[k]):'';
-export function ActionForm({title,close,action,children,label='保存',wide=false}:{title:string;close:()=>void;action:(v:Values,requestId:string)=>Promise<unknown>;children:ReactNode;label?:string;wide?:boolean}){
+export function ActionForm({title,close,action,children,label='保存',wide=false,keepOpenLabel,keepOpenNote}:{
+  title:string;close:()=>void;action:(v:Values,requestId:string)=>Promise<unknown>;children:ReactNode;
+  label?:string;wide?:boolean;keepOpenLabel?:string;keepOpenNote?:string}){
   const ref=useRef<HTMLDialogElement>(null), last=useRef<Values|undefined>(undefined), operation=useRef(uid());
-  const [busy,setBusy]=useState(false),[error,setError]=useState<unknown>(null);
+  const [busy,setBusy]=useState(false),[error,setError]=useState<unknown>(null),[saved,setSaved]=useState('');
   const cache=useQueryClient();
   useEffect(()=>{const dialog=ref.current;dialog?.showModal();return()=>dialog?.close();},[]);
   return <dialog ref={ref} className={wide?'dialog wide':'dialog'} onCancel={event=>{event.preventDefault();if(!busy)close();}}>
     <div className="dialog-head"><h2>{title}</h2><button type="button" className="button icon-button" aria-label="关闭" onClick={close} disabled={busy}><Icon name="close"/></button></div>
     <form onSubmit={async event=>{
       event.preventDefault();
+      // 「继续添加」用另一个 submit 按钮提交：保存成功后不关对话框，清掉幂等键，
+      // 这样改完参数再点保存就是一笔新请求，而不是命中上一次的回执。
+      const keepOpen=Boolean((event.nativeEvent as SubmitEvent).submitter?.hasAttribute?.('data-keep-open'));
       const data=Object.fromEntries(new FormData(event.currentTarget)) as Values;
       if(last.current&&Object.keys(data).some(key=>data[key]!==last.current?.[key]))operation.current=uid();
-      last.current=data;setError(null);setBusy(true);
-      try{await action(data,operation.current);await cache.invalidateQueries({queryKey:['hub']});close();}
+      last.current=data;setError(null);setSaved('');setBusy(true);
+      try{
+        await action(data,operation.current);await cache.invalidateQueries({queryKey:['hub']});
+        if(!keepOpen){close();return;}
+        operation.current=uid();last.current=undefined;
+        setSaved('已保存「'+val(data,'label')+'」。'+(keepOpenNote||'改完参数可以继续添加下一台。'));
+      }
       catch(error){setError(error);}finally{setBusy(false);}
     }}>
-      <div className="dialog-body">{children}<ErrorMessage error={error}/></div>
-      <div className="dialog-foot"><button type="button" className="button" onClick={close} disabled={busy}>取消</button><button className="button primary" disabled={busy}>{busy?'正在提交…':label}</button></div>
+      <div className="dialog-body">{saved&&<div className="notice-ok" role="status">{saved}</div>}{children}<ErrorMessage error={error}/></div>
+      <div className="dialog-foot"><button type="button" className="button" onClick={close} disabled={busy}>取消</button>
+        {keepOpenLabel&&<button className="button" disabled={busy} data-keep-open="1">{keepOpenLabel}</button>}
+        <button className="button primary" disabled={busy}>{busy?'正在提交…':label}</button></div>
     </form>
   </dialog>;
 }
