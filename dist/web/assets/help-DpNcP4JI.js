@@ -1,4 +1,4 @@
-import{a as e,i as t,n,o as r,r as i,t as a}from"./index-Cder5qUM.js";var o=r(e(),1),s=`1.3.88`,c=`# AgentMesh 使用手册
+import{a as e,i as t,n,o as r,r as i,t as a}from"./index-C6SiZLYO.js";var o=r(e(),1),s=`1.3.89`,c=`# AgentMesh 使用手册
 
 本手册适用于使用网页工作台或通过 MCP 与 AgentMesh 协作的员工，也供审核者和项目维护者查阅。员工先用本人组织账号接入，再明确工作属于哪个团队任务。工作台显示已保存的任务、产物和操作结果，后台继续处理知识索引、归档和定时整理。
 

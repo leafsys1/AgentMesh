@@ -33,9 +33,9 @@ async function claim(lane) {
       WHEN kind='agent_provision' THEN interval '10 minutes'
       WHEN kind IN ('daily_compilation','checkpoint_localize','github_sync','resource_probe','github_feed') THEN interval '5 minutes' ELSE interval '3 minutes' END
     WHERE id=(SELECT id FROM jobs WHERE (CASE WHEN kind IN ('daily_compilation','knowledge_preview','checkpoint_localize','github_sync','result_compile','agent_provision','resource_probe','github_feed') THEN kind ELSE 'upkeep' END)=$1
-      AND run_after<=now() AND
+      AND (run_after<=now() OR run_after>now()+interval '1 hour') AND
       (state IN('pending','retry') OR (state='working' AND locked_until<now()))
-      ORDER BY run_after,created_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *`,[lane],cx));
+      ORDER BY LEAST(run_after,now()),created_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *`,[lane],cx));
 }
 
 async function derive(job) {
@@ -193,6 +193,35 @@ async function housekeeping() {
     await scheduleDaily(cx);
     await scheduleResourceProbes(cx);
     await scheduleGitHubFeed(cx);
+    // 时钟回拨或异常调度会把 run_after 写到很远的未来，任务会一直没人领取；
+    // 超过 10 分钟的排期直接拉回现在，让它按正常节奏补跑。
+    const rescued=await many(`UPDATE jobs SET run_after=now()
+      WHERE state IN('pending','retry') AND run_after>now()+interval '10 minutes'
+      RETURNING kind`,[],cx);
+    if(rescued.length) await noteOnce(cx,'job_schedule_rescued','rescued:'+rescued.length+' kinds:'+
+      [...new Set(rescued.map(row=>row.kind))].sort().join(','));
+  });
+  await watchdog();
+}
+
+// 同一个告警每小时最多记一条，避免本身成为噪声。
+async function noteOnce(cx,action,detail) {
+  const seen=await one(`SELECT 1 FROM audit WHERE action=$1 AND created_at>now()-interval '1 hour'`,[action],cx).catch(()=>null);
+  if(seen) return false;
+  await cx.query('INSERT INTO audit(actor,action,result) VALUES(NULL,$1,$2)',[action,detail]).catch(()=>{});
+  return true;
+}
+
+// 采集停摆和排期漂移都不会自己喊出来，这里主动记一条审计，供人和巡检发现。
+async function watchdog() {
+  await transaction(async cx=>{
+    const stale=await one(`SELECT count(*)::int n,to_char(min(health_checked_at),'MM-DD HH24:MI') oldest
+      FROM resources WHERE ip_address IS NOT NULL
+        AND (health_checked_at IS NULL OR health_checked_at<now()-interval '15 minutes')`,[],cx);
+    if(stale?.n) await noteOnce(cx,'resource_probe_stale','stale:'+stale.n+' oldest:'+(stale.oldest||'never'));
+    const skew=await one(`SELECT count(*)::int n FROM jobs
+      WHERE state IN('pending','retry') AND run_after>now()+interval '1 hour'`,[],cx);
+    if(skew?.n) await noteOnce(cx,'job_schedule_skew','future:'+skew.n);
   });
 }
 

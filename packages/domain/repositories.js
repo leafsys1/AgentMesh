@@ -53,6 +53,18 @@ export async function taskGitCommits(cx,taskId) {
   return commits.map(commitView);
 }
 
+// 管理员删除登记错的仓库：部门级与项目级登记、以及它的 GitHub 抓取缓存一起清掉。
+export async function deleteRepository(cx,actor,input) {
+  ensure(actor.role==='admin','FORBIDDEN','只有管理员可以删除仓库',403);
+  const org=await cx.query('DELETE FROM organization_repositories WHERE repository=$1 RETURNING repository',[input.repository]);
+  const project=await cx.query('DELETE FROM project_repositories WHERE repository=$1 RETURNING project_id',[input.repository]);
+  await cx.query('DELETE FROM github_feed_items WHERE repository=$1',[input.repository]);
+  await cx.query('DELETE FROM github_feed_state WHERE repository=$1',[input.repository]);
+  const scopes=org.rowCount+project.rowCount;
+  ensure(scopes,'NOT_FOUND_OR_NOT_VISIBLE','未找到该仓库登记',404);
+  return {data:{deleted:input.repository,scopes}};
+}
+
 export async function repositorySave(cx,actor,input) {
   const access=await project(cx,actor,input.project_id,true);
   if(access.rank<4) throw forbid();

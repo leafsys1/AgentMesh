@@ -573,6 +573,8 @@ app.get('/api/v1/repository-mirror/content',async (r,reply)=>{
 app.post('/api/v1/repositories',r=>operation(r,'repository_save',repositories.repositorySave,
   shape({...req,project_id:id,repository:githubRepository,label:text(120),notes:text(2000,0),
     share_git_metadata:z.boolean().optional(),share_mirror:z.boolean().optional(),expected_version:z.number().int().positive().optional()})));
+app.delete('/api/v1/repositories',r=>operation(r,'repository_delete',repositories.deleteRepository,
+  shape({...req,repository:z.string().min(3).max(256).regex(/^[\w.-]+\/[\w.-]+$/)})));
 app.post('/api/v1/repositories/general',r=>operation(r,'repository_general',repositories.repositoryGeneral,
   shape({...req,project_id:id.optional(),repository:githubRepository,label:text(120,0).default(''),notes:text(2000,0).default(''),
     share_git_metadata:z.boolean().optional(),share_mirror:z.boolean().optional(),expected_version:z.number().int().positive().optional()})));
@@ -794,6 +796,8 @@ app.post('/api/v1/resources',r=>resourceRequest(r,'resource_create',admin.create
 app.patch('/api/v1/resources/:id',r=>resourceRequest(r,'resource_edit',admin.editResource,
   shape({...req,...resourceFields,resource_id:id,expected_version:z.number().int().positive(),verified:z.boolean()}),
   {...r.body,resource_id:pathId(r)}));
+app.delete('/api/v1/resources/:id',r=>operation(r,'resource_delete',admin.deleteResource,
+  shape({...req,resource_id:id,force:z.boolean().optional()}),{...r.body,resource_id:pathId(r)}));
 app.post('/api/v1/resources/:id/credentials',async r=>{
   verifyCredentialTransport(r);
   const actor=await browser(r);

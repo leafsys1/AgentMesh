@@ -163,6 +163,19 @@ async function credentialAllowed(cx,actor) {
   return Boolean(await one(`SELECT 1 FROM resource_credential_policy_groups p JOIN groups g ON g.id=p.group_id
     WHERE g.all_members OR EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id=g.id AND gm.member_id=$1) LIMIT 1`,[actor.id],cx));
 }
+// 员工误登记的资源（含卡片、凭据、预约）由管理员整条删除；未结束的预约需要显式确认。
+export async function deleteResource(cx,actor,input) {
+  ensure(actor.role==='admin','FORBIDDEN','只有管理员可以删除计算资源',403);
+  const row=await one('SELECT id,label FROM resources WHERE id=$1 FOR UPDATE',[input.resource_id],cx);
+  ensure(row,'NOT_FOUND_OR_NOT_VISIBLE','未找到该计算资源',404);
+  const live=await one(`SELECT count(*)::int n FROM reservations
+    WHERE resource_id=$1 AND released_at IS NULL AND end_at>now()`,[input.resource_id],cx);
+  ensure(!live.n||input.force,'RESOURCE_IN_USE','该资源还有未结束的预约，确认后才能删除',409);
+  const reservations=await many('DELETE FROM reservations WHERE resource_id=$1 RETURNING id',[input.resource_id],cx);
+  await cx.query('DELETE FROM resources WHERE id=$1',[input.resource_id]);
+  return {data:{deleted:row.label,reservations:reservations.length}};
+}
+
 export async function credentialPolicy(cx,actor) {
   actor=await currentCredentialActor(cx,actor);
   orgAdmin(actor);
