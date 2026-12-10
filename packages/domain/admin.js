@@ -165,7 +165,7 @@ async function credentialAllowed(cx,actor) {
 }
 // 员工误登记的资源（含卡片、凭据、预约）由管理员整条删除；未结束的预约需要显式确认。
 export async function deleteResource(cx,actor,input) {
-  ensure(actor.role==='admin','FORBIDDEN','只有管理员可以删除计算资源',403);
+  ensure(['owner','admin'].includes(actor.role),'FORBIDDEN','只有管理员可以删除计算资源',403);
   const row=await one('SELECT id,label FROM resources WHERE id=$1 FOR UPDATE',[input.resource_id],cx);
   ensure(row,'NOT_FOUND_OR_NOT_VISIBLE','未找到该计算资源',404);
   const live=await one(`SELECT count(*)::int n FROM reservations

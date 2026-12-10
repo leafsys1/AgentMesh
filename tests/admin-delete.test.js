@@ -19,6 +19,30 @@ function scripted(steps) {
 
 const admin={id:'admin',role:'admin'};
 
+test('组织所有者（owner）同样可以删除计算资源',async()=>{
+  const cx=scripted([
+    {sql:/SELECT id,label FROM resources/,rows:[{id:'r1',label:'BAAI-999'}]},
+    {sql:/FROM reservations/,rows:[{n:0}]},
+    {sql:/DELETE FROM reservations/,rows:[]},
+    {sql:/DELETE FROM resources/},
+  ]);
+  const {data}=await deleteResource(cx,{id:'admin',role:'owner'},{resource_id:'r1'});
+  assert.equal(data.deleted,'BAAI-999');
+  cx.done();
+});
+
+test('组织所有者（owner）同样可以删除仓库',async()=>{
+  const cx=scripted([
+    {sql:/DELETE FROM organization_repositories/,rowCount:1},
+    {sql:/DELETE FROM project_repositories/,rowCount:0},
+    {sql:/DELETE FROM github_feed_items/},
+    {sql:/DELETE FROM github_feed_state/},
+  ]);
+  const {data}=await deleteRepository(cx,{id:'admin',role:'owner'},{repository:'a/b'});
+  assert.equal(data.scopes,1);
+  cx.done();
+});
+
 test('非管理员不能删除计算资源',async()=>{
   const cx=scripted([]);
   await assert.rejects(deleteResource(cx,{id:'wio',role:'member'},{resource_id:'r1'}),

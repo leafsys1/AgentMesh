@@ -681,7 +681,7 @@ export function ResourcesPage({me}:{me:Identity}){
         <div className="row-actions">
           {me.member.role!=='viewer'&&r.lease_status!=='reclaimed'&&<button className="button small" onClick={()=>setModal({kind:'reserve',row:r})}>预约计算卡</button>}
           {canManage&&<button className="button small" onClick={()=>setModal({kind:'edit',row:r})}>编辑资源</button>}
-          {me.member.role==='admin'&&<button className="button small danger" onClick={()=>setModal({kind:'remove',row:r})}>删除资源</button>}
+          {['owner','admin'].includes(me.member.role)&&<button className="button small danger" onClick={()=>setModal({kind:'remove',row:r})}>删除资源</button>}
           {r.can_copy_credentials&&<button className="button small" onClick={()=>setModal({kind:'login',row:r})}>复制登录方式</button>}
         </div></article>)}</div>:<Panel><Empty title="暂无登记节点"/></Panel>
       ):view==='reservations'?<Panel>
