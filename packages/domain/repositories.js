@@ -55,7 +55,7 @@ export async function taskGitCommits(cx,taskId) {
 
 // 管理员删除登记错的仓库：部门级与项目级登记、以及它的 GitHub 抓取缓存一起清掉。
 export async function deleteRepository(cx,actor,input) {
-  ensure(['owner','admin'].includes(actor.role),'FORBIDDEN','只有管理员可以删除仓库',403);
+  ensure(actor.role==='owner','FORBIDDEN','只有组织所有者可以删除仓库',403);
   const org=await cx.query('DELETE FROM organization_repositories WHERE repository=$1 RETURNING repository',[input.repository]);
   const project=await cx.query('DELETE FROM project_repositories WHERE repository=$1 RETURNING project_id',[input.repository]);
   await cx.query('DELETE FROM github_feed_items WHERE repository=$1',[input.repository]);

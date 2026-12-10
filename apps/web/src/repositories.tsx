@@ -1,6 +1,6 @@
 import { useEffect,useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { ActionForm, Empty, ErrorMessage, Field, Icon, Link, Loading, Panel,
+import { ActionForm, DangerConfirm, Empty, ErrorMessage, Field, Icon, Link, Loading, Panel,
   chineseDate, go, useData, useRoute, val, write, type Identity, type Row } from './core';
 import {ReadingHeader,ReadingPager,ReadingTabs} from './reading-workspace';
 import {RepositoryMarkdown,RepositoryMirror,repositoryMirrorUrl} from './repository-mirror';
@@ -184,7 +184,7 @@ export function RepositoriesPage({me}:{me:Identity}){
           <GithubStatus github={active?.github} configured={Boolean(detail.data?.github_configured)} compact/>
           {active&&<a className="button small" href={active.url} target="_blank" rel="noreferrer">GitHub 原仓</a>}
           {active&&me.member.role!=='viewer'&&<button className="button small" onClick={()=>setRecord(true)}>登记提交</button>}
-          {active&&isAdmin&&<button className="button small danger" onClick={()=>setRemoving(active)}>删除仓库</button>}
+          {active&&me.member.role==='owner'&&<button className="button small danger" onClick={()=>setRemoving(active)}>删除仓库</button>}
           <Link className="button small" to="/repositories">返回仓库</Link>
         </div>
       </header>
@@ -207,11 +207,11 @@ export function RepositoriesPage({me}:{me:Identity}){
         next={board.data?.next_cursor?()=>setCursor(board.data.next_cursor):undefined}/>
     </Panel>}
     </div>
-    {removing&&<ActionForm title={'删除仓库 '+removing.label} close={()=>setRemoving(null)} label="确认删除"
-      action={()=>write('/repositories',{repository:removing.repository},'DELETE')}>
+    {removing&&<DangerConfirm title={'删除仓库 '+removing.label} confirm={removing.repository}
+      close={()=>setRemoving(null)} action={(key)=>write('/repositories',{repository:removing.repository},'DELETE',key)}>
       <p>将移除 <strong>{removing.repository}</strong> 的部门级与项目级登记，以及它的 GitHub 抓取缓存。</p>
       <p className="muted">已登记的提交记录和任务不受影响；如果只是名称或说明写错，请用「编辑仓库」修正。</p>
-    </ActionForm>}
+    </DangerConfirm>}
     {catalog&&<ActionForm title={catalog.version?'编辑仓库':'登记仓库'} close={()=>setCatalog(null)} action={(v,key)=>write(catalog.general?'/repositories/general':'/repositories',{
       project_id:catalog.general?undefined:catalog.project_id,repository:catalog.repository||val(v,'repository'),
       label:val(v,'label'),notes:val(v,'notes'),expected_version:catalog.version||undefined,

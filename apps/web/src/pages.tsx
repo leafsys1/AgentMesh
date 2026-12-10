@@ -6,8 +6,7 @@ import {FolderField,FolderOverview,KnowledgeTree,MoveFolderForm,folderPageSizes,
 import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import accountLimits from '../../../packages/contracts/account-limits.json';
-import { ActionForm, Badge, Empty, ErrorMessage, Field, Icon, Link, Loading, MemberSelect, Panel,
-  api, chineseDate, copy, parts, pretty, today, uid, useData, useRoute, val, write, type Identity, type Row } from './core';
+import {ActionForm, api, Badge, chineseDate, copy, DangerConfirm, Empty, ErrorMessage, Field, Icon, Link, Loading, MemberSelect, Panel, parts, pretty, today, type Identity, type Row, uid, useData, useRoute, val, write} from './core';
 import {ArtifactTable} from './tasks';
 import {Preview} from './artifact-preview';
 import {defaultLogPageSize,LogPager,LogPageSize,LogRefresh,ReadingHeader,ReadingPager,ReadingTabs,ReaderSplit,type LogPagination} from './reading-workspace';
@@ -681,7 +680,7 @@ export function ResourcesPage({me}:{me:Identity}){
         <div className="row-actions">
           {me.member.role!=='viewer'&&r.lease_status!=='reclaimed'&&<button className="button small" onClick={()=>setModal({kind:'reserve',row:r})}>预约计算卡</button>}
           {canManage&&<button className="button small" onClick={()=>setModal({kind:'edit',row:r})}>编辑资源</button>}
-          {['owner','admin'].includes(me.member.role)&&<button className="button small danger" onClick={()=>setModal({kind:'remove',row:r})}>删除资源</button>}
+          {me.member.role==='owner'&&<button className="button small danger" onClick={()=>setModal({kind:'remove',row:r})}>删除资源</button>}
           {r.can_copy_credentials&&<button className="button small" onClick={()=>setModal({kind:'login',row:r})}>复制登录方式</button>}
         </div></article>)}</div>:<Panel><Empty title="暂无登记节点"/></Panel>
       ):view==='reservations'?<Panel>
@@ -716,11 +715,11 @@ export function ResourcesPage({me}:{me:Identity}){
       close={()=>setModal(null)} onSave={(fields:Row,key:string)=>modal.kind==='edit'
         ?write('/resources/'+modal.row?.id,{...fields,expected_version:modal.row?.version},'PATCH',key)
         :write('/resources',fields,'POST',key)}/>}
-    {modal?.kind==='remove'&&modal.row&&<ActionForm title={'删除计算资源 '+modal.row.label} close={()=>setModal(null)} label="确认删除"
-      action={(v,key)=>write('/resources/'+modal.row?.id,{force:true},'DELETE',key)}>
+    {modal?.kind==='remove'&&modal.row&&<DangerConfirm title={'删除计算资源 '+modal.row.label} confirm={modal.row.label}
+      close={()=>setModal(null)} action={(key)=>write('/resources/'+modal.row?.id,{force:true},'DELETE',key)}>
       <p>将删除 <strong>{modal.row.label}</strong> 的登记信息、卡状态、登录凭据和预约记录，删除后无法恢复。</p>
       <p className="muted">如果只是信息填错，建议先用「编辑资源」修正；确实重复或误登记时再删除。</p>
-    </ActionForm>}
+    </DangerConfirm>}
     {modal?.kind==='reserve'&&<ActionForm title={'预约 '+modal.row?.label} close={()=>setModal(null)} action={(v,key)=>write('/reservations',{
       resource_id:modal.row?.id,task_id:val(v,'task_id'),cards:parts(val(v,'cards')),
       start_at:new Date(val(v,'start_at')).toISOString(),end_at:new Date(val(v,'end_at')).toISOString()},'POST',key)}>

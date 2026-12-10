@@ -23,6 +23,7 @@ async function inputs(cx,actor,{day,kind,project_id,group_id},refs=null) {
     SELECT c.id,c.task_id,c.member_id,c.binding_id,c.created_at AS stamp,'checkpoint' AS kind,
       c.body||jsonb_build_object('source',c.source) AS content,0 AS generation FROM checkpoints c
       WHERE c.source='mcp' AND ${allowedInputs(flag,'c.use_policy')}
+        AND ($4::uuid[] IS NULL OR c.id=ANY($4))
     UNION ALL
     SELECT k.id,k.task_id,k.member_id,k.binding_id,COALESCE(c.created_at,k.created_at),'memory',
       jsonb_build_object('title',k.title,'summary',left(k.body,4500),'audience',k.visibility,'references',k.source_refs),k.generation
@@ -31,11 +32,13 @@ async function inputs(cx,actor,{day,kind,project_id,group_id},refs=null) {
         AND (c.id IS NULL OR ${allowedInputs(flag,'c.use_policy')})
         AND NOT EXISTS(SELECT 1 FROM artifact_versions a JOIN bindings ab ON ab.id=a.binding_id AND ab.state='revoked'
           WHERE a.id::text IN (SELECT jsonb_array_elements_text(k.source_refs)))
+        AND ($4::uuid[] IS NULL OR k.id=ANY($4))
     UNION ALL
     SELECT v.id,v.task_id,v.member_id,v.binding_id,v.created_at,'artifact',
       jsonb_build_object('title',v.filename,'summary',left(v.inline_text,4500),'version',v.version,'type',v.kind),v.version
       FROM artifact_versions v WHERE EXISTS (SELECT 1 FROM events e WHERE e.task_id=v.task_id AND e.source='mcp'
         AND e.kind IN ('artifact_saved','artifact_committed','artifact_reference_registered') AND e.refs->>'artifact_id'=v.id::text)
+        AND ($4::uuid[] IS NULL OR v.id=ANY($4))
   ) SELECT x.*,t.number,t.title AS task_title,t.goal,t.acceptance,t.visibility,t.project_id
     FROM candidates x JOIN tasks t ON t.id=x.task_id JOIN (${projectRoles}) a ON a.project_id=t.project_id
     JOIN bindings b ON b.id=x.binding_id AND b.state<>'revoked'

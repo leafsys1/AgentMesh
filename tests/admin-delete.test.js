@@ -17,7 +17,14 @@ function scripted(steps) {
   },done(){assert.equal(steps.length,0,'Unconsumed queries');}};
 }
 
-const admin={id:'admin',role:'admin'};
+const admin={id:'admin',role:'owner'};
+
+test('普通管理员（admin）不能删除计算资源，只有 owner 可以',async()=>{
+  const cx=scripted([]);
+  await assert.rejects(deleteResource(cx,{id:'yexiangyang',role:'admin'},{resource_id:'r1'}),
+    error=>error.code==='FORBIDDEN');
+  cx.done();
+});
 
 test('组织所有者（owner）同样可以删除计算资源',async()=>{
   const cx=scripted([
@@ -28,6 +35,13 @@ test('组织所有者（owner）同样可以删除计算资源',async()=>{
   ]);
   const {data}=await deleteResource(cx,{id:'admin',role:'owner'},{resource_id:'r1'});
   assert.equal(data.deleted,'BAAI-999');
+  cx.done();
+});
+
+test('普通管理员（admin）不能删除仓库',async()=>{
+  const cx=scripted([]);
+  await assert.rejects(deleteRepository(cx,{id:'yexiangyang',role:'admin'},{repository:'a/b'}),
+    error=>error.code==='FORBIDDEN');
   cx.done();
 });
 

@@ -120,6 +120,34 @@ export function ActionForm({title,close,action,children,label='保存',wide=fals
     </form>
   </dialog>;
 }
+// 删除这类不可恢复的动作要二次确认：必须原样输入目标名称，按钮才可用。
+export function DangerConfirm({title,confirm,action,close,children}:{
+  title:string;confirm:string;action:(requestId:string)=>Promise<unknown>;close:()=>void;children:ReactNode}){
+  const ref=useRef<HTMLDialogElement>(null);
+  const [typed,setTyped]=useState(''),[busy,setBusy]=useState(false),[error,setError]=useState<unknown>(null);
+  const cache=useQueryClient();
+  const ready=typed.trim()===confirm.trim()&&!busy;
+  useEffect(()=>{const dialog=ref.current;dialog?.showModal();return()=>dialog?.close();},[]);
+  async function run(){
+    if(!ready)return;
+    setBusy(true);setError(null);
+    try{await action(uid());await cache.invalidateQueries({queryKey:['hub']});close();}
+    catch(error){setError(error);}finally{setBusy(false);}
+  }
+  return <dialog ref={ref} className="dialog" onCancel={event=>{event.preventDefault();if(!busy)close();}}>
+    <div className="dialog-head"><h2>{title}</h2><button type="button" className="button icon-button" aria-label="关闭" onClick={close} disabled={busy}><Icon name="close"/></button></div>
+    <div className="dialog-body">
+      {children}
+      <Field label={'确认删除：请输入 '+confirm}>
+        <input value={typed} onChange={event=>setTyped(event.target.value)} autoComplete="off" maxLength={200} disabled={busy}/>
+      </Field>
+      <ErrorMessage error={error}/>
+    </div>
+    <div className="dialog-foot"><button type="button" className="button" onClick={close} disabled={busy}>取消</button>
+      <button type="button" className="button danger" disabled={!ready} onClick={()=>void run()}>
+        {busy?'正在删除…':'确认删除'}</button></div>
+  </dialog>;
+}
 export function MemberSelect({name='assignee_id',required=false,blank='暂不指定',defaultValue=''}:{name?:string;required?:boolean;blank?:string;defaultValue?:string}){
   const people=useData<{members:Row[]}>('/members');
   return <select name={name} required={required} defaultValue={defaultValue}><option value="">{blank}</option>

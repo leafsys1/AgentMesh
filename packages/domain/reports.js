@@ -143,6 +143,20 @@ async function sharedSourcesValid(cx,row,snapshot) {
   return allowed.length===new Set(snapshot.sources).size;
 }
 
+// 固定并发的 map：结果顺序与输入一致。
+async function mapLimit(items,limit,worker) {
+  const results=new Array(items.length);
+  let next=0;
+  const runners=Array.from({length:Math.min(limit,items.length)||1},async()=>{
+    while(next<items.length) {
+      const index=next++;
+      results[index]=await worker(items[index],index);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
+
 export async function reportList(cx,actor,{archive=false,day}={}) {
   const items=await many(`SELECT r.id,r.member_id,m.name AS author_name,r.project_id,r.day::text AS day,r.revision,
     r.body,r.sources,r.daily_sources,r.state,r.created_at,r.published_group_id,g.name AS group_name,r.group_snapshot,
@@ -160,18 +174,20 @@ export async function reportList(cx,actor,{archive=false,day}={}) {
        AND COALESCE(j.payload->>'mode','template') IN ('template','dsh','hindsight')))
     AND ($3::date IS NULL OR r.day=$3)
     ORDER BY r.day DESC,r.created_at DESC LIMIT 100`,[actor.id,archive,day??null],cx);
-  const valid=[];
-  for(const row of items) {
+  // 每份日报的来源校验是一次独立只读查询；串行等于把往返次数乘上日报条数，
+  // 这里限制并发数并发执行，顺序仍按列表顺序返回。
+  const checked=await mapLimit(items,12,async row=>{
     const {daily_sources,group_snapshot,...view}=row;
     if(row.member_id!==actor.id&&group_snapshot) {
-      if(await sharedSourcesValid(cx,row,group_snapshot)) valid.push({...view,body:group_snapshot.body,sources:[],
-        source_count:group_snapshot.daily_sources?.length??group_snapshot.sources.length,shared_variant:group_snapshot.reduced});
-    } else if(await sourcesValid(cx,actor,row)) {
-      valid.push({...view,source_count:daily_sources?.length??row.sources.length,
-        restricted_share:Boolean(group_snapshot?.reduced)});
-    } else if(row.member_id===actor.id) valid.push({...view,body:'',sources:[],state:'withdrawn',generation_state:'skipped'});
-  }
-  return valid;
+      if(await sharedSourcesValid(cx,row,group_snapshot)) return {...view,body:group_snapshot.body,sources:[],
+        source_count:group_snapshot.daily_sources?.length??group_snapshot.sources.length,shared_variant:group_snapshot.reduced};
+      return null;
+    }
+    if(await sourcesValid(cx,actor,row)) return {...view,source_count:daily_sources?.length??row.sources.length,
+      restricted_share:Boolean(group_snapshot?.reduced)};
+    return row.member_id===actor.id?{...view,body:'',sources:[],state:'withdrawn',generation_state:'skipped'}:null;
+  });
+  return checked.filter(Boolean);
 }
 export async function reportUpdate(cx,actor,input) {
   ensure(['edit','publish','delete'].includes(input.action),'INVALID_INPUT','不支持的日报操作',400);
