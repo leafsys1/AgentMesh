@@ -189,6 +189,8 @@ async function housekeeping() {
     }
   });
   if(memory.configured) await scheduleDeliveryRepairs(db);
+  // 先留痕再自愈：这样审计里能同时看到“当时有多少未来排期”和“救回了多少”。
+  await watchdog();
   await transaction(async cx=>{
     await scheduleDaily(cx);
     await scheduleResourceProbes(cx);
@@ -201,7 +203,6 @@ async function housekeeping() {
     if(rescued.length) await noteOnce(cx,'job_schedule_rescued','rescued:'+rescued.length+' kinds:'+
       [...new Set(rescued.map(row=>row.kind))].sort().join(','));
   });
-  await watchdog();
 }
 
 // 同一个告警每小时最多记一条，避免本身成为噪声。
