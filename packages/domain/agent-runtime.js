@@ -177,7 +177,10 @@ export async function createAgentContainer(row,root,name,publishedPort) {
     '--mount','type=bind,src='+paths.fixed+',dst='+adapter+',readonly',
     '--mount','type=bind,src='+path.join(paths.fixed,'requirements.toml')+',dst=/etc/codex/requirements.toml,readonly',
     ...egress,'-e','PUID='+uid,'-e','PGID='+gid,'-e','CC_PUBLIC_ORIGIN='+agentOrigin(row.id),
-    '-e','CC_TRUST_PROXY=true','-e','CC_ADMIN_IDLE_MIN=720',image],60000);
+    '-e','CC_TRUST_PROXY=true','-e','CC_ADMIN_IDLE_MIN=720',
+    // 托管实例同样放宽：默认 600/20 对“整页启动 + 会话轮询”太紧，容易在打开智能体时被 429。
+    '-e','CC_RATE_API_PER_MIN='+(process.env.HUB_AGENT_RATE_API_PER_MIN||'3000'),
+    '-e','CC_RATE_PROMPTS_PER_MIN='+(process.env.HUB_AGENT_RATE_PROMPTS_PER_MIN||'60'),image],60000);
   const instance=await inspectContainer(name);
   validateProxy(instance);
   return instance;
@@ -231,11 +234,25 @@ export function codexRequest(port,origin,url,body,cookie) {
   });
 }
 
+// 实例自身的限额（每分钟 API 次数）撞上时会返回 429；这属于“稍后再试”，
+// 不能当成打开失败，否则用户看到的是“智能体暂时无法连接”。按 Retry-After 退避重试。
+const RETRYABLE_STATUS = 429;
+async function codexRetry(port,origin,url,body,cookie,{attempts=3}={}) {
+  let result;
+  for(let attempt=0;attempt<attempts;attempt++) {
+    result=await codexRequest(port,origin,url,body,cookie);
+    if(!RETRYABLE_STATUS.includes(result.status)) return result;
+    await new Promise(resolve=>setTimeout(resolve,Math.min(5000,500*(attempt+1))));
+  }
+  return result;
+}
+
 export async function signIn(port,origin,credentials) {
-  const login=await codexRequest(port,origin,'/api/auth/key',{key:credentials.key});
+  const login=await codexRetry(port,origin,'/api/auth/key',{key:credentials.key});
   if(login.status!==200||!login.cookies.length) throw failure('AGENT_CONSOLE_LOGIN_FAILED');
   const cookies=login.cookies.map(item=>item.split(';',1)[0]).join('; ');
-  const admin=await codexRequest(port,origin,'/api/auth/admin',{password:credentials.password},cookies);
+  // 登录票据只发一次给 admin 校验，重试时复用同一批 cookie。
+  const admin=await codexRetry(port,origin,'/api/auth/admin',{password:credentials.password},cookies);
   if(admin.status!==200||!admin.data?.admin) throw failure('AGENT_CONSOLE_ADMIN_FAILED');
   return {cookies:[...login.cookies,...admin.cookies],session:cookies};
 }
