@@ -17,7 +17,7 @@ import * as results from '../../packages/domain/results.js';
 import accountLimits from '../../packages/contracts/account-limits.json' with {type:'json'};
 import { adminMailConfigured, browserActor, changePassword, createToken, deleteMember, deleteToken, login, orgAdmin, resetMemberPassword, revokeToken, setMember, sha, tokenActor, tokenMcpActivity, tokens, updateMemberSettings } from '../../packages/auth/index.js';
 import { invoke } from '../../packages/domain/service.js';
-import { executeWrite } from '../../packages/domain/journal.js';
+import { auditFailure, executeWrite } from '../../packages/domain/journal.js';
 import { HubError, errorBody, ensure, hidden } from '../../packages/domain/errors.js';
 import { projects, projectRoles, visibleTask } from '../../packages/domain/access.js';
 import { artifactDirectory, artifactPreview, download, storeUpload } from '../../packages/domain/artifacts.js';
@@ -80,13 +80,26 @@ const assetType={'.js':'text/javascript; charset=utf-8','.css':'text/css; charse
 const protoProtocol=key=>createHash('sha256').update(key).digest();
 const expectedProxy=proxyKey?protoProtocol(proxyKey):null;
 
-function rate(key,limit,ms) {
+// 撞到限流时记一条审计，写清楚是哪个桶、当时计数。同一个桶每分钟最多记一条，
+// 客户端真在刷量时也不会把审计表冲爆；凭据和请求内容都不进这条记录。
+const rateNotes=new Map();
+function noteRateLimit(key,count,limit,context) {
+  const now=Date.now();
+  if(now-(rateNotes.get(key)||0)<60000) return;
+  rateNotes.set(key,now);
+  const bucket=key.split(':')[0];
+  const who=context?.actor?.id||context?.ip||null;
+  void auditFailure(context?.actor?{id:context.actor.id}:null,'rate_limit',
+    [bucket,count+'/'+limit,who].filter(Boolean).join(':')).catch(()=>{});
+}
+function rate(key,limit,ms,context=null) {
   const now=Date.now();
   const entry=slots.get(key);
   if(!entry || entry.until<now) slots.set(key,{count:1,until:now+ms});
   else {
     ensure(entry.count<limit,'RATE_LIMIT','请求过于频繁，请稍后重试',429);
     entry.count++;
+    noteRateLimit(key,entry.count+1,limit,context);
   }
 }
 const timer=setInterval(()=>{for(const [key,value] of slots) if(value.until<Date.now()) slots.delete(key);},60000);
@@ -137,16 +150,16 @@ async function browser(request) {
   const actor=await browserActor(cookie(request));
   ensure(actor,'UNAUTHENTICATED','请登录组织账号',401);
   // 工作台一屏会并发拉多个面板，多标签页/手机上更容易短时突增；限流只挡异常刷量，不挡正常使用。
-  rate('web:'+actor.id,900,60000);
+  rate('web:'+actor.id,900,60000,{actor,ip:peer(request)});
   return actor;
 }
 async function apiToken(request,scope,access) {
   secureApi(request,scope);
-  rate('edge:'+scope+':'+peer(request),4800,60000);
+  rate('edge:'+scope+':'+peer(request),4800,60000,{ip:peer(request)});
   const authorization=access===undefined?request.headers.authorization:'Bearer '+access;
   const actor=await tokenActor(authorization,scope);
   ensure(actor,'UNAUTHENTICATED','需要有效的组织访问令牌',401);
-  rate(scope+':'+actor.id,600,60000);
+  rate(scope+':'+actor.id,600,60000,{actor,ip:peer(request)});
   return actor;
 }
 function setCookie(reply,request,value,maxAge) {
