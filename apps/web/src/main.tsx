@@ -99,6 +99,8 @@ function Layout({me}:{me:Identity}){
         void cache.invalidateQueries({queryKey:['hub'],predicate:query=>query.queryKey[1]!=='/me'});
       },300);
     });
+    // 服务端判断这次追上进度需要全量重取（离线太久）时通知一次；平时只按增量推。
+    events.addEventListener('resync',()=>void cache.invalidateQueries({queryKey:['hub']}));
     events.onerror=()=>void cache.invalidateQueries({queryKey:['hub','/me']});
     return()=>{events.close();clearTimeout(refill);};
   },[me.member.id,cache]);

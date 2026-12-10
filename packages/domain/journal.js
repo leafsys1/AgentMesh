@@ -13,6 +13,16 @@ export function requestHash(input) {
   return createHash('sha256').update(json(canonical(input))).digest('hex');
 }
 
+// 页面刚加载时数据本来就是新的，从头重放历史事件只会把每条历史事件变一次全量重取。
+// 没有游标的新连接从当前队尾开始；断线重连带 Last-Event-ID，仍然增量补齐。
+export const RESYNC_GAP = 200;
+export function eventStartCursor(provided, head) {
+  if(provided===undefined||provided===null||provided==='') return head;
+  const value=Number(provided);
+  return Number.isSafeInteger(value)&&value>=0?value:head;
+}
+export const eventNeedsResync = (cursor,head) => head-cursor > RESYNC_GAP;
+
 export function event(cx,actor,kind,taskId,refs={},bindingId=null) {
   return cx.query('INSERT INTO events(task_id,member_id,binding_id,kind,refs,source) VALUES($1,$2,$3,$4,$5,$6)',
     [taskId,actor.id,bindingId,kind,json(refs),actor.source]);

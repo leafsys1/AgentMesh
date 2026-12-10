@@ -417,7 +417,10 @@ export async function runReport(cx,actor,input) {
   await event(cx,actor,'run_reported',task.id,{run_id:input.run_id,epoch:input.epoch,checkpoint_id:checkpoint.id},binding.id);
   if(binding.policy.allow_wiki_derivation||binding.policy.allow_memory_derivation) await job(cx,'derive','checkpoint:'+checkpoint.id,{checkpoint_id:checkpoint.id});
   const localizationQueued=await queueCheckpointLocalization(cx,task,binding,checkpoint,report);
-  if(blocked&&!input.preserve_state) await notify(cx,task.id,task.owner_id,'blocker','blocker:'+checkpoint.id);
+  // 暂停/阻塞的任务每次检查点都会命中这里；按「任务+日期」去重，避免同一件事反复提醒。
+  if(blocked&&!input.preserve_state) await notify(cx,task.id,task.owner_id,'blocker',
+    'blocker:'+task.id+':'+new Intl.DateTimeFormat('sv-SE',{timeZone:process.env.HUB_TIMEZONE||'Asia/Shanghai',
+      year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date()));
   return writeResult(task.id,{checkpoint,artifacts,git_commits:commits,task_version:task.version+1,
     ...(localizationQueued?{checkpoint_localization:'queued'}:{}),next:'保留最新任务版本。达到全部验收条件后才提交审核。'});
 }

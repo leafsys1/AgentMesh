@@ -17,7 +17,7 @@ import * as results from '../../packages/domain/results.js';
 import accountLimits from '../../packages/contracts/account-limits.json' with {type:'json'};
 import { adminMailConfigured, browserActor, changePassword, createToken, deleteMember, deleteToken, login, orgAdmin, resetMemberPassword, revokeToken, setMember, sha, tokenActor, tokenMcpActivity, tokens, updateMemberSettings } from '../../packages/auth/index.js';
 import { invoke } from '../../packages/domain/service.js';
-import { auditFailure, executeWrite } from '../../packages/domain/journal.js';
+import { auditFailure, eventNeedsResync, eventStartCursor, executeWrite } from '../../packages/domain/journal.js';
 import { HubError, errorBody, ensure, hidden } from '../../packages/domain/errors.js';
 import { projects, projectRoles, visibleTask } from '../../packages/domain/access.js';
 import { artifactDirectory, artifactPreview, download, storeUpload } from '../../packages/domain/artifacts.js';
@@ -839,16 +839,23 @@ app.get('/api/v1/system',async r=>{
 });
 app.get('/api/v1/events',async (r,reply)=>{
   const actor=await browser(r);
-  const cursor = z.string().regex(/^\d{1,16}$/).parse(String(r.headers['last-event-id']||r.query.cursor||'0'));
+  const supplied=r.headers['last-event-id']??r.query.cursor;
+  const cursor=supplied===undefined?null:z.string().regex(/^\d{1,16}$/).parse(String(supplied));
+  const head=await one('SELECT COALESCE(max(id),0)::int AS id FROM events');
+  let start=eventStartCursor(cursor??undefined,head.id);
   reply.hijack();
   const stream=reply.raw;
   stream.writeHead(200,{'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-cache','X-Accel-Buffering':'no',
     'X-Content-Type-Options':'nosniff'});
-  let last=cursor;
+  let last=start;
   const abort=new AbortController();
   stream.once('close',()=>abort.abort());
   const end=Date.now()+55000;
   try {
+    // 客户端落后太多（长时间离线）时，让它先做一次全量重取，之后仍按增量继续。
+    if(eventNeedsResync(start,head.id)) {
+      stream.write('event: resync\ndata: '+JSON.stringify({from:start,head:head.id})+'\n\n');
+    }
     while (!abort.signal.aborted && Date.now()<end) {
       if(!await browserActor(actor.session)) break;
       const rows=await many(`SELECT e.id,e.kind,e.task_id,e.created_at FROM events e JOIN tasks t ON t.id=e.task_id
