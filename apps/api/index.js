@@ -32,7 +32,7 @@ import {attachment,createKnowledgeAttachment,readKnowledgeUpload} from '../../pa
 import knowledgeFiles from '../../packages/contracts/knowledge-files.json' with {type:'json'};
 import * as reports from '../../packages/domain/reports.js';
 import reportDraft from '../../packages/contracts/report-draft.json' with {type:'json'};
-import {dailyDate,dailyNotices,dailyRuns,markDailyNotice,queueDaily} from '../../packages/domain/daily.js';
+import {dailyDate,dailyNotices,dailyRuns,markAllDailyNotices,markDailyNotice,queueDaily} from '../../packages/domain/daily.js';
 import {dailyModelStatus} from '../../packages/knowledge/daily-compilation.js';
 import {taskLogs} from '../../packages/domain/task-logs.js';
 import {readLogPage} from '../../packages/domain/log-pagination.js';
@@ -811,6 +811,12 @@ app.get('/api/v1/notifications',async r=>{
     WHERE n.member_id=$1 AND ${visibleTask} ORDER BY n.created_at DESC LIMIT 100`,[actor.id]);
   const generation=await dailyNotices(db,actor);
   return {notifications:[...notices,...generation].sort((a,b)=>b.created_at-a.created_at).slice(0,100)};
+});
+app.post('/api/v1/notifications/read-all',async r=>{
+  const actor=await browser(r);
+  const marked=await db.query(`UPDATE notifications SET read_at=now() WHERE member_id=$1 AND read_at IS NULL RETURNING id`,[actor.id]);
+  await markAllDailyNotices(db,actor);
+  return {marked:marked.rowCount};
 });
 app.post('/api/v1/notifications/:id/read',async r=>{
   const actor=await browser(r);

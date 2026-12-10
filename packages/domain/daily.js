@@ -158,6 +158,12 @@ export async function dailyNotices(cx,actor) {
       error==='DAILY_SOURCE_CHANGED'?'来源已有变动，请重新整理。':'本次生成未完成，请重新提交。'}));
 }
 
+export function markAllDailyNotices(cx,actor) {
+  return cx.query(`INSERT INTO daily_notice_reads(job_id,member_id)
+    SELECT j.id,$1 FROM jobs j WHERE ${completedNotice}
+    ON CONFLICT(job_id,member_id) DO UPDATE SET read_at=now()`,[actor.id]);
+}
+
 export function markDailyNotice(cx,actor,id) {
   return cx.query(`INSERT INTO daily_notice_reads(job_id,member_id)
     SELECT j.id,$1 FROM jobs j WHERE j.id=$2 AND ${completedNotice}

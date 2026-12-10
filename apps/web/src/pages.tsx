@@ -901,12 +901,22 @@ export function MembersPage({me}:{me:Identity}){
 export function NotificationsPage(){
   const data=useData('/notifications'),cache=useQueryClient();
   const [error,setError]=useState<unknown>(null);
+  const [busy,setBusy]=useState(false);
+  const unread=(data.data?.notifications||[]).filter((item:Row)=>!item.read_at).length;
   async function mark(id:string){
     setError(null);
     try{await api('/notifications/'+id+'/read','POST',{});await cache.invalidateQueries({queryKey:['hub','/notifications']});}
     catch(error){setError(error);}
   }
-  return <><ReadingHeader description="任务提醒和知识、日报生成结果"/>
+  async function markAll(){
+    setError(null);setBusy(true);
+    try{await api('/notifications/read-all','POST',{});await cache.invalidateQueries({queryKey:['hub','/notifications']});}
+    catch(error){setError(error);}
+    finally{setBusy(false);}
+  }
+  return <><ReadingHeader description="任务提醒和知识、日报生成结果"
+    actions={<button className="button primary" disabled={busy||!unread} onClick={()=>void markAll()}>
+      {busy?'正在标记…':unread?'全部已读（'+unread+'）':'没有未读'}</button>}/>
     <div className="reading-scroll"><Panel title="我的通知"><ErrorMessage error={data.error||error}/>
       {data.data?.notifications.length?data.data.notifications.map((item:Row)=><article className="summary notification" key={item.id}>
         {item.kind==='daily_generation'?<div>
