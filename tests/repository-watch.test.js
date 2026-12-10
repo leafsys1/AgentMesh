@@ -6,7 +6,9 @@ process.env.DATABASE_URL='postgres://unreachable.invalid/unused';
 const {setRepositoryWatch,repositoryWatch}=await import('../packages/domain/repositories.js');
 
 function scripted(steps) {
-  return {async query(sql,values=[]) {
+  // 只接受 (sql, values)：第三个参数说明有人把事务连接当回调传给了 pg。
+  return {async query(sql,values=[],...rest) {
+    assert.equal(rest.length,0,'query() 不应有第三个参数: '+sql);
     const step=steps.shift();
     assert.ok(step,'Unexpected query: '+sql);
     if(step.sql)assert.match(sql,step.sql);

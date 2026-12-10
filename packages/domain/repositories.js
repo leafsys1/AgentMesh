@@ -81,9 +81,9 @@ export async function setRepositoryWatch(cx,actor,input) {
     const known=await many('SELECT id FROM members WHERE id=ANY($1::text[]) AND active',[ids],cx);
     ensure(known.length===ids.length,'NOT_FOUND_OR_NOT_VISIBLE','有成员不存在或已停用',404);
   }
-  await cx.query('DELETE FROM repository_watch WHERE NOT (member_id=ANY($1::text[]))',[ids],cx);
+  await cx.query('DELETE FROM repository_watch WHERE NOT (member_id=ANY($1::text[]))',[ids]);
   if(ids.length) await cx.query(`INSERT INTO repository_watch(member_id)
-    SELECT unnest($1::text[]) ON CONFLICT(member_id) DO NOTHING`,[ids],cx);
+    SELECT unnest($1::text[]) ON CONFLICT(member_id) DO NOTHING`,[ids]);
   return {data:{member_ids:ids}};
 }
 
