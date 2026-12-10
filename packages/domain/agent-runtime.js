@@ -236,13 +236,14 @@ export function codexRequest(port,origin,url,body,cookie) {
 
 // 实例自身的限额（每分钟 API 次数）撞上时会返回 429；这属于“稍后再试”，
 // 不能当成打开失败，否则用户看到的是“智能体暂时无法连接”。按 Retry-After 退避重试。
-const RETRYABLE_STATUS = 429;
-async function codexRetry(port,origin,url,body,cookie,{attempts=3}={}) {
+const RETRYABLE = status => status===429;
+export async function codexRetry(port,origin,url,body,cookie,{attempts=3,request=codexRequest,sleep}= {}) {
+  const wait=(ms)=>sleep?sleep(ms):new Promise(resolve=>setTimeout(resolve,ms));
   let result;
   for(let attempt=0;attempt<attempts;attempt++) {
-    result=await codexRequest(port,origin,url,body,cookie);
-    if(!RETRYABLE_STATUS.includes(result.status)) return result;
-    await new Promise(resolve=>setTimeout(resolve,Math.min(5000,500*(attempt+1))));
+    result=await request(port,origin,url,body,cookie);
+    if(!RETRYABLE(result?.status)) return result;
+    if(attempt<attempts-1) await wait(Math.min(5000,500*(attempt+1)));
   }
   return result;
 }
