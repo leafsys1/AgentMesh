@@ -136,16 +136,17 @@ async function browser(request) {
   browserOrigin(request);
   const actor=await browserActor(cookie(request));
   ensure(actor,'UNAUTHENTICATED','请登录组织账号',401);
-  rate('web:'+actor.id,270,60000);
+  // 工作台一屏会并发拉多个面板，多标签页/手机上更容易短时突增；限流只挡异常刷量，不挡正常使用。
+  rate('web:'+actor.id,900,60000);
   return actor;
 }
 async function apiToken(request,scope,access) {
   secureApi(request,scope);
-  rate('edge:'+scope+':'+peer(request),1200,60000);
+  rate('edge:'+scope+':'+peer(request),4800,60000);
   const authorization=access===undefined?request.headers.authorization:'Bearer '+access;
   const actor=await tokenActor(authorization,scope);
   ensure(actor,'UNAUTHENTICATED','需要有效的组织访问令牌',401);
-  rate(scope+':'+actor.id,180,60000);
+  rate(scope+':'+actor.id,600,60000);
   return actor;
 }
 function setCookie(reply,request,value,maxAge) {
