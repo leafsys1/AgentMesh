@@ -53,16 +53,19 @@ export async function taskGitCommits(cx,taskId) {
   return commits.map(commitView);
 }
 
-// 管理员删除登记错的仓库：部门级与项目级登记、以及它的 GitHub 抓取缓存一起清掉。
+// 删除登记错的仓库：部门级/项目级登记与抓取缓存清掉，同时把该仓库下的提交记录归档
+// （withdrawn_at 软删除），否则看板仍会把“只在提交里出现过”的仓库列出来。
 export async function deleteRepository(cx,actor,input) {
   ensure(actor.role==='owner','FORBIDDEN','只有组织所有者可以删除仓库',403);
   const org=await cx.query('DELETE FROM organization_repositories WHERE repository=$1 RETURNING repository',[input.repository]);
   const project=await cx.query('DELETE FROM project_repositories WHERE repository=$1 RETURNING project_id',[input.repository]);
+  const commits=await cx.query(`UPDATE task_git_commits SET withdrawn_at=now()
+    WHERE repository=$1 AND withdrawn_at IS NULL RETURNING id`,[input.repository]);
   await cx.query('DELETE FROM github_feed_items WHERE repository=$1',[input.repository]);
   await cx.query('DELETE FROM github_feed_state WHERE repository=$1',[input.repository]);
   const scopes=org.rowCount+project.rowCount;
-  ensure(scopes,'NOT_FOUND_OR_NOT_VISIBLE','未找到该仓库登记',404);
-  return {data:{deleted:input.repository,scopes}};
+  ensure(scopes||commits.rowCount,'NOT_FOUND_OR_NOT_VISIBLE','未找到该仓库登记或提交记录',404);
+  return {data:{deleted:input.repository,scopes,commits:commits.rowCount}};
 }
 
 export async function repositorySave(cx,actor,input) {
@@ -81,6 +84,9 @@ export async function repositorySave(cx,actor,input) {
 }
 
 export async function repositoryGeneral(cx,actor,input) {
+  // 新增部门仓库是管理动作；具体项目仍由项目成员在项目里登记。
+  if(input.expected_version===undefined&&!['owner','admin'].includes(actor.role))
+    ensure(false,'FORBIDDEN','只有管理员可以登记新仓库',403);
   if(actor.role==='viewer') throw forbid();
   const label=credentialFree(input.label||input.repository),notes=credentialFree(input.notes);
   const share=gitSharing(actor,input);

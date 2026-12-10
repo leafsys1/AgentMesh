@@ -172,7 +172,7 @@ export function RepositoriesPage({me}:{me:Identity}){
         <option value="">全部员工</option>{directory.data?.members.map(m=><option key={m.id} value={m.id}>{m.name}</option>)}
       </select><button className="button">搜索</button>
     </form>}
-      actions={<>{me.member.role!=='viewer'&&<button className="button" onClick={()=>setCatalog({general:true})}>登记仓库</button>}
+      actions={<>{['owner','admin'].includes(me.member.role)&&<button className="button" onClick={()=>setCatalog({general:true})}>登记仓库</button>}
         {me.member.role!=='viewer'&&<button className="button primary" onClick={()=>setRecord(true)}><Icon name="plus"/> 登记提交</button>}</>}/>}
     <div className="reading-table" key={selected||filters.toString()}>
     {selected?<section className="panel repository-detail">
@@ -209,8 +209,9 @@ export function RepositoriesPage({me}:{me:Identity}){
     </div>
     {removing&&<DangerConfirm title={'删除仓库 '+removing.label} confirm={removing.repository}
       close={()=>setRemoving(null)} action={(key)=>write('/repositories',{repository:removing.repository},'DELETE',key)}>
-      <p>将移除 <strong>{removing.repository}</strong> 的部门级与项目级登记，以及它的 GitHub 抓取缓存。</p>
-      <p className="muted">已登记的提交记录和任务不受影响；如果只是名称或说明写错，请用「编辑仓库」修正。</p>
+      <p>将移除 <strong>{removing.repository}</strong> 的部门级与项目级登记和 GitHub 抓取缓存，
+        并把该仓库下的提交记录归档（不再显示在看板，数据仍保留）。</p>
+      <p className="muted">任务本身不受影响；如果只是名称或说明写错，请用「编辑仓库」修正。</p>
     </DangerConfirm>}
     {catalog&&<ActionForm title={catalog.version?'编辑仓库':'登记仓库'} close={()=>setCatalog(null)} action={(v,key)=>write(catalog.general?'/repositories/general':'/repositories',{
       project_id:catalog.general?undefined:catalog.project_id,repository:catalog.repository||val(v,'repository'),

@@ -49,6 +49,7 @@ test('组织所有者（owner）同样可以删除仓库',async()=>{
   const cx=scripted([
     {sql:/DELETE FROM organization_repositories/,rowCount:1},
     {sql:/DELETE FROM project_repositories/,rowCount:0},
+    {sql:/UPDATE task_git_commits SET withdrawn_at/,rowCount:0},
     {sql:/DELETE FROM github_feed_items/},
     {sql:/DELETE FROM github_feed_state/},
   ]);
@@ -117,23 +118,38 @@ test('删除仓库会清掉部门级、项目级登记和抓取缓存',async()=>
   const cx=scripted([
     {sql:/DELETE FROM organization_repositories/,rowCount:1},
     {sql:/DELETE FROM project_repositories/,rowCount:2},
+    {sql:/UPDATE task_git_commits SET withdrawn_at/,rowCount:4},
     {sql:/DELETE FROM github_feed_items/,inspect:values=>calls.push(values[0])},
     {sql:/DELETE FROM github_feed_state/,inspect:values=>calls.push(values[0])},
   ]);
   const {data}=await deleteRepository(cx,admin,{repository:'owner/repo'});
-  assert.deepEqual(data,{deleted:'owner/repo',scopes:3});
+  assert.deepEqual(data,{deleted:'owner/repo',scopes:3,commits:4});
   assert.deepEqual(calls,['owner/repo','owner/repo']);
   cx.done();
 });
 
-test('仓库没有登记时报未找到',async()=>{
+test('既没有登记也没有提交记录时报未找到',async()=>{
   const cx=scripted([
     {sql:/DELETE FROM organization_repositories/,rowCount:0},
     {sql:/DELETE FROM project_repositories/,rowCount:0},
+    {sql:/UPDATE task_git_commits SET withdrawn_at/,rowCount:0},
     {sql:/DELETE FROM github_feed_items/},
     {sql:/DELETE FROM github_feed_state/},
   ]);
   await assert.rejects(deleteRepository(cx,admin,{repository:'a/b'}),
     error=>error.code==='NOT_FOUND_OR_NOT_VISIBLE');
+  cx.done();
+});
+
+test('只在提交里出现过的仓库（没有登记）也能删除：归档提交记录',async()=>{
+  const cx=scripted([
+    {sql:/DELETE FROM organization_repositories/,rowCount:0},
+    {sql:/DELETE FROM project_repositories/,rowCount:0},
+    {sql:/UPDATE task_git_commits SET withdrawn_at/,rowCount:3},
+    {sql:/DELETE FROM github_feed_items/},
+    {sql:/DELETE FROM github_feed_state/},
+  ]);
+  const {data}=await deleteRepository(cx,{id:'admin',role:'owner'},{repository:'btxeplore/recursive-kernel-finder'});
+  assert.deepEqual(data,{deleted:'btxeplore/recursive-kernel-finder',scopes:0,commits:3});
   cx.done();
 });
