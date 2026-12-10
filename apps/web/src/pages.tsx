@@ -861,6 +861,10 @@ export function MembersPage({me}:{me:Identity}){
               <span className="chip" key={id} title={id}>{memberNames.get(id)||id}</span>)}</div>:<p className="muted">暂无成员</p>}
           {!g.all_members&&<button className="button small" onClick={()=>setModal({kind:'group',row:g})}>编辑群组</button>}</article>)}
       </Panel>
+      <Panel title="通知设置" aside={<span className="sub">PR / Issue 评论</span>}>
+        <p className="muted">选中的成员，在其登记过的仓库收到新的 PR 或 Issue 评论时，会收到邮件和站内通知。</p>
+        <RepositoryWatchForm me={me}/>
+      </Panel>
     </div>
     <Panel title="后台状态" aside={<Link className="button small" to="/audit">查看审计</Link>}>
       <div className="facts stacked"><span>Hindsight <Badge value={system.data?.hindsight?.state||'unknown'}/></span>
@@ -935,6 +939,39 @@ export function NotificationsPage(){
       </article>):!data.isPending&&<Empty title="暂无站内通知"/>}
     </Panel></div></>;
 }
+function RepositoryWatchForm({me}:{me:Identity}){
+  const people=useData<{members:Row[]}>('/members');
+  const watch=useData<{watchers:Row[]}>('/repository-watch');
+  const cache=useQueryClient();
+  const [picked,setPicked]=useState<Set<string>|null>(null);
+  const [busy,setBusy]=useState(false),[saved,setSaved]=useState(''),[error,setError]=useState<unknown>(null);
+  const current=new Set((watch.data?.watchers||[]).map((row:Row)=>row.member_id as string));
+  const selected=picked??current;
+  const canEdit=['owner','admin'].includes(me.member.role);
+  const toggle=(id:string)=>{const next=new Set(selected);next.has(id)?next.delete(id):next.add(id);setPicked(next);setSaved('');};
+  async function save(){
+    setBusy(true);setError(null);setSaved('');
+    try{
+      await api('/repository-watch','POST',{client_request_id:crypto.randomUUID(),member_ids:[...selected]});
+      await cache.invalidateQueries({queryKey:['hub','/repository-watch']});
+      setPicked(null);setSaved('已保存通知设置。');
+    }catch(err){setError(err);}finally{setBusy(false);}
+  }
+  if(watch.isPending)return <Loading/>;
+  return <div className="member-field">
+    {saved&&<div className="notice-ok" role="status">{saved}</div>}
+    <ErrorMessage error={watch.error||error}/>
+    <div className="member-picker" role="group" aria-label="接收 PR 和 Issue 评论通知的成员">
+      {(people.data?.members||[]).filter((m:Row)=>m.active!==false).map((m:Row)=><label className="member-option" key={m.id}>
+        <input type="checkbox" checked={selected.has(m.id)} disabled={!canEdit||busy} onChange={()=>toggle(m.id)}/>
+        <span>{m.name}<small className="sub">{m.id}</small></span></label>)}
+    </div>
+    {canEdit?<div className="row-actions">
+      <button className="button" disabled={busy||picked===null} onClick={()=>void save()}>{busy?'正在保存…':'保存通知设置'}</button>
+    </div>:<p className="muted">只有管理员可以修改通知设置。</p>}
+  </div>;
+}
+
 export function AuditPage(){
   const [page,setPage]=useState(1),[limit,setLimit]=useState(defaultLogPageSize);
   const data=useData<{events:Row[];pagination:LogPagination}>('/audit-events?'+new URLSearchParams({page:String(page),limit:String(limit)}));

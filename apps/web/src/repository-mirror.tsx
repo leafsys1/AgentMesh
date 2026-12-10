@@ -5,7 +5,7 @@ import {Empty,ErrorMessage,Field,Icon,Link,Loading,bytes,go,useData,type Row} fr
 import './markdown-document.css';
 
 type Ref={kind:'branch'|'tag'|'commit';name:string;sha:string};
-type Entry={name:string;sha:string;kind:'directory'|'file'|'symlink'|'submodule'};
+type Entry={name:string;sha:string;kind:'directory'|'file'|'symlink'|'submodule';url?:string|null};
 type MirrorView={ref?:string;kind?:Ref['kind'];path?:string};
 type MirrorData={refs:Ref[];selected:Ref|null;preferred?:string;path:string;entry:Entry|null;entries?:Entry[];
   bytes?:number;source?:string;format?:'markdown'|'text'|'html'|'pdf'|'image'|'binary'};
@@ -89,8 +89,11 @@ function TreeNode({row,reference,path,entry,active}:{row:Row;reference:Ref;path:
     <div className="repository-tree-row">
       {directory?<button type="button" aria-label={(expanded?'折叠':'展开')+entry.name} aria-expanded={expanded}
         onClick={()=>setExpanded(!expanded)}><Icon name={expanded?'down':'right'}/></button>:<span className="repository-tree-spacer"/>}
-      <Link to={repositoryMirrorUrl(row,viewFor(reference,path))} aria-current={active===path?'page':undefined} title={entry.name}>
-        <Icon name={directory?'files':entry.kind==='file'?'artifact':'link'}/><span>{entry.name}</span></Link>
+      {entry.kind==='submodule'&&entry.url?
+        <a href={entry.url} target="_blank" rel="noreferrer" title={entry.name+' · 打开外部仓库'}>
+          <Icon name="link"/><span>{entry.name}</span></a>:
+        <Link to={repositoryMirrorUrl(row,viewFor(reference,path))} aria-current={active===path?'page':undefined} title={entry.name}>
+          <Icon name={directory?'files':entry.kind==='file'?'artifact':'link'}/><span>{entry.name}</span></Link>}
     </div>
     {directory&&expanded&&<><ErrorMessage error={data.error}/>
       {data.isPending?<Loading/>:<TreeNodes row={row} reference={reference} folder={path} active={active} entries={data.data?.entries||[]}/>}</>}
@@ -111,13 +114,15 @@ function MirrorFile({row,data,reference}:{row:Row;data:MirrorData;reference:Ref}
   </div>;
 }
 
-export function RepositoryMirror({row,route}:{row:Row;route:string}){
+export function RepositoryMirror({row,route,onEntry}:{row:Row;route:string;onEntry?:(kind:string|null)=>void}){
   const query=new URLSearchParams(route.split('?')[1]);
   const kind=query.get('kind');
   const request:MirrorView={ref:query.get('ref')||undefined,
     kind:kind==='branch'||kind==='tag'||kind==='commit'?kind:undefined,path:query.get('path')??undefined};
   const view=useData<MirrorData>(mirrorApi(row,request),true,60000);
   const data=view.data,selected=data?.selected;
+  const kindOfEntry=data?.entry?.kind||null;
+  useEffect(()=>{onEntry?.(kindOfEntry);},[kindOfEntry]);
   const root=useData<MirrorData>(mirrorApi(row,selected?viewFor(selected,''):{path:''}),Boolean(selected)&&data?.path!=='',60000);
   if(view.isPending)return <Loading/>;
   if(view.error)return <><ErrorMessage error={view.error}/><Link to={repositoryMirrorUrl(row)}>返回镜像首页</Link></>;

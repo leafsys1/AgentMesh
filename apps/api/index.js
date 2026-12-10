@@ -573,6 +573,12 @@ app.get('/api/v1/repository-mirror/content',async (r,reply)=>{
 app.post('/api/v1/repositories',r=>operation(r,'repository_save',repositories.repositorySave,
   shape({...req,project_id:id,repository:githubRepository,label:text(120),notes:text(2000,0),
     share_git_metadata:z.boolean().optional(),share_mirror:z.boolean().optional(),expected_version:z.number().int().positive().optional()})));
+app.get('/api/v1/repository-watch',async r=>{
+  const actor=await browser(r);
+  return transaction(cx=>repositories.repositoryWatch(cx,actor));
+});
+app.post('/api/v1/repository-watch',r=>operation(r,'repository_watch',repositories.setRepositoryWatch,
+  shape({...req,member_ids:z.array(z.string().min(1).max(32)).max(200)})));
 app.delete('/api/v1/repositories',r=>operation(r,'repository_delete',repositories.deleteRepository,
   shape({...req,repository:z.string().min(3).max(256).regex(/^[\w.-]+\/[\w.-]+$/)})));
 app.post('/api/v1/repositories/general',r=>operation(r,'repository_general',repositories.repositoryGeneral,

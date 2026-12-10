@@ -186,7 +186,7 @@ export function OverviewPage({ me }: { me: Identity }) {
             <span className="overview-head-actions">
               {me.member.role !== 'viewer' && <button className="button primary small" onClick={() => setCreating(true)}><Icon name="plus" /> 新建成果</button>}
               <Link className="button small" to="/results">全部成果</Link>
-              <Link className="button small" to="/repositories">仓库看板</Link>
+  
             </span>
           </h3>
           <div className="overview-scroll"><ResultZone results={results} /></div>

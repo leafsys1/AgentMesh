@@ -72,6 +72,32 @@ async function listTree(cwd,object){
   }).sort((a,b)=>Number(b.kind==='directory')-Number(a.kind==='directory')||a.name.localeCompare(b.name));
 }
 
+// 子模块条目只带 sha，没有地址；从仓库根的 .gitmodules 里补出可点开的外站链接。
+async function submoduleTargets(mirror){
+  let raw;
+  try{ raw=await gitCommand(['show',mirror.selected.sha+':.gitmodules'],{cwd:mirror.cwd}); }
+  catch{ return new Map(); }
+  const targets=new Map();
+  let current=null;
+  for(const line of String(raw).split('\n')){
+    const name=/^\s*\[submodule\s+"([^"]+)"\]/.exec(line);
+    if(name){ current=name[1]; targets.set(current,{path:null,url:null}); continue; }
+    const field=/^\s*(path|url)\s*=\s*(.+?)\s*$/.exec(line);
+    if(field&&current) targets.get(current)[field[1]]=field[2];
+  }
+  const byPath=new Map();
+  for(const value of targets.values()) if(value.path&&value.url) byPath.set(value.path.replace(/^\/+|\/+$/g,''),normalizeGitUrl(value.url));
+  return byPath;
+}
+
+function normalizeGitUrl(url){
+  const scp=/^git@([^:]+):(.+?)(?:\.git)?$/.exec(url);
+  if(scp) return 'https://'+scp[1]+'/'+scp[2].replace(/\.git$/,'');
+  const ssh=/^ssh:\/\/git@([^/]+)\/(.+?)(?:\.git)?$/.exec(url);
+  if(ssh) return 'https://'+ssh[1]+'/'+ssh[2].replace(/\.git$/,'');
+  return url.replace(/\.git$/,'');
+}
+
 async function mirrorEntry(mirror,filename){
   let entry={sha:mirror.selected.sha,kind:'directory',name:''};
   for(const segment of filename?filename.split('/'):[]){
@@ -102,7 +128,16 @@ export async function browseMirror(cx,actor,input){
   const filename=treePath(input.path??mirror.home??'');
   const entry=await mirrorEntry(mirror,filename);
   const result={...context,path:filename,entry};
-  if(entry.kind==='directory')return {...result,entries:await listTree(mirror.cwd,entry.sha)};
+  if(entry.kind==='directory'){
+    const entries=await listTree(mirror.cwd,entry.sha);
+    if(entries.some(item=>item.kind==='submodule')) {
+      const targets=await submoduleTargets(mirror);
+      const base=filename?filename.split('/').filter(Boolean):[];
+      for(const item of entries) if(item.kind==='submodule')
+        item.url=targets.get([...base,item.name].join('/'))||null;
+    }
+    return {...result,entries};
+  }
   if(entry.kind==='submodule')return result;
   const {bytes,format}=await fileInfo(mirror,entry);
   if(format)return {...result,bytes,format};

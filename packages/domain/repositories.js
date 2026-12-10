@@ -68,6 +68,34 @@ export async function deleteRepository(cx,actor,input) {
   return {data:{deleted:input.repository,scopes,commits:commits.rowCount}};
 }
 
+// 谁接收仓库 PR/Issue 评论通知。读所有人可见，改只有 owner/admin。
+export async function repositoryWatch(cx,actor) {
+  const rows=await many('SELECT w.member_id,m.name FROM repository_watch w JOIN members m ON m.id=w.member_id ORDER BY m.name',[],cx);
+  return {watchers:rows.map(row=>({member_id:row.member_id,name:row.name}))};
+}
+
+export async function setRepositoryWatch(cx,actor,input) {
+  ensure(['owner','admin'].includes(actor.role),'FORBIDDEN','只有管理员可以修改通知设置',403);
+  const ids=[...new Set(input.member_ids)];
+  if(ids.length) {
+    const known=await many('SELECT id FROM members WHERE id=ANY($1::text[]) AND active',[ids],cx);
+    ensure(known.length===ids.length,'NOT_FOUND_OR_NOT_VISIBLE','有成员不存在或已停用',404);
+  }
+  await cx.query('DELETE FROM repository_watch WHERE NOT (member_id=ANY($1::text[]))',[ids],cx);
+  if(ids.length) await cx.query(`INSERT INTO repository_watch(member_id)
+    SELECT unnest($1::text[]) ON CONFLICT(member_id) DO NOTHING`,[ids],cx);
+  return {data:{member_ids:ids}};
+}
+
+// 评论通知只发给“订阅了、并且登记过这个仓库”的成员。
+async function repositoryWatchers(cx,repository) {
+  return many(`SELECT DISTINCT w.member_id FROM repository_watch w WHERE EXISTS(
+      SELECT 1 FROM organization_repositories r WHERE r.repository=$1 AND r.member_id=w.member_id
+      UNION ALL SELECT 1 FROM project_repositories p WHERE p.repository=$1 AND p.member_id=w.member_id)`,[repository],cx);
+}
+
+export {repositoryWatchers};
+
 export async function repositorySave(cx,actor,input) {
   const access=await project(cx,actor,input.project_id,true);
   if(access.rank<4) throw forbid();

@@ -33,10 +33,10 @@ export function job(cx,kind,key,payload) {
     [kind,key,json(payload)]);
 }
 
-export async function notify(cx, taskId, memberId, kind, key) {
+export async function notify(cx, taskId, memberId, kind, key, payload = null) {
   if (!memberId) return;
-  const notice=await one(`INSERT INTO notifications(member_id,task_id,kind,dedupe) VALUES($1,$2,$3,$4)
-    ON CONFLICT(dedupe) DO NOTHING RETURNING id`,[memberId,taskId,kind,key],cx);
+  const notice=await one(`INSERT INTO notifications(member_id,task_id,kind,dedupe,payload) VALUES($1,$2,$3,$4,$5)
+    ON CONFLICT(dedupe) DO NOTHING RETURNING id`,[memberId,taskId,kind,key,payload?json(payload):null],cx);
   if (notice) await job(cx,'email','email:'+notice.id,{notice_id:notice.id});
 }
 

@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { json, many, one } from '../database/index.js';
 import { projectRoles } from './access.js';
+import { notify } from './journal.js';
+import { repositoryWatchers } from './repositories.js';
 
 const API = 'https://api.github.com';
 const ITEMS_PER_REPO = 50;
@@ -82,6 +84,7 @@ export async function syncGitHubFeed(cx, repository) {
     if (response.status === 200 && Array.isArray(response.body)) {
       const cached = await many('SELECT * FROM github_feed_items WHERE repository=$1', [repository], cx);
       const byKey = new Map(cached.map(row => [row.kind + ':' + row.number, row]));
+      const fresh = [];
       // 未认证调用每小时只有 60 次，余量不足时本轮不再补取评论，只更新列表。
       let budget = response.remaining < 10 ? 0 : COMMENT_BUDGET;
       const seen = [];
@@ -94,10 +97,25 @@ export async function syncGitHubFeed(cx, repository) {
         seen.push([repository, kind, item.number, String(item.title || '').slice(0, 400), item.html_url,
           item.user?.login ?? null, item.state ?? 'open', Boolean(item.draft), Number(item.comments || 0),
           activity, item.created_at, result.comment ? json(result.comment) : null]);
+        // 有新评论（或评论从无到有）时通知订阅者；同一条评论只提醒一次。
+        if (result.comment && result.comment.url && result.comment.url !== existing?.latest_comment?.url) {
+          fresh.push({ repository, kind, number: item.number, title: String(item.title || '').slice(0, 200),
+            url: item.html_url, comment: result.comment });
+        }
       }
       // 只保留本次仍然 open 的条目，关闭的 PR/Issue 立刻从总览消失。
       await cx.query(`DELETE FROM github_feed_items WHERE repository=$1 AND NOT ((kind||':'||number)=ANY($2::text[]))`,
         [repository, seen.map(row => row[1] + ':' + row[2])]);
+      if (fresh.length) {
+        for (const watcher of await repositoryWatchers(cx, repository)) {
+          for (const item of fresh) {
+            await notify(cx, null, watcher.member_id, 'repo_comment',
+              'repo_comment:' + repository + ':' + item.kind + ':' + item.number + ':' + item.comment.url,
+              { repository, kind: item.kind, number: item.number, title: item.title, url: item.url,
+                author: item.comment.author, excerpt: item.comment.body, comment_url: item.comment.url });
+          }
+        }
+      }
       for (const row of seen) {
         await cx.query(`INSERT INTO github_feed_items(repository,kind,number,title,url,author,state,draft,comments,activity_at,opened_at,latest_comment,fetched_at)
           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,now())

@@ -155,18 +155,28 @@ async function deliveryReconcile(job) {
 }
 
 async function mail(job) {
-  const notice=await one(`SELECT n.id,n.member_id,n.task_id,m.name,m.role,m.email FROM notifications n
+  const notice=await one(`SELECT n.id,n.member_id,n.task_id,n.kind,n.payload,m.name,m.role,m.email FROM notifications n
     JOIN members m ON m.id=n.member_id AND m.active WHERE n.id=$1`,[job.payload.notice_id]);
-  if(!notice||!notice.task_id) return {state:'skipped'};
-  try { await taskAccess(db,{...notice,id:notice.member_id},notice.task_id); }
-  catch(error) { if(error.status===404) return {state:'skipped'}; throw error; }
+  if(!notice) return {state:'skipped'};
+  const repo=notice.payload?.repository;
+  if(!notice.task_id&&!repo) return {state:'skipped'};
+  if(notice.task_id) {
+    try { await taskAccess(db,{...notice,id:notice.member_id},notice.task_id); }
+    catch(error) { if(error.status===404) return {state:'skipped'}; throw error; }
+  }
   if(!process.env.HUB_SMTP_URL||!process.env.HUB_SMTP_FROM||!notice.email) return {state:'preview'};
   // A previous worker may have sent the email immediately before it exited.
   if(job.attempts>1) return {state:'delivery_unknown',error:'SMTP_OUTCOME_UNKNOWN'};
   const transport=nodemailer.createTransport(process.env.HUB_SMTP_URL,{connectionTimeout:10000,socketTimeout:15000});
+  const base=process.env.HUB_WEB_URL||'';
+  const subject=repo?(notice.payload?.kind==='pull'?'仓库有新的 PR 评论':'仓库有新的 Issue 评论'):'团队工作台有待处理事项';
+  const text=repo?[notice.payload?.repository+' #'+notice.payload?.number+' '+notice.payload?.title,
+    '评论人：'+(notice.payload?.author||'未知'),
+    (notice.payload?.excerpt||'').slice(0,400),
+    '查看：'+base+'/repositories?repository='+encodeURIComponent(repo)].join('\n')
+    :'请登录团队工作台查看通知。\n'+base+'/tasks/'+notice.task_id;
   try {
-    await transport.sendMail({from:process.env.HUB_SMTP_FROM,to:notice.email,subject:'团队工作台有待处理事项',
-      text:'请登录团队工作台查看通知。\n'+(process.env.HUB_WEB_URL||'')+'/tasks/'+notice.task_id,
+    await transport.sendMail({from:process.env.HUB_SMTP_FROM,to:notice.email,subject,text,
       messageId:'<'+notice.id+'@team-agent-hub>'});
     return {state:'sent'};
   } catch(error) {

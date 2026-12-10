@@ -47,10 +47,10 @@ function ReadmeBranchPicker({row}:{row?:Row}){
   </div>;
 }
 
-function RepositoryReadme({row,route}:{row?:Row;route:string}){
+function RepositoryReadme({row,route,onEntry}:{row?:Row;route:string;onEntry?:(kind:string|null)=>void}){
   const readme=row?.github?.readme;
   return <section className="repository-readme" aria-label="仓库 README">
-    {row?.can_browse_mirror?<RepositoryMirror row={row} route={route}/>:
+    {row?.can_browse_mirror?<RepositoryMirror row={row} route={route} onEntry={onEntry}/>:
       typeof readme?.markdown==='string'&&row?<><p className="muted repository-readme-scope">展示分支 · {readme.branch} · 仓库文件的浏览权限由仓库管理员设置</p>
         <RepositoryMarkdown source={readme.markdown} row={row} reference={{kind:'branch',name:readme.branch,sha:readme.sha}}
           path={readme.path||'README.md'}/></>:
@@ -163,6 +163,26 @@ export function RepositoriesPage({me}:{me:Identity}){
   if(member)detailParams.set('member_id',member);
   const detail=useData('/repositories?'+detailParams,Boolean(selected),20000);
   const active=detail.data?.repositories?.find((row:Row)=>row.repository===selected);
+  const [copied,setCopied]=useState(false);
+  const [entryKind,setEntryKind]=useState<string|null>(null);
+  useEffect(()=>setEntryKind(null),[route]);
+  // 原仓地址与复制地址都跟随当前浏览的分支和目录层级，而不是永远指向 main。
+  const routeQuery=new URLSearchParams(route.split('?')[1]);
+  const currentRef=routeQuery.get('ref')||active?.readme_branch||'';
+  const currentPath=(routeQuery.get('path')||'').replace(/^\/+|\/+$/g,'');
+  const githubLocation=(()=>{
+    if(!active)return '';
+    const base=active.url.replace(/\.git$/,'');
+    const segment=entryKind==='file'||entryKind==='symlink'?'blob':entryKind==='submodule'?'tree':'tree';
+    const ref=currentRef?encodeURIComponent(currentRef):'';
+    if(!ref)return base;
+    return [base,segment,ref,currentPath].filter(Boolean).join('/');
+  })();
+  async function copyRepositoryUrl(){
+    if(!active||!githubLocation)return;
+    try{await navigator.clipboard.writeText(githubLocation);setCopied(true);setTimeout(()=>setCopied(false),2000);}
+    catch{/* 浏览器拒绝剪贴板时保持按钮原样 */}
+  }
   const reset=()=>{setCursor(0);if(selected)go('/repositories');};
   return <>
     {!selected&&<ReadingHeader description="GitHub 仓库、提交与任务"
@@ -182,14 +202,14 @@ export function RepositoriesPage({me}:{me:Identity}){
         {tab==='readme'&&<ReadmeBranchPicker row={active}/>}
         <div className="row-actions repository-detail-actions">
           <GithubStatus github={active?.github} configured={Boolean(detail.data?.github_configured)} compact/>
-          {active&&<a className="button small" href={active.url} target="_blank" rel="noreferrer">GitHub 原仓</a>}
-          {active&&me.member.role!=='viewer'&&<button className="button small" onClick={()=>setRecord(true)}>登记提交</button>}
+          {active&&<a className="button small" href={githubLocation} target="_blank" rel="noreferrer">GitHub 原仓</a>}
+          {active&&<button className="button small" onClick={()=>void copyRepositoryUrl()}>{copied?'已复制':'复制仓库地址'}</button>}
           {active&&me.member.role==='owner'&&<button className="button small danger" onClick={()=>setRemoving(active)}>删除仓库</button>}
           <Link className="button small" to="/repositories">返回仓库</Link>
         </div>
       </header>
       <ErrorMessage error={detail.error}/>{detail.isPending?<Loading/>:tab==='manual'?<GitCommitTable commits={detail.data?.history||[]} mirror={active}/>:
-        tab==='readme'?<RepositoryReadme row={active} route={route}/>:active&&<GithubDetails repository={active} github={active.github} tab={tab}/>}
+        tab==='readme'?<RepositoryReadme row={active} route={route} onEntry={setEntryKind}/>:active&&<GithubDetails repository={active} github={active.github} tab={tab}/>}
     </section>:
     <Panel title="GitHub 仓库"><ErrorMessage error={board.error||directory.error}/>
       {board.isPending?<Loading/>:board.data?.repositories.length?<div className="table-scroll"><table className="table">
