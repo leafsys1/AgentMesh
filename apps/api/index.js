@@ -97,9 +97,11 @@ function rate(key,limit,ms,context=null) {
   const entry=slots.get(key);
   if(!entry || entry.until<now) slots.set(key,{count:1,until:now+ms});
   else {
-    ensure(entry.count<limit,'RATE_LIMIT','请求过于频繁，请稍后重试',429);
+    if(entry.count>=limit) {
+      noteRateLimit(key,entry.count+1,limit,context);
+      ensure(false,'RATE_LIMIT','请求过于频繁，请稍后重试',429);
+    }
     entry.count++;
-    noteRateLimit(key,entry.count+1,limit,context);
   }
 }
 const timer=setInterval(()=>{for(const [key,value] of slots) if(value.until<Date.now()) slots.delete(key);},60000);
