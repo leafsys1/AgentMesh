@@ -854,6 +854,7 @@ export function MembersPage({me}:{me:Identity}){
                 <button className="button small" onClick={()=>void ops(m.id,!m.active)}>{m.active?'停用':'恢复使用'}</button>
                 <button className="button small danger" onClick={()=>setModal({kind:'delete',row:m})}>删除</button></div>}</td></tr>)}</tbody></table></div>
       </Panel>
+      <div className="panels-stack">
       <Panel title="群组" aside={<button className="button small" onClick={()=>setModal({kind:'group'})}>新建群组</button>}>
         {groups.data?.groups.map((g:Row)=><article className="summary" key={g.id}><strong>{g.name}</strong>
           {g.all_members?<p className="muted">当前全部有效成员</p>:
@@ -862,9 +863,10 @@ export function MembersPage({me}:{me:Identity}){
           {!g.all_members&&<button className="button small" onClick={()=>setModal({kind:'group',row:g})}>编辑群组</button>}</article>)}
       </Panel>
       <Panel title="通知设置" aside={<span className="sub">PR / Issue 评论</span>}>
-        <p className="muted">选中的成员，在其登记过的仓库收到新的 PR 或 Issue 评论时，会收到邮件和站内通知。</p>
+        <p className="muted">只统计本人登记过的仓库：有新 PR 或 Issue 评论时发邮件和站内通知。</p>
         <RepositoryWatchForm me={me}/>
       </Panel>
+      </div>
     </div>
     <Panel title="后台状态" aside={<Link className="button small" to="/audit">查看审计</Link>}>
       <div className="facts stacked"><span>Hindsight <Badge value={system.data?.hindsight?.state||'unknown'}/></span>
@@ -958,16 +960,22 @@ function RepositoryWatchForm({me}:{me:Identity}){
     }catch(err){setError(err);}finally{setBusy(false);}
   }
   if(watch.isPending)return <Loading/>;
+  const members=(people.data?.members||[]).filter((m:Row)=>m.active!==false);
+  const changed=picked!==null;
   return <div className="member-field">
     {saved&&<div className="notice-ok" role="status">{saved}</div>}
     <ErrorMessage error={watch.error||error}/>
-    <div className="member-picker" role="group" aria-label="接收 PR 和 Issue 评论通知的成员">
-      {(people.data?.members||[]).filter((m:Row)=>m.active!==false).map((m:Row)=><label className="member-option" key={m.id}>
+    <div className="watch-summary"><strong>已选 {selected.size} 人</strong>
+      {canEdit&&members.length>0&&<span className="row-actions">
+        <button className="button small" disabled={busy} onClick={()=>{setPicked(new Set(members.map((m:Row)=>m.id as string)));setSaved('');}}>全选</button>
+        <button className="button small" disabled={busy} onClick={()=>{setPicked(new Set());setSaved('');}}>清空</button></span>}</div>
+    <div className="member-picker watch-picker" role="group" aria-label="接收 PR 和 Issue 评论通知的成员">
+      {members.map((m:Row)=><label className="member-option" key={m.id}>
         <input type="checkbox" checked={selected.has(m.id)} disabled={!canEdit||busy} onChange={()=>toggle(m.id)}/>
-        <span>{m.name}<small className="sub">{m.id}</small></span></label>)}
+        <span>{m.name}<small className="sub"> · {m.id}</small></span></label>)}
     </div>
     {canEdit?<div className="row-actions">
-      <button className="button" disabled={busy||picked===null} onClick={()=>void save()}>{busy?'正在保存…':'保存通知设置'}</button>
+      <button className="button" disabled={busy||!changed} onClick={()=>void save()}>{busy?'正在保存…':'保存通知设置'}</button>
     </div>:<p className="muted">只有管理员可以修改通知设置。</p>}
   </div>;
 }
