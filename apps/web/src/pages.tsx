@@ -863,7 +863,7 @@ export function MembersPage({me}:{me:Identity}){
           {!g.all_members&&<button className="button small" onClick={()=>setModal({kind:'group',row:g})}>编辑群组</button>}</article>)}
       </Panel>
       <Panel title="通知设置" aside={<span className="sub">PR / Issue 评论</span>}>
-        <p className="muted">只统计本人登记过的仓库：有新 PR 或 Issue 评论时发邮件和站内通知。</p>
+        <p className="muted">仓库看板里所有已登记的仓库有新的 PR 或 Issue 评论时，给选中的成员发邮件和站内通知。</p>
         <RepositoryWatchForm me={me}/>
       </Panel>
       </div>

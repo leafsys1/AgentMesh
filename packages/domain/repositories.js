@@ -87,11 +87,12 @@ export async function setRepositoryWatch(cx,actor,input) {
   return {data:{member_ids:ids}};
 }
 
-// 评论通知只发给“订阅了、并且登记过这个仓库”的成员。
+// 仓库看板里所有已登记仓库的新评论，都通知被选中的成员，不限于仓库的登记人。
 async function repositoryWatchers(cx,repository) {
-  return many(`SELECT DISTINCT w.member_id FROM repository_watch w WHERE EXISTS(
-      SELECT 1 FROM organization_repositories r WHERE r.repository=$1 AND r.member_id=w.member_id
-      UNION ALL SELECT 1 FROM project_repositories p WHERE p.repository=$1 AND p.member_id=w.member_id)`,[repository],cx);
+  return many(`SELECT w.member_id FROM repository_watch w
+    WHERE EXISTS(SELECT 1 FROM organization_repositories r WHERE r.repository=$1
+      UNION ALL SELECT 1 FROM project_repositories p WHERE p.repository=$1)
+    ORDER BY w.member_id`,[repository],cx);
 }
 
 export {repositoryWatchers};
