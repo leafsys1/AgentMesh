@@ -925,7 +925,7 @@ export function NotificationsPage(){
     catch(error){setError(error);}
     finally{setBusy(false);}
   }
-  return <><ReadingHeader description="任务提醒和知识、日报生成结果"
+  return <><ReadingHeader description="任务提醒、仓库评论和知识、日报生成结果"
     actions={<button className="button primary" disabled={busy||!unread} onClick={()=>void markAll()}>
       {busy?'正在标记…':unread?'全部已读（'+unread+'）':'没有未读'}</button>}/>
     <div className="reading-scroll"><Panel title="我的通知"><ErrorMessage error={data.error||error}/>
@@ -935,6 +935,12 @@ export function NotificationsPage(){
             <strong>{item.title}</strong></Link>
           <small className="sub">{item.day} · {chineseDate(item.created_at,true)}</small>
           {item.message&&<p className="muted">{item.message}</p>}
+        </div>:item.kind==='repo_comment'?<div>
+          <Badge value={item.kind}/>
+          <Link to={'/repositories?repository='+encodeURIComponent(item.payload.repository)}><strong>
+            {item.payload.repository} {item.payload.kind==='pull'?'PR':'Issue'} #{item.payload.number} 有新评论</strong></Link>
+          <p className="muted">{item.payload.author}：{(item.payload.excerpt||'').slice(0,160)}</p>
+          <small className="sub">{chineseDate(item.created_at)} · {pretty(item.mail_state)}</small>
         </div>:<div><Badge value={item.kind}/><Link to={'/tasks/'+item.task_id}><strong>{item.title}</strong></Link>
           <small className="sub">{chineseDate(item.created_at)} · {pretty(item.mail_state)}</small></div>}
         {!item.read_at&&<button className="button small" onClick={()=>void mark(item.id)}>标为已读</button>}

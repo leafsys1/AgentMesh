@@ -815,12 +815,16 @@ app.post('/api/v1/reservations/:id/release',r=>operation(r,'reservation_release'
   shape({...req,reservation_id:id,evidence:text(2000)}),{...r.body,reservation_id:pathId(r)}));
 app.get('/api/v1/notifications',async r=>{
   const actor=await browser(r);
+  // 任务类通知只列出本人仍可见的任务；仓库评论通知没有关联任务，单独列出，否则不会出现在通知页和铃铛里。
   const notices=await many(`SELECT n.id,n.kind,n.task_id,n.read_at,n.created_at,t.title,t.number,
     COALESCE(j.state,'preview') AS mail_state FROM notifications n JOIN tasks t ON t.id=n.task_id
     JOIN (${projectRoles}) a ON a.project_id=t.project_id LEFT JOIN jobs j ON j.dedupe='email:'||n.id
     WHERE n.member_id=$1 AND ${visibleTask} ORDER BY n.created_at DESC LIMIT 100`,[actor.id]);
+  const comments=await many(`SELECT n.id,n.kind,n.task_id,n.read_at,n.created_at,n.payload,
+    COALESCE(j.state,'preview') AS mail_state FROM notifications n LEFT JOIN jobs j ON j.dedupe='email:'||n.id
+    WHERE n.member_id=$1 AND n.kind='repo_comment' ORDER BY n.created_at DESC LIMIT 100`,[actor.id]);
   const generation=await dailyNotices(db,actor);
-  return {notifications:[...notices,...generation].sort((a,b)=>b.created_at-a.created_at).slice(0,100)};
+  return {notifications:[...notices,...comments,...generation].sort((a,b)=>b.created_at-a.created_at).slice(0,100)};
 });
 app.post('/api/v1/notifications/read-all',async r=>{
   const actor=await browser(r);

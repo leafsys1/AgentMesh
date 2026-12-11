@@ -3,6 +3,8 @@ import { provisionAgent } from '../../packages/domain/agent-runtime.js';
 import { readdir, stat, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { performance } from 'node:perf_hooks';
+const monotonic=()=>performance.now();
 import nodemailer from 'nodemailer';
 import { db, json, many, one, transaction } from '../../packages/database/index.js';
 import { taskAccess } from '../../packages/domain/access.js';
@@ -164,10 +166,14 @@ async function mail(job) {
     try { await taskAccess(db,{...notice,id:notice.member_id},notice.task_id); }
     catch(error) { if(error.status===404) return {state:'skipped'}; throw error; }
   }
-  if(!process.env.HUB_SMTP_URL||!process.env.HUB_SMTP_FROM||!notice.email) return {state:'preview'};
+  // 通知邮件优先用自己的发信账号；没有配置时复用成员密码邮件的管理员发信账号，
+  // 两套都没配才退回“仅预览”。原来只看通知账号，导致通知邮件从未真正发出。
+  const smtpUrl=process.env.HUB_SMTP_URL||process.env.HUB_ADMIN_SMTP_URL;
+  const smtpFrom=process.env.HUB_SMTP_FROM||process.env.HUB_ADMIN_SMTP_FROM;
+  if(!smtpUrl||!smtpFrom||!notice.email) return {state:'preview'};
   // A previous worker may have sent the email immediately before it exited.
   if(job.attempts>1) return {state:'delivery_unknown',error:'SMTP_OUTCOME_UNKNOWN'};
-  const transport=nodemailer.createTransport(process.env.HUB_SMTP_URL,{connectionTimeout:10000,socketTimeout:15000});
+  const transport=nodemailer.createTransport(smtpUrl,{connectionTimeout:10000,socketTimeout:15000});
   const base=process.env.HUB_WEB_URL||'';
   const subject=repo?(notice.payload?.kind==='pull'?'仓库有新的 PR 评论':'仓库有新的 Issue 评论'):'团队工作台有待处理事项';
   const text=repo?[notice.payload?.repository+' #'+notice.payload?.number+' '+notice.payload?.title,
@@ -176,7 +182,7 @@ async function mail(job) {
     '查看：'+base+'/repositories?repository='+encodeURIComponent(repo)].join('\n')
     :'请登录团队工作台查看通知。\n'+base+'/tasks/'+notice.task_id;
   try {
-    await transport.sendMail({from:process.env.HUB_SMTP_FROM,to:notice.email,subject,text,
+    await transport.sendMail({from:smtpFrom,to:notice.email,subject,text,
       messageId:'<'+notice.id+'@team-agent-hub>'});
     return {state:'sent'};
   } catch(error) {
@@ -310,11 +316,13 @@ async function handle(job) {
 
 console.log('Team Agent Hub worker listening for durable jobs');
 async function runLane(lane) {
+  // 巡检节流用单调时钟：系统时间被回拨时 Date.now() 会倒退，按它节流会让巡检停摆几个小时
+  // （2026-12-11 时钟回拨后采集因此停了 7 小时）。monotonic 不受系统时钟影响。
   let upkeep=0;
   while(!shutdown.signal.aborted) {
     try {
-      if(lane==='upkeep'&&Date.now()>upkeep) {upkeep=Date.now()+60000; await housekeeping();}
-      if(lane==='github_sync'&&Date.now()>upkeep) {upkeep=Date.now()+60000; await scheduleGitHubSync(db);}
+      if(lane==='upkeep'&&monotonic()>upkeep) {upkeep=monotonic()+60000; await housekeeping();}
+      if(lane==='github_sync'&&monotonic()>upkeep) {upkeep=monotonic()+60000; await scheduleGitHubSync(db);}
       const work=await claim(lane);
       if(work) {await handle(work); continue;}
     } catch(error) { console.error('Worker cycle',error.code||error.name); }

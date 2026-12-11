@@ -10,7 +10,7 @@ export const status:Record<string,string>={draft:'草稿',ready:'待领取',in_p
   review:'待审核',review_withdrawn:'已退出审核',task_reopen_review:'撤回送审',changes_requested:'要求补充',accepted:'通过',rejected:'退回',pending:'待处理',not_requested:'未申请',not_configured:'未配置',
   unavailable:'暂不可用',available:'可用',reclaimed:'已回收',indexed:'已索引',quarantined:'访问已阻断，待清理',removed:'已清理',preview:'邮件预览',
   retain:'记忆索引',retry:'待重试',email:'邮件',sent:'已投递',delivery_unknown:'投递结果未知',derive:'知识派生',forget:'索引撤回',unknown:'待核对',
-  assigned:'任务指派',handoff:'待接手',blocker:'任务阻塞',question:'待回答问题',answer:'问题答复',review_result:'审核结果',update_due:'更新提醒'};
+  assigned:'任务指派',handoff:'待接手',blocker:'任务阻塞',question:'待回答问题',answer:'问题答复',review_result:'审核结果',update_due:'更新提醒',repo_comment:'仓库评论'};
 export { Icon } from './icons';
 export function uid(){
   const b=crypto.getRandomValues(new Uint8Array(16));b[6]=(b[6]&15)|64;b[8]=(b[8]&63)|128;
