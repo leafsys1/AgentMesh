@@ -1,4 +1,5 @@
-import {useState} from 'react';
+import {useState,type ReactNode} from 'react';
+import {ReadingHeader} from './reading-workspace';
 import {useQueryClient} from '@tanstack/react-query';
 import {ActionForm,ApiError,Empty,ErrorMessage,Field,Icon,Link,Loading,Panel,api,bytes,chineseDate,go,uid,useData,val,write,type Identity} from './core';
 import {MarkdownDocument} from './markdown-document';
@@ -27,6 +28,7 @@ const errors:Record<string,string>={
   HERMES_TIMEOUT:'Hermes 整理超时，请稍后重试。',
   HERMES_INVALID_JSON:'Hermes 返回格式无效，请重试。',
 };
+export const resultsTabPath='/task-logs?view=results';
 const basePath='/results/';
 
 function StateLabel({state}:{state:State}){
@@ -108,17 +110,16 @@ export function CreateResult({me,close}:{me:Identity;close:()=>void}){
   </ActionForm>;
 }
 
-export function ResultsPage({me}:{me:Identity}){
+export function ResultsPage({me,tabs}:{me:Identity;tabs:ReactNode}){
   const [creating,setCreating]=useState(false),[query,setQuery]=useState(''),[offset,setOffset]=useState(0);
   const data=useData<{items:(Card&{summary:string;missing:number})[];next_offset:number|null}>(
     '/results?query='+encodeURIComponent(query)+'&offset='+offset,true,5000);
   const writable=me.member.role!=='viewer';
-  return <section className="results-page">
-    <div className="results-toolbar">
-      <label className="result-search"><Icon name="search"/><input aria-label="搜索成果" placeholder="搜索项目名称或测试人" maxLength={160}
+  return <><ReadingHeader controls={<div className="filters">{tabs}
+      <label className="search"><Icon name="search"/><input aria-label="搜索成果" placeholder="搜索项目名称或测试人" maxLength={160}
         value={query} onChange={event=>{setQuery(event.target.value);setOffset(0);}}/></label>
-      {writable&&<button className="button primary" onClick={()=>setCreating(true)}><Icon name="plus"/> 新建成果</button>}
-    </div>
+    </div>} actions={writable&&<button className="button primary" onClick={()=>setCreating(true)}><Icon name="plus"/> 新建成果</button>}/>
+    <section className="results-page" aria-label="验收成果">
     {data.isPending?<Loading/>:data.error?<ErrorMessage error={data.error}/>:data.data?.items.length?
       <div className="result-grid">{data.data.items.map(card=><Link className="panel result-card" to={basePath+card.id} key={card.id}>
         <div className="result-card-heading"><strong>{card.project_name}</strong>
@@ -133,8 +134,9 @@ export function ResultsPage({me}:{me:Identity}){
       <button className="button small" disabled={data.data?.next_offset==null}
         onClick={()=>setOffset(data.data?.next_offset??offset)}>下一页</button>
     </nav>}
+    </section>
     {creating&&<CreateResult me={me} close={()=>setCreating(false)}/>}
-  </section>;
+  </>;
 }
 
 function EditResult({card:current,close}:{card:Result;close:()=>void}){

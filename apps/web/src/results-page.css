@@ -4,22 +4,13 @@
   overflow: auto;
   padding: 2px 2px 16px;
 }
-.results-toolbar, .result-detail-heading {
+.result-detail-heading {
   display: flex;
   align-items: center;
   gap: 12px;
   margin-bottom: 14px;
   flex-wrap: wrap;
 }
-.results-toolbar { justify-content: space-between; }
-.result-search {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: 0 1 340px;
-  min-width: min(200px, 100%);
-}
-.result-search input { width: 100%; }
 .result-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

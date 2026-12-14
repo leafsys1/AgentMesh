@@ -7,7 +7,7 @@ import { TaskPage, WorkPage } from './tasks';
 import { AgentsPage } from './agents';
 import { AccessPage, ArtifactsPage, AuditPage, KnowledgePage, MembersPage, NotificationsPage, ResourcesPage } from './pages';
 import { ReportsPage } from './reports-page';
-import { ResultsPage, ResultDetailPage } from './results-page';
+import { ResultsPage, ResultDetailPage, resultsTabPath } from './results-page';
 import { OverviewPage } from './overview';
 import { ProjectMemoryPage } from './project-memory';
 import { McpLogsPage } from './mcp-logs';
@@ -25,12 +25,14 @@ const sections=[
   {title:'组织管理',links:[['/access','MCP 接入','access'],['/logs/mcp','日志查看','logs'],['/members','成员与设置','people'],['/audit','操作审计','audit']]},
 ];
 function TaskActivityPage({me,view}:{me:Identity;view:string|null}){
-  const selected=view==='artifacts'||view==='memory'?view:'checkpoints';
+  const selected=view==='artifacts'||view==='memory'||view==='results'?view:'checkpoints';
   const tabs=<nav className="segmented reading-tabs reading-route-tabs" aria-label="任务检查点视图">
     <Link to="/task-logs" aria-current={selected==='checkpoints'?'page':undefined}>检查点</Link>
     <Link to="/task-logs?view=artifacts" aria-current={selected==='artifacts'?'page':undefined}>产物</Link>
     <Link to="/task-logs?view=memory" aria-current={selected==='memory'?'page':undefined}>项目记忆</Link>
+    <Link to={resultsTabPath} aria-current={selected==='results'?'page':undefined}>验收成果</Link>
   </nav>;
+  if(selected==='results')return <ResultsPage me={me} tabs={tabs}/>;
   if(selected==='artifacts')return <ArtifactsPage tabs={tabs}/>;
   if(selected==='memory')return <ProjectMemoryPage me={me} tabs={tabs}/>;
   return <TaskLogsPage me={me} tabs={tabs}/>;
@@ -68,7 +70,7 @@ function Layout({me}:{me:Identity}){
   const route=useRoute(),[pathname,search]=route.split('?'),cache=useQueryClient();
   const [drawer,setDrawer]=useState(false);
   const legacyProject=pathname==='/projects';
-  const legacyActivity=pathname==='/artifacts'?'artifacts':pathname==='/project-memory'?'memory':null;
+  const legacyActivity=pathname==='/artifacts'?'artifacts':pathname==='/project-memory'?'memory':pathname==='/results'?'results':null;
   const activity=pathname==='/task-logs'||Boolean(legacyActivity);
   const taskWorkspace=pathname==='/'||pathname==='/tasks'||legacyProject;
   const taskId=/^\/tasks\/([a-f0-9-]{36})$/.exec(pathname)?.[1];
@@ -85,7 +87,7 @@ function Layout({me}:{me:Identity}){
   const notices=useData('/notifications',true,12000);
   const isAdmin=['admin','owner'].includes(me.member.role);
   const count=notices.data?.notifications?.filter((n:{read_at?:string})=>!n.read_at).length||0;
-  const navPath=resultId?'/':taskId||legacyProject?'/tasks':activity?'/task-logs':pathname;
+  const navPath=taskId||legacyProject?'/tasks':activity||resultId?'/task-logs':pathname;
   const group=sections.find(g=>g.links.some(([url])=>url===navPath));
   const item=group?.links.find(([url])=>url===navPath);
   const memoryLogs=pathname==='/logs/mcp'&&new URLSearchParams(search).get('view')==='memory';
@@ -106,7 +108,6 @@ function Layout({me}:{me:Identity}){
   },[me.member.id,cache]);
   function content(){
     if(pathname==='/')return <OverviewPage me={me}/>;
-    if(pathname==='/results')return <ResultsPage me={me}/>;
     if(resultId)return <ResultDetailPage me={me} id={resultId} key={resultId}/>;
     if(pathname==='/tasks'||legacyProject)return <WorkPage me={me} key="team"/>;
     if(pathname==='/agents')return <AgentsPage/>;
@@ -145,7 +146,7 @@ function Layout({me}:{me:Identity}){
       <header className="topbar"><button className="button icon-button mobile-trigger" aria-label="打开导航" onClick={()=>setDrawer(true)}><Icon name="menu"/></button>
         <nav className="top-path" aria-label="面包屑">
           {parentTitle&&<><span>{parentTitle}</span><Icon name="right"/></>}
-          {nested&&item&&<><Link to={item[0]}>{item[1]}</Link><Icon name="right"/></>}
+          {nested&&item&&<><Link to={resultId?resultsTabPath:item[0]}>{resultId?'验收成果':item[1]}</Link><Icon name="right"/></>}
           {taskId?<strong aria-current="page">{taskNumber?'TASK-'+taskNumber:'任务详情'}</strong>:
             <h1 aria-current="page">{resultId?'成果详情':memoryLogs?'工作记忆':pageTitle}</h1>}
         </nav>

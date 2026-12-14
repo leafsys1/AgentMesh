@@ -61,6 +61,33 @@ test('organization visibility is opt-in, owner controlled, read-only and subject
       await dialog.getByLabel('可见范围').selectOption('organization');
       await dialog.getByRole('button',{name:'保存'}).click();
       await page.getByText('组织可见',{exact:true}).waitFor();
+      const resultsUrl=origin+'/task-logs?view=results';
+      const tabs=page.getByRole('navigation',{name:'任务检查点视图'});
+      const checkResults=async()=>{
+        await page.waitForURL(resultsUrl);
+        await page.locator('.result-card').getByText('组织成果验收',{exact:true}).waitFor();
+        assert.equal(await page.locator('.top-path h1').textContent(),'任务检查点');
+        assert.equal(await page.locator('.sidebar a[aria-current]').textContent(),'任务检查点');
+        assert.equal(await tabs.locator('a[aria-current]').textContent(),'验收成果');
+      };
+      await page.goto(origin+'/');
+      await page.getByRole('link',{name:'全部成果'}).click();
+      await checkResults();
+      await page.reload();
+      await checkResults();
+      await page.getByLabel('搜索成果').fill('组织成果验收');
+      await page.locator('.result-card').getByText('组织成果验收',{exact:true}).click();
+      await page.waitForURL(origin+resultPath);
+      await page.locator('.top-path').getByRole('link',{name:'验收成果'}).click();
+      await checkResults();
+      await tabs.getByText('检查点',{exact:true}).click();
+      await page.waitForURL(origin+'/task-logs');
+      await tabs.getByText('验收成果',{exact:true}).click();
+      await checkResults();
+      await page.setViewportSize({width:390,height:844});
+      await page.goto(origin+'/results');
+      await checkResults();
+      assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth));
     } finally {await browser.close();}
   } else {
     await write(resultPath+'/visibility',owner,{expected_version:own.version,organization_visible:true},'PATCH');

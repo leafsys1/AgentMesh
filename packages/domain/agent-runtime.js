@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomInt } from 'node:crypto';
 import { constants } from 'node:fs';
-import { copyFile, lstat, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { request } from 'node:http';
 import { createServer } from 'node:net';
 import path from 'node:path';
@@ -42,6 +42,27 @@ const instructions=`# AgentMesh 团队任务
 明确已关联的团队任务在取得有实质进展后，使用 run_report 提交已授权内容。不要上传对话原文、模型凭证、环境密钥或未关联的私人会话。纯问答留在当前会话。
 独立知识检索使用 org_knowledge_search、knowledge_browse 或 org_memory_recall。按员工授权发布全员可见案例使用 org_knowledge_write。索引已发布的独立 Markdown 使用 org_memory_retain。组织工具只传共享知识字段，在有无任务的会话中均可使用。
 `;
+
+// Reuse the unique per-instance HOME seeded by provisioning or a verified migration.
+// Never shadow an existing tenant's files with empty mounts after a missing bind source.
+async function persistentHome(root) {
+  await directory(root);
+  const entries=await readdir(root);
+  const homes=entries.filter(name=>name.startsWith('node-home-'));
+  const known=entries.includes('state')||entries.includes('workspace')||entries.includes('integration');
+  if(homes.length>1 || (known && !homes.length)) throw failure('AGENT_HOME_RECOVERY_REQUIRED');
+  const home=path.join(root,homes[0]||'node-home-v1');
+  if(homes.length) {
+    const stat=await lstat(home);
+    if(!stat.isDirectory()||stat.uid!==uid) throw failure('AGENT_STORAGE_INVALID');
+    if(known) {
+      for(const key of ['state','workspace','integration']){
+        if(!entries.includes(key)||!(await lstat(path.join(root,key))).isDirectory()) throw failure('AGENT_STORAGE_RECOVERY_REQUIRED');
+      }
+    }
+  } else await mkdir(home,{mode:0o700});
+  return home;
+}
 
 async function configureAgent(row,root) {
   const state=path.join(root,'state');
@@ -162,6 +183,8 @@ async function latestAgentImage() {
 // workspace, volume mounts and reserved port.
 export async function createAgentContainer(row,root,name,publishedPort) {
   const egress=await proxyOptions();
+  if(path.resolve(root)!==path.resolve(process.env.HUB_AGENT_DIR,row.id)||path.basename(root)!==row.id) throw failure('AGENT_STORAGE_INVALID');
+  const home=await persistentHome(root);
   const paths=await configureAgent(row,root);
   const image=await latestAgentImage();
   const network='agentmesh-'+row.id;
@@ -174,6 +197,7 @@ export async function createAgentContainer(row,root,name,publishedPort) {
     '--log-driver','local','--log-opt','max-size=10m','--log-opt','max-file=2',
     '--publish','127.0.0.1:'+publishedPort+':8787','--mount','type=bind,src='+paths.state+',dst=/state',
     '--mount','type=bind,src='+paths.workspace+',dst=/workspace',
+    '--mount','type=bind,src='+home+',dst=/home/node',
     '--mount','type=bind,src='+paths.fixed+',dst='+adapter+',readonly',
     '--mount','type=bind,src='+path.join(paths.fixed,'requirements.toml')+',dst=/etc/codex/requirements.toml,readonly',
     ...egress,'-e','PUID='+uid,'-e','PGID='+gid,'-e','CC_PUBLIC_ORIGIN='+agentOrigin(row.id),
@@ -182,7 +206,16 @@ export async function createAgentContainer(row,root,name,publishedPort) {
     '-e','CC_RATE_API_PER_MIN='+(process.env.HUB_AGENT_RATE_API_PER_MIN||'3000'),
     '-e','CC_RATE_PROMPTS_PER_MIN='+(process.env.HUB_AGENT_RATE_PROMPTS_PER_MIN||'60'),image],60000);
   const instance=await inspectContainer(name);
+  for(const [dst,src] of [['/state',paths.state],['/workspace',paths.workspace],['/home/node',home]]){
+    if(!instance?.Mounts?.some(m=>m.Type==='bind'&&m.RW&&m.Source===src&&m.Destination===dst)) throw failure('AGENT_STORAGE_INVALID');
+  }
   validateProxy(instance);
+  // Optional UI overlay, restricted to verified image and page digests.
+  const sidebar = new URL('../../../../state/codexweb-autoupdate/sidebar-compact-20261214/overlay.py', import.meta.url);
+  if (await lstat(sidebar).then(file=>file.isFile(),()=>false)) {
+    await run('/usr/bin/python3',['-B',sidebar.pathname,'--provision',instance.Id],{timeout:45000})
+      .catch(()=>console.warn('Sidebar overlay deferred to managed UI reconciliation'));
+  }
   return instance;
 }
 

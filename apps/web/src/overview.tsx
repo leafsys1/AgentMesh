@@ -1,7 +1,7 @@
 import { useState, type MouseEvent as ReactMouseEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { chineseDate, Empty, ErrorMessage, Icon, Link, Loading, go, useData, type Identity, type Row } from './core';
-import { CreateResult } from './results-page';
+import { CreateResult, resultsTabPath } from './results-page';
 import './overview.css';
 
 const cardStateText: Record<string, string> = {
@@ -185,7 +185,7 @@ export function OverviewPage({ me }: { me: Identity }) {
             {/* 操作按钮放进标题行：底下留给列表，三条成果都能完整显示两行 */}
             <span className="overview-head-actions">
               {me.member.role !== 'viewer' && <button className="button primary small" onClick={() => setCreating(true)}><Icon name="plus" /> 新建成果</button>}
-              <Link className="button small" to="/results">全部成果</Link>
+              <Link className="button small" to={resultsTabPath}>全部成果</Link>
   
             </span>
           </h3>
