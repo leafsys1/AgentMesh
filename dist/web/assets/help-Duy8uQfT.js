@@ -1,4 +1,4 @@
-import{a as e,i as t,n,o as r,r as i,t as a}from"./index-tujFOJQ-.js";var o=r(e(),1),s=`1.3.97`,c=`# AgentMesh 使用手册
+import{a as e,i as t,n,o as r,r as i,t as a}from"./index-DtQ7GF32.js";var o=r(e(),1),s=`1.3.97`,c=`# AgentMesh 使用手册
 
 本手册适用于使用网页工作台或通过 MCP 与 AgentMesh 协作的员工，也供审核者和项目维护者查阅。员工先用本人组织账号接入，再明确工作属于哪个团队任务。工作台显示已保存的任务、产物和操作结果，后台继续处理知识索引、归档和定时整理。
 
@@ -246,6 +246,8 @@ description: 使用成员自己的 AgentMesh MCP 查阅组织知识、语义召�
 ## 已关联任务的会话
 
 团队任务的检查点仍由 \`run_report\` 按现有任务绑定上报。组织工具只传当前选定的可共享经验。会话启用 Skill 或执行只读检索时，私人对话和原任务材料保留各自的可见范围。
+
+作者收到明确撤回要求后，按发布回执逐篇核对 ID，再用 \`org_knowledge_withdraw\` 提交 \`knowledge_id\`、\`confirm=true\` 和每篇独立的请求键。网络重试沿用原键。撤回后，组织目录及检索立即隐藏条目，后台按 ID 清理对应的 Hindsight 文档，审计记录保留。
 \`\`\`\`
 
 ### 推理框架案例 Skill

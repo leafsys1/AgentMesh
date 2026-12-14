@@ -9,6 +9,10 @@ Runtime and build dependency pins are recorded in package-lock.json. See each pa
 - react 19.3.1 · MIT
 - react-dom 19.3.1 · MIT
 - @tanstack/react-query 5.108.1 · MIT
+- react-markdown 10.1.0 · MIT
+- remark-gfm 4.0.1 · MIT
+- @types/react 19.3.0 · MIT
+- @types/react-dom 19.3.0 · MIT
 - vite 8.3.8 · MIT
 - nodemailer 10.6.1 · MIT-0
 - typescript 7.0.2 · Apache-2.0

@@ -40,7 +40,7 @@ bfd2a0160948d6a0366b116c548ef26117c4e5a8cf6f6294db1fbdcb59c72b81  ./apps/web/tsc
 28fcc1f7fc050158e888262922a27c87d1102f638a29080360d512aa44a644b8  ./apps/web/vite.config.js
 bc45fff3a3e4201bb57693e64302d7ec2b46b12312d89c7554da6b8a256734cc  ./apps/worker/index.js
 5038870c068cab938a9877f1a1f5908d1bbc925dfb37b71a9646db79c2019a81  ./deploy/backup.sh
-1f2d5bc5b2ecb895bf6694d486fc7c386b8fba09286522282e120a0d4e888caf  ./deploy/config.example.env
+2da7642211ea39be3f5c59a2be5f71af02ec5c1a606c597d5f376691f529bfb2  ./deploy/config.example.env
 4bb0a067e8d2f078be0bfb7a217c0c835452325fb551294c3de7f44e8c5ed551  ./deploy/init-database.sh
 e559ab047c86b47d066e36ae35e9f2b81160cf0e5475f3d5c4f4ff433828804f  ./deploy/migrate-task-memory.mjs
 0558b4f54bf0edba0323e59fbefe772a4f1682aefb182069b7e474b95ee135fa  ./deploy/office-preview/Calc.Dockerfile
@@ -54,17 +54,17 @@ d8acfe37b0c928f605b399f1339496fbb3d4b253a458a0a7026bb58662db53b0  ./deploy/syste
 271a4b9d9db95121b4d4aea886c9039578021fc515e959ffea152ee43369306d  ./deploy/systemd/team-agent-hub-worker.service.in
 8db44f2757955c8108d6259b818f2c17e199bfe21a83ecbb53d6c2efd9141c8a  ./dist/web/assets/agentmesh-mark.png
 934e21df47632b06c259ce6f09abe92815d73a8940abc7b7d0e82a3a9872f442  ./dist/web/assets/help-DRtGW6Uv.css
-57afb76a8101639b4a8303f7fb8f330cb4c9ed797b2cc9c4604f33c8db761e64  ./dist/web/assets/help-bSHl_N7R.js
+622e7a494c49993edeaff715945a8151839f52cb865cf6455f435453b5fd6fc9  ./dist/web/assets/help-Duy8uQfT.js
 5abfda1080636e9f09a77c247411564dc3385f542f68a8a9edc8ff3423dd2978  ./dist/web/assets/index-B6mkNm2S.css
-a5f50e0f29cb19073c2631401ea190cb8cc40d195f1d7cb13fc023dc5bac295b  ./dist/web/assets/index-tujFOJQ-.js
-14f21a05a208ab494e04e0796d69ab100157123bf16abd5e0e269148c1248067  ./dist/web/index.html
+eb2aacd2a14e5105382db3205cab972661b89ad61dba7d44a81e684bffdbfa1b  ./dist/web/assets/index-DtQ7GF32.js
+3bb8d9bc38695a3f26716ae4f7f0c6cd903331365558c469b286f067c4cbe5f3  ./dist/web/index.html
 6d51d2ed7b9ca12e59abf06d20ecf9ab43e4f5127a444189673ece94d4004ce7  ./dist/web/team-hub-session-resume.tar.gz
 eae1556dfd53cfc81a5b145bdbedf6637f21d1db1cc4172f7ad60eb862ff99be  ./docs/contracts/mcp-tools.json
-12f63bd2442c0a860f6b962f9efa7805773051e0b3fb592e84247f1903723f97  ./docs/help/guide.md
+f0adab2f48a352af87e92d2599ea1be1349ecddd97fe6d5895f2a9ab2c5999a2  ./docs/help/guide.md
 41dac0ff15e8342dae90aaceb9c8c6b8931307d7563b246fabbad8bc19ca88c1  ./docs/help/inference-kb/SKILL.md
 df896a6370f8797874807a417b7cf3b9a19d60801060bcb49ba95c2f6ef65f6c  ./docs/help/organization-skill-template.md
 f2bfddfaa27d223e669c82ce8b72d8a98dc64008b0e7ca03a9970de6a29cb469  ./docs/runbooks/任务记忆迁移.md
-a75bc4edee5371f4c2c923e7c16486f6f234a9c9ba0734d4651851da0ce2e580  ./docs/runbooks/运维手册.md
+5b6ac7465f50601d2208c513e142a3e355d2775f8437a50ef7a3d6de301d9f51  ./docs/runbooks/运维手册.md
 d81f818ac012085a92f1274ec8a6e344205fbef869ca4ecc45cb24ddc0d55b0b  ./integrations/managed-agent/agy-session.mjs
 35569ec36a3d09b17693e019bf51dec3fb1533721f82f765acb551a930f5b289  ./integrations/session-resume/README.md
 481006d2a1fd3a61bc402c3a024da26e0e642853c56adf0a1c890f5d83df844a  ./integrations/session-resume/delivery.mjs
@@ -174,7 +174,7 @@ b5ec5fc6061b3b1bef1a5e15661b44f2bf9a76856bdd8707ea73fa8599fff592  ./tests/blocke
 66e805a26fac5a81a987992c0c7396afe445eb39098b28848c1ab8e719ae70da  ./tests/daily-compilation.test.js
 7782a90670c0b8f90e7e4dc7e909bf6d7f608a937e9fe92c37d777fbb074deee  ./tests/event-cursor.test.js
 58fb111bac1ad271efc2a9e7c316cbc60e0daafb6b6d9c99b995750a84254ac6  ./tests/goal-report-recovery.test.js
-cbfc9655986ecef4a0c53cb3a9c4261506e8e2158451445c1a2b8d6e8aaba812  ./tests/help.test.js
+50ed9a45d625d81651667b05c3c7eba7d36992904f5197389e2f53ab7bc467a4  ./tests/help.test.js
 a6e9162430cf165bb62b3df7f7fdb2e9931f0bf24b7e6dc4f1589da074b8eb86  ./tests/mcp-logs.test.js
 e9ebf5a3fb17b24fbbf5ac5c2e4544928c7bb5f2c67f0923ea6aab2a971d0400  ./tests/memory-check.js
 2894e64655e3939a5d0ffa0d72443cbf6e15f54885be920adf82a1c5b6a5b7c8  ./tests/memory-fixture.js
@@ -197,4 +197,4 @@ dc0761283061d467c1dd20f96852fe61658039476e508ade044feeabef5c620b  ./tests/reposi
 8a2a7277090fbe7d44db5eab5f9e71d03e40efdde4862ae991fdf8cb32e967ad  ./tests/session-memory.test.js
 5474015822578e875e8916258820ed282f8cc7263b6014ab0fea73f7b4d11c0c  ./tests/task-memory.test.js
 bc5534f3bdf9b37772e2b55325fcbca49b2f850be77d31e6cfe37d4ccf834afa  ./tests/worker-monotonic.test.js
-93fa3dddf89d51ed47c66747a07c74a0c60f00be7ef531c7b72ae2db5ce2b11c  ./tests/workflow.test.js
+127a5900a1f46b48197a0ae3d220073dfe13861fb99ec27829b78509739ce693  ./tests/workflow.test.js

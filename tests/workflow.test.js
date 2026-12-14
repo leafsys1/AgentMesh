@@ -62,7 +62,8 @@ test('two members + reviewer over native-format MCP and Web', {skip:!origin,time
   t.after(async()=>{await Promise.allSettled([pa,pb,pv].map(x=>x.client.close()));});
   const ca=pa.client,cb=pb.client,cv=pv.client;
   const tools=(await ca.listTools()).tools;
-  assert.equal(tools.length,34);
+  const contract=JSON.parse(await readFile(new URL('../docs/contracts/mcp-tools.json',import.meta.url),'utf8'));
+  assert.deepEqual(tools.map(tool=>tool.name).sort(),contract.tools.map(tool=>tool.name).sort());
   for(const name of ['task_handoff','artifact_manage','task_discuss']) {
     const fields=tools.find(tool=>tool.name===name).inputSchema.properties;
     assert.ok(fields.action||fields.kind,name+' must expose the branch selector to native clients');
@@ -202,7 +203,8 @@ test('two members + reviewer over native-format MCP and Web', {skip:!origin,time
   assert.deepEqual(detail.checkpoints[0].body.turn,turn);
   assert.deepEqual(detail.checkpoints[0].body.execution_context,continuation.execution_context);
   assert.equal(detail.checkpoints[0].body.collaboration,continuation.collaboration);
-  assert.equal(detail.task.status,'in_progress');
+  assert.equal(detail.checkpoints[0].body.reported_state,'paused');
+  assert.equal(detail.task.status,'blocked');
   const proposed=await callWrite(won.c,'task_handoff',{action:'propose',...scope(task),binding_id:won.binding.id,
     to_member:lost.actor.id,expected_version:detail.task.version,reconciled:true,
     capsule:{...continuation,collaboration:'请接手人核对上传文件',summary:'基线完成，核对交接',evidence_refs:[art.id],next_actions:['核对上传文件']}});
@@ -262,7 +264,7 @@ test('two members + reviewer over native-format MCP and Web', {skip:!origin,time
   const old=await fetch(origin+'/mcp',{method:'POST',headers:{...headers,authorization:'Bearer '+pb.token},body:'{}'});
   assert.equal(old.status,401);
   await web('/tasks',{actor:b,expected:401});
-  console.log('Verified MCP 30 tools, project/ownership ACL, check/revoke, concurrency, handoff, idempotency, document read, upload, bytes, review and selected collections');
+  console.log('Verified MCP '+tools.length+' tools, project/ownership ACL, check/revoke, concurrency, handoff, idempotency, document read, upload, bytes, review and selected collections');
 });
 
 
