@@ -1,0 +1,281 @@
+{
+  "schema": 1,
+  "execution_api": 2,
+  "request_id": "synthetic-n3-multigroup-expression-001",
+  "scope_digest": "REPLACE_WITH_INIT_SCOPE_DIGEST",
+  "parent_experiment": null,
+  "question": "Can a bounded N=3 two-group proposal preserve explicit participants and distinct allocations?",
+  "reason": "Static synthetic expression only. Not proof of a real N=3 launch or engine support.",
+  "config": {
+    "framework": "sglang",
+    "mode": "joint",
+    "served_model_name": "target-functional",
+    "service_groups": [
+      {
+        "id": "joint-a",
+        "role": "joint",
+        "rendezvous": "192.0.2.10:29580",
+        "params": {
+          "attention_backend": "ascend",
+          "chunked_prefill_size": 1024,
+          "context_length": 2048,
+          "cuda_graph_backend_decode": "disabled",
+          "cuda_graph_backend_prefill": "disabled",
+          "device": "npu",
+          "dist_timeout": 600,
+          "dtype": "bfloat16",
+          "host": "0.0.0.0",
+          "max_running_requests": 4,
+          "mem_fraction_static": 0.85,
+          "model_impl": "sglang",
+          "page_size": 128,
+          "port": 31880,
+          "quantization": "modelslim",
+          "served_model_name": "target-functional",
+          "tp_size": 3
+        },
+        "env": {},
+        "participants": [
+          {
+            "id": "joint-a-rank-0",
+            "rank": 0,
+            "channel": "sg-a",
+            "node": "node-a",
+            "container": "service-container",
+            "devices": [
+              0
+            ],
+            "model_path": "/models/target",
+            "params": {},
+            "env": {},
+            "url": "http://192.0.2.10:31880",
+            "synthetic_argv": [
+              "python3",
+              "-c",
+              "import time; time.sleep(2)"
+            ]
+          },
+          {
+            "id": "joint-a-rank-1",
+            "rank": 1,
+            "channel": "sg-b",
+            "node": "node-b",
+            "container": "service-container",
+            "devices": [
+              0
+            ],
+            "model_path": "/models/target",
+            "params": {},
+            "env": {},
+            "synthetic_argv": [
+              "python3",
+              "-c",
+              "import time; time.sleep(2)"
+            ]
+          },
+          {
+            "id": "joint-a-rank-2",
+            "rank": 2,
+            "channel": "sg-c",
+            "node": "node-c",
+            "container": "service-container",
+            "devices": [
+              0
+            ],
+            "model_path": "/models/target",
+            "params": {},
+            "env": {},
+            "synthetic_argv": [
+              "python3",
+              "-c",
+              "import time; time.sleep(2)"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "joint-b",
+        "role": "joint",
+        "rendezvous": "192.0.2.10:29581",
+        "params": {
+          "attention_backend": "ascend",
+          "chunked_prefill_size": 1024,
+          "context_length": 2048,
+          "cuda_graph_backend_decode": "disabled",
+          "cuda_graph_backend_prefill": "disabled",
+          "device": "npu",
+          "dist_timeout": 600,
+          "dtype": "bfloat16",
+          "host": "0.0.0.0",
+          "max_running_requests": 4,
+          "mem_fraction_static": 0.85,
+          "model_impl": "sglang",
+          "page_size": 128,
+          "port": 31881,
+          "quantization": "modelslim",
+          "served_model_name": "target-functional",
+          "tp_size": 3
+        },
+        "env": {},
+        "participants": [
+          {
+            "id": "joint-b-rank-0",
+            "rank": 0,
+            "channel": "sg-a",
+            "node": "node-a",
+            "container": "service-container",
+            "devices": [
+              1
+            ],
+            "model_path": "/models/target",
+            "params": {},
+            "env": {},
+            "url": "http://192.0.2.10:31881",
+            "synthetic_argv": [
+              "python3",
+              "-c",
+              "import time; time.sleep(2)"
+            ]
+          },
+          {
+            "id": "joint-b-rank-1",
+            "rank": 1,
+            "channel": "sg-b",
+            "node": "node-b",
+            "container": "service-container",
+            "devices": [
+              1
+            ],
+            "model_path": "/models/target",
+            "params": {},
+            "env": {},
+            "synthetic_argv": [
+              "python3",
+              "-c",
+              "import time; time.sleep(2)"
+            ]
+          },
+          {
+            "id": "joint-b-rank-2",
+            "rank": 2,
+            "channel": "sg-c",
+            "node": "node-c",
+            "container": "service-container",
+            "devices": [
+              1
+            ],
+            "model_path": "/models/target",
+            "params": {},
+            "env": {},
+            "synthetic_argv": [
+              "python3",
+              "-c",
+              "import time; time.sleep(2)"
+            ]
+          }
+        ]
+      }
+    ],
+    "auxiliaries": [],
+    "client_entry": {
+      "participant_id": "joint-router",
+      "url": "http://192.0.2.10:31910"
+    },
+    "measurement": {
+      "id": "ais-client",
+      "channel": "ais-a",
+      "node": "node-a",
+      "container": "benchmark-container",
+      "devices": [],
+      "params": {},
+      "env": {},
+      "synthetic_argv": [
+        "python3",
+        "-c",
+        "import time; time.sleep(2)"
+      ]
+    },
+    "router": {
+      "id": "joint-router",
+      "channel": "sg-a",
+      "node": "node-a",
+      "container": "service-container",
+      "devices": [],
+      "url": "http://192.0.2.10:31910",
+      "params": {
+        "host": "0.0.0.0",
+        "port": 31910
+      },
+      "env": {},
+      "synthetic_argv": [
+        "python3",
+        "-c",
+        "import time; time.sleep(2)"
+      ]
+    }
+  },
+  "protocol": {
+    "kind": "diagnostic",
+    "arrival": "closed_loop",
+    "concurrency": 2,
+    "timeout_seconds": 3,
+    "cache": "Unknown; this functional run is noncomparable.",
+    "tokenizer_ref": "Target checkpoint tokenizer; verify identity in producer facts.",
+    "output": {
+      "min_output_tokens": 1,
+      "exact_output_tokens": null,
+      "allowed_finish_reasons": [
+        "stop",
+        "length"
+      ],
+      "response_model": "target-functional",
+      "quality_check_required": true
+    },
+    "warmup_requests": [
+      {
+        "id": "quality-arithmetic",
+        "prompt": "Compute 2 + 3. Give the numeric answer in your final response.",
+        "max_tokens": 256
+      },
+      {
+        "id": "quality-word",
+        "prompt": "Reply with the English word blue in your final response.",
+        "max_tokens": 256
+      }
+    ],
+    "quality_reference": [
+      {
+        "request_id": "quality-arithmetic",
+        "expected_final": "5 or equivalent explicit arithmetic answer"
+      },
+      {
+        "request_id": "quality-word",
+        "expected_final": "blue"
+      }
+    ],
+    "requests": [
+      {
+        "id": "functional-0",
+        "prompt": "Give one short greeting.",
+        "max_tokens": 32
+      },
+      {
+        "id": "functional-1",
+        "prompt": "Name one color.",
+        "max_tokens": 32
+      },
+      {
+        "id": "functional-2",
+        "prompt": "State one brief fact about water.",
+        "max_tokens": 32
+      }
+    ],
+    "profile": {
+      "enabled": false
+    }
+  },
+  "limits": {
+    "wall_seconds": 30,
+    "readiness_seconds": 15
+  }
+}

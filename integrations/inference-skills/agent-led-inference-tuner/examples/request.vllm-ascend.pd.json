@@ -1,0 +1,189 @@
+{
+  "schema": 1,
+  "execution_api": 2,
+  "request_id": "vllm-ascend-pd-example",
+  "scope_digest": "REPLACE_WITH_INIT_SCOPE_DIGEST",
+  "parent_experiment": null,
+  "question": "Can this vLLM-Ascend P/D deployment serve the specified example workload?",
+  "reason": "Example only. Replace transport and workload settings with the verified target deployment.",
+  "config": {
+    "framework": "vllm-ascend",
+    "mode": "pd",
+    "served_model_name": "target-functional",
+    "service_groups": [
+      {
+        "id": "prefill",
+        "role": "prefill",
+        "params": {
+          "tensor_parallel_size": 1,
+          "max_model_len": 2048,
+          "kv_transfer_config": {
+            "kv_connector": "MooncakeConnectorV1",
+            "kv_buffer_device": "npu",
+            "kv_role": "kv_producer",
+            "kv_port": 20001,
+            "kv_connector_extra_config": {
+              "prefill": {
+                "dp_size": 1,
+                "tp_size": 1
+              },
+              "decode": {
+                "dp_size": 1,
+                "tp_size": 1
+              }
+            }
+          }
+        },
+        "env": {},
+        "participants": [
+          {
+            "id": "prefill-leader",
+            "channel": "sg-a",
+            "node": "node-a",
+            "container": "service-container",
+            "rank": 0,
+            "devices": [
+              0
+            ],
+            "model_path": "/models/target",
+            "params": {},
+            "env": {},
+            "url": "http://192.0.2.10:31890"
+          }
+        ]
+      },
+      {
+        "id": "decode",
+        "role": "decode",
+        "params": {
+          "tensor_parallel_size": 1,
+          "max_model_len": 2048,
+          "kv_transfer_config": {
+            "kv_connector": "MooncakeConnectorV1",
+            "kv_buffer_device": "npu",
+            "kv_role": "kv_consumer",
+            "kv_port": 20002,
+            "kv_connector_extra_config": {
+              "prefill": {
+                "dp_size": 1,
+                "tp_size": 1
+              },
+              "decode": {
+                "dp_size": 1,
+                "tp_size": 1
+              }
+            }
+          }
+        },
+        "env": {},
+        "participants": [
+          {
+            "id": "decode-leader",
+            "channel": "sg-b",
+            "node": "node-b",
+            "container": "service-container",
+            "rank": 0,
+            "devices": [
+              0
+            ],
+            "model_path": "/models/target",
+            "params": {},
+            "env": {},
+            "url": "http://192.0.2.11:31900"
+          }
+        ]
+      }
+    ],
+    "auxiliaries": [],
+    "client_entry": {
+      "participant_id": "pd-router",
+      "url": "http://192.0.2.10:31910"
+    },
+    "measurement": {
+      "id": "ais-client",
+      "channel": "ais-a",
+      "node": "node-a",
+      "container": "benchmark-container",
+      "devices": [],
+      "params": {},
+      "env": {}
+    },
+    "router": {
+      "id": "pd-router",
+      "channel": "sg-a",
+      "node": "node-a",
+      "container": "service-container",
+      "url": "http://192.0.2.10:31910",
+      "devices": [],
+      "params": {
+        "host": "0.0.0.0",
+        "port": 31910
+      },
+      "env": {}
+    }
+  },
+  "protocol": {
+    "kind": "diagnostic",
+    "arrival": "closed_loop",
+    "concurrency": 2,
+    "timeout_seconds": 180,
+    "cache": "Unknown; this functional run is noncomparable.",
+    "tokenizer_ref": "Target checkpoint tokenizer; verify identity in producer facts.",
+    "output": {
+      "min_output_tokens": 1,
+      "exact_output_tokens": null,
+      "allowed_finish_reasons": [
+        "stop",
+        "length"
+      ],
+      "response_model": "target-functional",
+      "quality_check_required": true
+    },
+    "warmup_requests": [
+      {
+        "id": "quality-arithmetic",
+        "prompt": "Compute 2 + 3. Give the numeric answer in your final response.",
+        "max_tokens": 256
+      },
+      {
+        "id": "quality-word",
+        "prompt": "Reply with the English word blue in your final response.",
+        "max_tokens": 256
+      }
+    ],
+    "quality_reference": [
+      {
+        "request_id": "quality-arithmetic",
+        "expected_final": "5 or equivalent explicit arithmetic answer"
+      },
+      {
+        "request_id": "quality-word",
+        "expected_final": "blue"
+      }
+    ],
+    "requests": [
+      {
+        "id": "functional-0",
+        "prompt": "Give one short greeting.",
+        "max_tokens": 32
+      },
+      {
+        "id": "functional-1",
+        "prompt": "Name one color.",
+        "max_tokens": 32
+      },
+      {
+        "id": "functional-2",
+        "prompt": "State one brief fact about water.",
+        "max_tokens": 32
+      }
+    ],
+    "profile": {
+      "enabled": false
+    }
+  },
+  "limits": {
+    "wall_seconds": 1800,
+    "readiness_seconds": 1200
+  }
+}

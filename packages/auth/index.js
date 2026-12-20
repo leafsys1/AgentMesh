@@ -237,7 +237,7 @@ export async function deleteMember(actor,target) {
     await managedMember(actor,target,cx);
     const inUse=await one(`SELECT
       EXISTS(SELECT 1 FROM runs r JOIN tasks t ON t.active_run_id=r.id WHERE r.member_id=$1 AND r.released_at IS NULL) AS running,
-      EXISTS(SELECT 1 FROM reservations WHERE member_id=$1 AND released_at IS NULL) AS reserved`,[target],cx);
+      EXISTS(SELECT 1 FROM reservations WHERE member_id=$1 AND released_at IS NULL AND end_at>now()) AS reserved`,[target],cx);
     ensure(!inUse.running&&!inUse.reserved,'MEMBER_IN_USE','请先交接该成员负责的执行任务或释放其资源预约',409);
     await cx.query('UPDATE members SET active=false,deleted_at=now() WHERE id=$1',[target]);
     await revokeMemberAccess(cx,target);

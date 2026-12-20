@@ -230,9 +230,9 @@ export async function editResource(cx,actor,params) {
   const current=await one('SELECT * FROM resources WHERE id=$1 FOR UPDATE',[params.resource_id],cx);
   if(!current) throw hidden();
   ensure(current.version===params.expected_version,'VERSION_CONFLICT','资源已更新，请刷新后继续',409);
-  const conflict=await one(`SELECT 1 FROM reservations WHERE resource_id=$1 AND released_at IS NULL
+  const conflict=await one(`SELECT 1 FROM reservations WHERE resource_id=$1 AND released_at IS NULL AND end_at>now()
     AND (NOT cards <@ $2::text[] OR $3::boolean) LIMIT 1`,[current.id,params.cards,current.node!==params.node],cx);
-  ensure(!conflict,'RESOURCE_RESERVED','存在未释放的预约，暂不能移除预约卡或改动节点标识',409);
+  ensure(!conflict,'RESOURCE_RESERVED','存在未结束的预约，暂不能移除预约卡或改动节点标识',409);
   params.cards.forEach(credentialFree);
   params.tags.forEach(credentialFree);
   const row=await one(`UPDATE resources SET label=$2,node=$3,cards=$4,tags=$5,verification=$6,
@@ -304,8 +304,8 @@ export async function reservations(cx,actor) {
 function reservationRows(cx,actor,mode,before=null){
   const fields=mode==='mcp'?'':',m.name AS member_name,s.label AS resource_label';
   const joins=mode==='mcp'?'':'JOIN members m ON m.id=r.member_id JOIN resources s ON s.id=r.resource_id';
-  const scope=mode==='history'?'true':mode==='current'?'r.released_at IS NULL':
-    "(r.released_at IS NULL OR r.released_at>now()-interval '7 days')";
+  // 到期按查询时刻生效。released_at 和 evidence 只记录人工操作，保留历史原值。
+  const scope=mode==='history'?'true':'r.released_at IS NULL AND r.end_at>now()';
   return many(`SELECT r.id,r.resource_id,r.cards,r.start_at,r.end_at,r.released_at,
     CASE WHEN ${visibleTask} AND a.rank IS NOT NULL THEN r.evidence END AS evidence,
     CASE WHEN ${visibleTask} AND a.rank IS NOT NULL THEN t.id END AS task_id,
@@ -323,16 +323,18 @@ export async function reservationHistory(cx,actor,before){
 }
 export async function reserve(cx,actor,params) {
   const task=await taskAccess(cx,actor,params.task_id,{write:true,lock:true});
-  const resource=await one(`SELECT ${resourceSummary} FROM resources WHERE id=$1 FOR UPDATE`,[params.resource_id],cx);
+  const resource=await one(`SELECT ${resourceSummary}, $2::timestamptz>now() AS valid_end
+    FROM resources WHERE id=$1 FOR UPDATE`,[params.resource_id,params.end_at],cx);
   if(!resource) throw hidden();
   ensure(resource.lease_status!=='reclaimed','RESOURCE_RECLAIMED','资源租赁已到期并标记为已回收',409);
   ensure(new Date(params.start_at)<new Date(params.end_at),'INVALID_WINDOW','预约结束时间必须晚于开始时间',400);
+  ensure(resource.valid_end,'INVALID_WINDOW','预约结束时间必须晚于当前时间',400);
   ensure(!resource.lease_expires_at||new Date(params.end_at)<=new Date(resource.lease_expires_at),
     'RESOURCE_LEASE_WINDOW','预约结束时间不能晚于资源租赁到期时间',400);
   const cards=[...new Set(params.cards)];
   ensure(cards.every(card=>resource.cards.includes(card)),'INVALID_CARD','选择的卡不在此资源内',400);
   const duplicate=await one(`SELECT id FROM reservations
-    WHERE resource_id=$1 AND member_id=$2 AND task_id=$3 AND released_at IS NULL
+    WHERE resource_id=$1 AND member_id=$2 AND task_id=$3 AND released_at IS NULL AND end_at>now()
       AND cards && $4::text[] AND tstzrange(start_at,end_at,'[)') && tstzrange($5,$6,'[)')
     LIMIT 1`,[resource.id,actor.id,task.id,cards,params.start_at,params.end_at],cx);
   ensure(!duplicate,'RESOURCE_CONFLICT','你已为此任务预约了所选时段内的部分或全部卡');
@@ -347,7 +349,9 @@ export async function releaseReservation(cx,actor,params) {
   const task=await taskAccess(cx,actor,item.task_id,{write:true});
   if(item.member_id!==actor.id&&task.rank<4) throw forbid();
   ensure(!item.released_at,'INVALID_STATE','预约已释放');
-  await cx.query('UPDATE reservations SET released_at=now(),evidence=$2 WHERE id=$1',[item.id,credentialFree(params.evidence)]);
+  const updated=await cx.query(`UPDATE reservations SET released_at=statement_timestamp(),evidence=$2
+    WHERE id=$1 AND end_at>statement_timestamp()`,[item.id,credentialFree(params.evidence)]);
+  ensure(updated.rowCount,'INVALID_STATE','预约已到期自动结束，无需释放');
   await event(cx,actor,'resource_released',task.id,{reservation_id:item.id});
   return {task_id:task.id,data:{reservation_id:item.id}};
 }

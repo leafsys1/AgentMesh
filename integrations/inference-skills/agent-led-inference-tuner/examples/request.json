@@ -1,0 +1,162 @@
+{
+  "schema": 1,
+  "execution_api": 2,
+  "request_id": "example-joint-001",
+  "scope_digest": "REPLACE_WITH_INIT_SCOPE_DIGEST",
+  "parent_experiment": null,
+  "question": "Can this complete distributed model group initialize, answer finite requests, preserve originals and release resources?",
+  "reason": "Functional candidate selected for information value; capacity and framework compatibility must be checked from actual facts.",
+  "config": {
+    "framework": "sglang",
+    "mode": "joint",
+    "served_model_name": "target-functional",
+    "service_groups": [
+      {
+        "id": "joint",
+        "role": "joint",
+        "rendezvous": "192.0.2.10:29580",
+        "params": {
+          "attention_backend": "ascend",
+          "chunked_prefill_size": 1024,
+          "context_length": 2048,
+          "cuda_graph_backend_decode": "disabled",
+          "cuda_graph_backend_prefill": "disabled",
+          "device": "npu",
+          "dist_timeout": 600,
+          "dtype": "bfloat16",
+          "host": "0.0.0.0",
+          "max_running_requests": 4,
+          "mem_fraction_static": 0.85,
+          "model_impl": "sglang",
+          "page_size": 128,
+          "port": 31880,
+          "quantization": "modelslim",
+          "served_model_name": "target-functional",
+          "tp_size": 16
+        },
+        "env": {},
+        "participants": [
+          {
+            "id": "joint-rank-0",
+            "channel": "sg-a",
+            "node": "node-a",
+            "container": "service-container",
+            "rank": 0,
+            "devices": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "model_path": "/models/target",
+            "params": {},
+            "env": {},
+            "url": "http://192.0.2.10:31880"
+          },
+          {
+            "id": "joint-rank-1",
+            "channel": "sg-b",
+            "node": "node-b",
+            "container": "service-container",
+            "rank": 1,
+            "devices": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "model_path": "/models/target",
+            "params": {},
+            "env": {}
+          }
+        ]
+      }
+    ],
+    "auxiliaries": [],
+    "client_entry": {
+      "participant_id": "joint-rank-0",
+      "url": "http://192.0.2.10:31880"
+    },
+    "measurement": {
+      "id": "ais-client",
+      "channel": "ais-a",
+      "node": "node-a",
+      "container": "benchmark-container",
+      "devices": [],
+      "params": {},
+      "env": {}
+    }
+  },
+  "protocol": {
+    "kind": "diagnostic",
+    "arrival": "closed_loop",
+    "concurrency": 2,
+    "timeout_seconds": 180,
+    "cache": "Unknown; this functional run is noncomparable.",
+    "tokenizer_ref": "Target checkpoint tokenizer; verify identity in producer facts.",
+    "output": {
+      "min_output_tokens": 1,
+      "exact_output_tokens": null,
+      "allowed_finish_reasons": [
+        "stop",
+        "length"
+      ],
+      "response_model": "target-functional",
+      "quality_check_required": true
+    },
+    "warmup_requests": [
+      {
+        "id": "quality-arithmetic",
+        "prompt": "Compute 2 + 3. Give the numeric answer in your final response.",
+        "max_tokens": 256
+      },
+      {
+        "id": "quality-word",
+        "prompt": "Reply with the English word blue in your final response.",
+        "max_tokens": 256
+      }
+    ],
+    "quality_reference": [
+      {
+        "request_id": "quality-arithmetic",
+        "expected_final": "5 or equivalent explicit arithmetic answer"
+      },
+      {
+        "request_id": "quality-word",
+        "expected_final": "blue"
+      }
+    ],
+    "requests": [
+      {
+        "id": "functional-0",
+        "prompt": "Give one short greeting.",
+        "max_tokens": 32
+      },
+      {
+        "id": "functional-1",
+        "prompt": "Name one color.",
+        "max_tokens": 32
+      },
+      {
+        "id": "functional-2",
+        "prompt": "State one brief fact about water.",
+        "max_tokens": 32
+      }
+    ],
+    "profile": {
+      "enabled": false
+    }
+  },
+  "limits": {
+    "wall_seconds": 1800,
+    "readiness_seconds": 1200
+  }
+}

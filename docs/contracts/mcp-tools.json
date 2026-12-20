@@ -2201,7 +2201,7 @@
     },
     {
       "name": "resource_list",
-      "description": "查计算资源台账、卡位预约和可见任务的观察记录。用户按节点或名称预约时先查目录，自行使用工具返回的 ID。",
+      "description": "查计算资源台账、有效及待开始的预约和可见任务的观察记录。已结束的预约可在网页「预约记录」中查看。用户按节点或名称预约时先查目录，自行使用工具返回的 ID。",
       "readOnly": true,
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -2212,7 +2212,7 @@
     },
     {
       "name": "reservation_manage",
-      "description": "按员工明确要求登记或释放计算卡预约。多个成员或任务可以在相同时段共享同一节点和卡号，各自登记和上报。reserve 填任务、资源、卡号、含时区的起止时间。release 填 reservation_id 和核对实际已释放的 evidence。缺字段时用一次交互补齐，预约台账与机器上的作业分别核对。",
+      "description": "按员工明确要求登记或提前结束计算卡预约。预约到期自动结束，无需调用 release，不会停止机器上的作业。多个成员或任务可以在相同时段共享同一节点和卡号，各自登记和上报。reserve 填任务、资源、卡号、含时区的起止时间。仅提前结束时使用 release，填 reservation_id 和核对依据 evidence。缺字段时用一次交互补齐，预约台账与机器上的作业分别核对。",
       "readOnly": false,
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",

@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=65"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-led-inference-tuner"
+version = "0.1.0"
+description = "Agent-led inference experiments with bounded execution and original evidence"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+agent-tuner = "agent_tuner.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

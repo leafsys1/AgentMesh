@@ -45,6 +45,9 @@ import {organizationBank} from '../../packages/domain/organization-knowledge.js'
 import { organizationLogFeed,memoryLogFeed, memoryLogMembers, observeRecall } from '../../packages/knowledge/activity.js';
 import { handleMcp, responseEnvelope, serverVersion } from '../../packages/mcp/index.js';
 import { recordMcpActivity, requestClient, startMcpActivity } from '../../packages/mcp/activity.js';
+import * as tuning from '../../packages/domain/tuning.js';
+import * as cwAdapter from '../../packages/domain/codexweb-adapter.js';
+import * as dockerhub from '../../packages/domain/dockerhub.js';
 
 const app=Fastify({
   logger:false,bodyLimit:256*1024,requestTimeout:100000,connectionTimeout:110000,
@@ -60,7 +63,7 @@ const webHosts=new Set([localLAN+':'+browserPort,'127.0.0.1:'+browserPort,'local
 const localMcp=process.env.HUB_LOCAL_MCP_HTTP==='1';
 const directMcpProxy=process.env.HUB_MCP_DIRECT_PROXY==='1';
 const allowLan=process.env.HUB_WEB_LAN_HTTP==='1';
-const lanPrefix=process.env.HUB_WEB_LAN_PREFIX||'172.16.111.';
+const lanPrefixes=(process.env.HUB_WEB_LAN_PREFIX||'172.16.111.').split(',').map(s=>s.trim()).filter(Boolean);
 const previewHost=process.env.HUB_WEB_PREVIEW_HOST?.trim().toLowerCase();
 const proxyKey=process.env.HUB_PROXY_SECRET || '';
 const uploadSecret=process.env.HUB_UPLOAD_SECRET || '';
@@ -79,6 +82,29 @@ const slots=new Map();
 const assetType={'.js':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.svg':'image/svg+xml','.png':'image/png','.ico':'image/x-icon','.woff2':'font/woff2'};
 const protoProtocol=key=>createHash('sha256').update(key).digest();
 const expectedProxy=proxyKey?protoProtocol(proxyKey):null;
+const tuningRunnerSecret=process.env.HUB_TUNING_RUNNER_SECRET||'';
+const expectedTuningRunner=tuningRunnerSecret?protoProtocol(tuningRunnerSecret):null;
+async function tuningActor(request) {
+  const supplied=request.headers['x-tuning-runner-secret'];
+  if(expectedTuningRunner && typeof supplied==='string' && timingSafeEqual(expectedTuningRunner,protoProtocol(supplied))) {
+    const asMember=typeof request.headers['x-tuning-actor']==='string'?request.headers['x-tuning-actor']:'lead';
+    const row=await one('SELECT id,name,role FROM members WHERE id=$1 AND active',[asMember]) ||
+      await one("SELECT id,name,role FROM members WHERE role='owner' AND active LIMIT 1");
+    ensure(row,'UNAUTHENTICATED','调优执行器账号不可用',401);
+    return {...row,source:'mcp'};
+  }
+  if(typeof request.headers.authorization==='string' && request.headers.authorization.startsWith('Bearer ')) {
+    const actor=await tokenActor(request.headers.authorization,'mcp');
+    ensure(actor,'UNAUTHENTICATED','需要有效的组织访问令牌',401);
+    return actor;
+  }
+  return browser(request);
+}
+async function tuningRunnerActor(request) {
+  const actor=await tuningActor(request);
+  ensure(actor.source==='mcp' || actor.role==='owner' || actor.role==='admin','FORBIDDEN','仅执行器令牌或管理员可访问内部调度接口',403);
+  return actor;
+}
 
 // 撞到限流时记一条审计，写清楚是哪个桶、当时计数。同一个桶每分钟最多记一条，
 // 客户端真在刷量时也不会把审计表冲爆；凭据和请求内容都不进这条记录。
@@ -138,7 +164,8 @@ function browserOrigin(request,{allowPageNavigation=false}={}) {
   const host=routeHost(request);
   const preview=browserPreview(request);
   ensure(preview||(webHosts.has(host)&&browserGateway(request)),'FORBIDDEN','工作台入口无效',403);
-  const directLan=allowLan && peer(request).replace(/^::ffff:/,'').startsWith(lanPrefix);
+  const peerIp=peer(request).replace(/^::ffff:/,'');
+  const directLan=allowLan && (lanPrefixes.includes('*') || lanPrefixes.some(p=>peerIp.startsWith(p)));
   const https=preview||secure(request);
   ensure(https||loopback(request)||directLan,'HTTPS_REQUIRED','工作台需要 HTTPS',426);
   if(request.headers.origin) ensure(request.headers.origin===(https?'https':'http')+'://'+host,'ORIGIN_REJECTED','请求来源不符合工作台设置',403);
@@ -399,14 +426,26 @@ app.get('/api/v1/members',async r=>admin.directory(db,await browser(r)));
 app.post('/api/v1/members',async r=>{
   const actor=await browser(r);
   const params=shape({id:account,name:text(30),role:z.enum(['admin','member','viewer']),email:z.email().max(150).optional(),password:newPassword}).parse(r.body);
-  return transaction(async cx=>{
+  const created=await transaction(async cx=>{
     const result=await admin.memberCreate(cx,actor,params);
     await cx.query("INSERT INTO audit(actor,action,target,result) VALUES($1,'member_create',$2,'committed')",[actor.id,params.id]);
     return result.data;
   });
+  // Auto-provision personal private DockerHub account with random password for every newly added member
+  const dhAccount=await dockerhub.ensureMemberDockerHubAccount(params.id).catch(err=>({
+    member_id:params.id,username:params.id,sync_state:'error',sync_error:err instanceof Error?err.message:String(err),
+  }));
+  return {...created,dockerhub_account:dhAccount};
 });
-app.patch('/api/v1/members/:account',async r=>setMember(await browser(r),account.parse(r.params.account),
-  shape({active:z.boolean().optional(),role:z.enum(['admin','member','viewer']).optional()}).parse(r.body)));
+app.patch('/api/v1/members/:account',async r=>{
+  const actor=await browser(r);
+  const target=account.parse(r.params.account);
+  const patch=shape({active:z.boolean().optional(),role:z.enum(['admin','member','viewer']).optional()}).parse(r.body);
+  const out=await setMember(actor,target,patch);
+  if(patch.active===false) await dockerhub.revokeMemberDockerHubAccount(target).catch(()=>{});
+  else if(patch.active===true) await dockerhub.ensureMemberDockerHubAccount(target).catch(()=>{});
+  return out;
+});
 app.patch('/api/v1/members/:account/settings',async r=>{
   const actor=await browser(r);
   orgAdmin(actor);
@@ -423,7 +462,13 @@ app.post('/api/v1/members/:account/password',async r=>{
   const {next}=shape({next:newPassword}).parse(r.body);
   return resetMemberPassword(actor,account.parse(r.params.account),next);
 });
-app.delete('/api/v1/members/:account',async r=>deleteMember(await browser(r),account.parse(r.params.account)));
+app.delete('/api/v1/members/:account',async r=>{
+  const actor=await browser(r);
+  const target=account.parse(r.params.account);
+  const out=await deleteMember(actor,target);
+  await dockerhub.revokeMemberDockerHubAccount(target).catch(()=>{});
+  return out;
+});
 app.get('/api/v1/groups',async r=>({groups:await admin.groupList(db,await browser(r))}));
 app.post('/api/v1/groups',r=>operation(r,'group_save',admin.groupSave,
   shape({...req,group_id:id.optional(),name:text(80),members:z.array(account).max(200)})));
@@ -590,6 +635,69 @@ app.post('/api/v1/tasks/:id/git-commits',r=>operation(r,'git_commit_recorded',re
   shape({...req,task_id:id,commit:githubCommit}),{...r.body,task_id:pathId(r)}));
 app.post('/api/v1/git-commits/:id/withdraw',r=>operation(r,'git_commit_withdrawn',repositories.withdrawTaskCommit,
   shape({...req,commit_id:id}),{...r.body,commit_id:pathId(r)}));
+// ==================== PRIVATE DOCKERHUB REGISTRY BOARD & PER-MEMBER ACCOUNTS ====================
+const dockerhubImageBody=shape({
+  repository:text(160),
+  tag:text(128,0).default(''),
+  original_repository:text(160,0).optional(),
+  original_tag:text(128,0).optional(),
+  description:text(8000,0).default(''),
+  source_image:text(240,0).default(''),
+  architecture:text(64,0).default(''),
+  hardware_target:text(120,0).default(''),
+  framework_stack:text(200,0).default(''),
+  model_target:text(200,0).default(''),
+  task_ref:text(64,0).default(''),
+  usage_notes:text(4000,0).default(''),
+  tags:z.array(text(40)).max(12).optional(),
+  expected_version:z.number().int().min(0).optional(),
+});
+app.get('/api/v1/dockerhub/images',async r=>{
+  const actor=await browser(r);
+  const q=shape({query:text(160,0).optional(),status:text(24,0).optional(),refresh:text(8,0).optional()}).parse(r.query);
+  return dockerhub.listDockerHubBoard(actor,{query:q.query||'',status:q.status||'',refresh:q.refresh==='1'||q.refresh==='true'});
+});
+app.post('/api/v1/dockerhub/images/submit',async r=>{
+  const actor=await browser(r);
+  const body=dockerhubImageBody.parse(r.body);
+  return dockerhub.submitDockerHubImage(actor,body);
+});
+app.post('/api/v1/dockerhub/images/config',async r=>{
+  const actor=await browser(r);
+  const body=dockerhubImageBody.parse(r.body);
+  return dockerhub.saveDockerHubImageConfig(actor,body);
+});
+app.delete('/api/v1/dockerhub/images/:id',async r=>{
+  const actor=await browser(r);
+  return dockerhub.deletePendingDockerHubImage(actor,pathId(r));
+});
+app.post('/api/v1/dockerhub/commands/pull',async r=>{
+  const actor=await browser(r);
+  const body=shape({repository:text(160),tag:text(128)}).parse(r.body);
+  return dockerhub.issueDockerHubPullCommand(actor,body);
+});
+app.post('/api/v1/dockerhub/commands/push',async r=>{
+  const actor=await browser(r);
+  const body=shape({repository:text(160),tag:text(128),source_image:text(240,0).optional()}).parse(r.body);
+  return dockerhub.issueDockerHubPushCommand(actor,body);
+});
+app.post('/api/v1/dockerhub/accounts/sync',async r=>{
+  const actor=await browser(r);
+  const body=shape({force_rotate:z.boolean().optional()}).parse(r.body||{});
+  return dockerhub.provisionAllActiveMembersDockerHub(actor,{forceRotate:body.force_rotate===true});
+});
+app.post('/api/v1/dockerhub/accounts/me/sync',async r=>{
+  const actor=await browser(r);
+  const body=shape({force_rotate:z.boolean().optional()}).parse(r.body||{});
+  return dockerhub.ensureMemberDockerHubAccount(actor.id,{forceRotate:body.force_rotate===true});
+});
+if(process.env.HUB_DOCKERHUB_MOCK==='1'){
+  app.post('/api/v1/dockerhub/mock/push',async r=>{
+    await browser(r);
+    const body=shape({repository:text(160),tag:text(128),size_bytes:z.number().int().positive().optional(),architecture:text(64,0).optional()}).parse(r.body);
+    return {ok:dockerhub.mockPushTagForTest(body)};
+  });
+}
 app.patch('/api/v1/tasks/:id',r=>operation(r,'task_update',admin.taskEdit,
   shape({...req,task_id:id,action:z.enum(['assign','release','cancel','reopen_review']),expected_version:z.number().int().positive(),
     assignee_id:account.nullable().optional(),reconciled:z.boolean().optional(),reason:text(500,0).optional()}),{...r.body,task_id:pathId(r)}));
@@ -816,7 +924,7 @@ app.post('/api/v1/reservations/:id/release',r=>operation(r,'reservation_release'
 app.get('/api/v1/notifications',async r=>{
   const actor=await browser(r);
   // 任务类通知只列出本人仍可见的任务；仓库评论通知没有关联任务，单独列出，否则不会出现在通知页和铃铛里。
-  const notices=await many(`SELECT n.id,n.kind,n.task_id,n.read_at,n.created_at,t.title,t.number,
+  const notices=await many(`SELECT n.id,n.kind,n.task_id,n.read_at,n.created_at,n.payload,t.title,t.number,
     COALESCE(j.state,'preview') AS mail_state FROM notifications n JOIN tasks t ON t.id=n.task_id
     JOIN (${projectRoles}) a ON a.project_id=t.project_id LEFT JOIN jobs j ON j.dedupe='email:'||n.id
     WHERE n.member_id=$1 AND ${visibleTask} ORDER BY n.created_at DESC LIMIT 100`,[actor.id]);
@@ -851,6 +959,78 @@ app.get('/api/v1/system',async r=>{
     jobs:await many('SELECT kind,state,count(*)::int AS count FROM jobs GROUP BY kind,state ORDER BY kind,state'),
     hindsight,knowledge_model,mail:process.env.HUB_SMTP_URL?'configured':'preview',member_password_mail:adminMailConfigured()};
 });
+
+// Tuning Agent Control Plane APIs (AM-TUNE-04 v0.5 — Dynamic Compute Pool + Multi-Harness + External CodexWeb)
+app.get('/api/v1/tuning/workflows',async r=>tuning.listWorkflows(await tuningActor(r)));
+app.post('/api/v1/tuning/workflows',{bodyLimit:2*1024*1024},async r=>tuning.createWorkflow(await tuningActor(r),fromRequest(r)));
+app.get('/api/v1/tuning/workflows/:id',async r=>tuning.getWorkflowDetail(await tuningActor(r),pathId(r)));
+app.delete('/api/v1/tuning/workflows/:id',async r=>tuning.deleteWorkflow(await tuningActor(r),pathId(r)));
+app.post('/api/v1/tuning/workflows/:id/control',{bodyLimit:2*1024*1024},async r=>tuning.executeControlAction(await tuningActor(r),pathId(r),fromRequest(r)));
+app.post('/api/v1/tuning/workflows/:id/milestone',async r=>tuning.reportBranchMilestone(await tuningActor(r),pathId(r),fromRequest(r)));
+app.post('/api/v1/tuning/workflows/:id/codexweb/launch',async r=>{
+  const actor=await tuningActor(r);
+  const body=fromRequest(r);
+  return tuning.launchDelegatedCodexWeb(actor,pathId(r),{
+    branch_key:typeof body.branch_key==='string'?body.branch_key:'',
+    overseer_id:typeof body.overseer_id==='string'?body.overseer_id:'',
+  });
+});
+app.get('/api/v1/tuning/pool',async r=>{const actor=await tuningActor(r);return tuning.getDynamicResourcePool(undefined,actor);});
+app.get('/api/v1/tuning/default-rules',async r=>tuning.getDefaultOrchestrationRulesPreview(await tuningActor(r),{
+  title:typeof r.query?.title==='string'?r.query.title:'',
+  task_number:typeof r.query?.task_number==='string'&&r.query.task_number.trim()?r.query.task_number.trim():null,
+}));
+app.get('/api/v1/tuning/templates',async r=>tuning.listTaskTemplates(await tuningActor(r)));
+app.post('/api/v1/tuning/templates',{bodyLimit:16*1024*1024},async r=>tuning.createTaskTemplate(await tuningActor(r),fromRequest(r)));
+app.put('/api/v1/tuning/templates/:id/configure',{bodyLimit:16*1024*1024},async r=>tuning.configurePresetTemplate(await tuningActor(r),r.params.id,fromRequest(r)));
+app.delete('/api/v1/tuning/templates/:id',async r=>tuning.deleteTaskTemplate(await tuningActor(r),pathId(r)));
+app.get('/api/v1/tuning/codexweb/instances',async r=>cwAdapter.listCodexWebInstances(await tuningActor(r)));
+app.get('/api/v1/tuning/codexweb/catalog',async r=>cwAdapter.fetchCodexWebCatalog(
+  await tuningActor(r),
+  typeof r.query?.agent_id==='string'?r.query.agent_id:'managed-default',
+  {
+    workflowId:typeof r.query?.workflow_id==='string'?r.query.workflow_id:'',
+    branchKey:typeof r.query?.branch_key==='string'?r.query.branch_key:'',
+    modelsOnly:r.query?.models_only==='1'||r.query?.models_only==='true',
+  },
+));
+app.get('/api/v1/tuning/codexweb/readiness',async r=>{
+  const actor=await tuningActor(r);
+  const rawSkills=typeof r.query?.skills==='string'?r.query.skills.split(',').map(s=>s.trim()).filter(Boolean):[];
+  return cwAdapter.inspectCodexWebReadiness(actor,{
+    agentId:typeof r.query?.agent_id==='string'&&r.query.agent_id?r.query.agent_id:'managed-default',
+    projectPath:typeof r.query?.project_path==='string'&&r.query.project_path?r.query.project_path:'projects/AM-推理框架调优',
+    taskSubdir:typeof r.query?.task_subdir==='string'?r.query.task_subdir:'',
+    requiredSkills:rawSkills,
+  });
+});
+app.get('/api/v1/tuning/skills/graph',async r=>tuning.getSkillLogicGraph(await tuningActor(r),{
+  skill:typeof r.query?.skill==='string'?r.query.skill:'',
+  project_path:typeof r.query?.project_path==='string'?r.query.project_path:'',
+  agent_id:typeof r.query?.agent_id==='string'?r.query.agent_id:'managed-default',
+}));
+app.put('/api/v1/tuning/codexweb/agents-preset',async r=>{
+  const actor=await tuningActor(r);
+  const body=fromRequest(r);
+  return cwAdapter.saveCodexWebAgentsPreset(actor,{
+    agent_id:String(body.agent_id||'managed-default'),
+    project_id:String(body.project_id||''),
+    text:String(body.text||''),
+    revision:String(body.revision||'missing'),
+  });
+});
+app.get('/api/v1/tuning/projection',async r=>tuning.getCodexWebProjection(await tuningActor(r),{
+  harness:typeof r.query?.harness==='string'?r.query.harness:null,
+  agentId:typeof r.query?.agent_id==='string'?r.query.agent_id:null,
+}));
+app.post('/api/v1/tuning/runner/claim',async r=>{
+  const actor=await tuningRunnerActor(r);
+  const body=fromRequest(r);
+  return tuning.runnerClaimDispatches(actor,String(body.runner_id||'codexweb-dev-runner'),Number(body.limit||10),body.target_agent_id?String(body.target_agent_id):null);
+});
+app.post('/api/v1/tuning/runner/dispatches/:id/authorize',async r=>tuning.runnerAuthorizeDispatch(await tuningRunnerActor(r),pathId(r),fromRequest(r)));
+app.post('/api/v1/tuning/runner/dispatches/:id/ack',async r=>tuning.runnerAckDispatch(await tuningRunnerActor(r),pathId(r),fromRequest(r)));
+app.post('/api/v1/tuning/runner/runtime-sync',async r=>tuning.runnerSyncRuntimeState(await tuningRunnerActor(r),fromRequest(r)));
 app.get('/api/v1/events',async (r,reply)=>{
   const actor=await browser(r);
   const supplied=r.headers['last-event-id']??r.query.cursor;

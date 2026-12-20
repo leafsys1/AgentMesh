@@ -24,6 +24,7 @@ import { probeOne,scheduleResourceProbes } from '../../packages/domain/resource-
 import { scheduleGitHubFeed,syncGitHubFeed } from '../../packages/domain/github-feed.js';
 import { finishResult,prepareResult } from '../../packages/domain/results.js';
 import { autoPublishScheduled } from '../../packages/domain/reports.js';
+import { runTuningDispatchCycle, syncLiveAsyncSessionsCycle } from '../../packages/domain/tuning-worker.js';
 
 const shutdown=new AbortController();
 for(const signal of ['SIGINT','SIGTERM']) process.once(signal,()=>shutdown.abort());
@@ -321,14 +322,20 @@ async function runLane(lane) {
   let upkeep=0;
   while(!shutdown.signal.aborted) {
     try {
-      if(lane==='upkeep'&&monotonic()>upkeep) {upkeep=monotonic()+60000; await housekeeping();}
-      if(lane==='github_sync'&&monotonic()>upkeep) {upkeep=monotonic()+60000; await scheduleGitHubSync(db);}
-      const work=await claim(lane);
-      if(work) {await handle(work); continue;}
+      if(lane==='tuning_dispatch') {
+        const worked=await runTuningDispatchCycle(shutdown.signal);
+        if(worked) continue;
+        if(monotonic()>upkeep) {upkeep=monotonic()+20000; await syncLiveAsyncSessionsCycle();}
+      } else {
+        if(lane==='upkeep'&&monotonic()>upkeep) {upkeep=monotonic()+60000; await housekeeping();}
+        if(lane==='github_sync'&&monotonic()>upkeep) {upkeep=monotonic()+60000; await scheduleGitHubSync(db);}
+        const work=await claim(lane);
+        if(work) {await handle(work); continue;}
+      }
     } catch(error) { console.error('Worker cycle',error.code||error.name); }
     try {await sleep(2000,undefined,{signal:shutdown.signal});}
     catch(error) {if(error.name!=='AbortError') throw error;}
   }
 }
-try {await Promise.all(['upkeep','daily_compilation','knowledge_preview','checkpoint_localize','github_sync','github_feed','resource_probe','result_compile','agent_provision'].map(runLane));}
+try {await Promise.all(['upkeep','daily_compilation','knowledge_preview','checkpoint_localize','github_sync','github_feed','resource_probe','result_compile','agent_provision','tuning_dispatch'].map(runLane));}
 finally {await db.end();}

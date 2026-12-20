@@ -12,6 +12,7 @@ import {
   orgContext, projectList, reviewSubmission, runJoin, runReport, sessionAttach, sessionDetach, sessionStatus,
   taskClaim, taskCreate, taskGet, taskHandoff, taskSearch, taskSubmit,
 } from './tasks.js';
+import * as tuning from './tuning.js';
 
 async function discuss(cx,actor,input) {
   await taskAccess(cx,actor,input.task_id,{write:true,lock:true});
@@ -46,6 +47,39 @@ const handlers = {
   report_generate:reportGenerate,report_list:listReports,report_update:reportUpdate,
   resource_register:createResource,resource_list:reservations,
   reservation_manage:(cx,actor,input)=>input.action==='reserve'?reserve(cx,actor,input):releaseReservation(cx,actor,input),
+  tuning_status:(_cx,actor,input)=>input.workflow_id?tuning.getWorkflowDetail(actor,input.workflow_id):tuning.listWorkflows(actor),
+  tuning_decide:async(_cx,actor,input)=>{
+    const data=input.action==='dispatch_branch'
+      ? await tuning.dispatchBranchFromMcp(actor,input.workflow_id,input)
+      : await tuning.executeControlAction(actor,input.workflow_id,input);
+    return {task_id:data.workflow?.task_id??null,data};
+  },
+  tuning_ask:async(_cx,actor,input)=>{const data=await tuning.executeControlAction(actor,input.workflow_id,{...input,action:'ask_branch'});return {task_id:data.workflow?.task_id??null,data};},
+  tuning_answer:async(_cx,actor,input)=>{const data=await tuning.executeControlAction(actor,input.workflow_id,{...input,action:'answer_branch'});return {task_id:data.workflow?.task_id??null,data};},
+  tuning_dispatch_branch:async(_cx,actor,input)=>{const data=await tuning.dispatchBranchFromMcp(actor,input.workflow_id,input);return {task_id:data.workflow?.task_id??null,data};},
+  tuning_split_branch:async(_cx,actor,input)=>{const data=await tuning.splitBranchFromMcp(actor,input.workflow_id,input);return {task_id:data.workflow?.task_id??null,data};},
+  tuning_terminate_branch:async(_cx,actor,input)=>{const data=await tuning.terminateBranchFromMcp(actor,input.workflow_id,input);return {task_id:data.workflow?.task_id??null,data};},
+  tuning_sync_compute_env:async(_cx,actor,input)=>{const data=await tuning.syncComputeEnvFromMcp(actor,input.workflow_id,input);return {task_id:null,data};},
+  tuning_report_milestone:async(_cx,actor,input)=>{
+    const {workflow_id,client_request_id:_,...rest}=input;
+    const data=await tuning.reportBranchMilestone(actor,workflow_id,rest);
+    return {task_id:data.workflow?.task_id??null,data};
+  },
+  tuning_closeout_update:async(_cx,actor,input)=>{
+    const {workflow_id,client_request_id:_,...rest}=input;
+    const data=await tuning.executeControlAction(actor,workflow_id,{...rest,action:'update_closeout'});
+    return {task_id:data.workflow?.task_id??null,data};
+  },
+  tuning_closeout_complete:async(_cx,actor,input)=>{
+    const {workflow_id,client_request_id:_,...rest}=input;
+    const data=await tuning.executeControlAction(actor,workflow_id,{...rest,action:'complete_closeout'});
+    return {task_id:data.workflow?.task_id??null,data};
+  },
+  tuning_oversight_respond:async(_cx,actor,input)=>{
+    const {workflow_id,client_request_id:_,...rest}=input;
+    const data=await tuning.respondOversightFromMcp(actor,workflow_id,rest);
+    return {task_id:data.workflow?.task_id??null,data};
+  },
 };
 
 export async function invoke(name,actor,body) {

@@ -386,4 +386,25 @@ test('shared compute reservations let two members report independent tasks on th
   const {data:after}=await web('/resources',{actor:owner});
   assert.deepEqual(after.reservations.filter(r=>r.resource_id===resource.id).map(r=>r.id),[rb.id]);
   await callWrite(b.client,'reservation_manage',{action:'release',reservation_id:rb.id,evidence:'乙的验收任务结束'});
+
+  // 同一组卡上连续的预约互不影响，到期后只保留历史，不能再补写人工释放。
+  const cut=Date.now()+1800;
+  const early={...window,task_id:first.id,action:'reserve',end_at:new Date(cut).toISOString()};
+  const {reservation:expiring}=await callWrite(a.client,'reservation_manage',early);
+  const {reservation:upcoming}=await callWrite(a.client,'reservation_manage',{
+    ...early,start_at:early.end_at,end_at:new Date(cut+60000).toISOString()});
+  const forNode=board=>board.reservations.filter(r=>r.resource_id===resource.id).map(r=>r.id).sort();
+  assert.deepEqual(forNode(await call(a.client,'resource_list',{})),[expiring.id,upcoming.id].sort());
+  await new Promise(resolve=>setTimeout(resolve,Math.max(0,cut-Date.now()+50)));
+  assert.deepEqual(forNode((await web('/resources',{actor:owner})).data),[upcoming.id]);
+  assert.deepEqual(forNode(await call(a.client,'resource_list',{})),[upcoming.id]);
+  await callWrite(a.client,'reservation_manage',{action:'release',reservation_id:expiring.id,evidence:'延迟操作'},'INVALID_STATE');
+  await callWrite(a.client,'reservation_manage',early,'INVALID_WINDOW');
+  const history=(await web('/reservations',{actor:a.actor})).data.reservations;
+  const past=history.find(r=>r.id===expiring.id);
+  assert.equal(past.end_at,early.end_at);
+  assert.equal(past.released_at,null);
+  assert.equal(past.evidence,null);
+  assert.ok(history.find(r=>r.id===ra.id).released_at);
+  await callWrite(a.client,'reservation_manage',{action:'release',reservation_id:upcoming.id,evidence:'合成验收结束'});
 });

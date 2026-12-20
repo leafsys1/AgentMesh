@@ -1,0 +1,111 @@
+{
+  "schema": 1,
+  "layout_api": 2,
+  "task_id": "synthetic-n3-expression-only",
+  "scope_source": {
+    "reference": "REPLACE_WITH_CURRENT_USER_SCOPE_REFERENCE",
+    "description": "Synthetic N=3 two-group static expression only; no target environment evidence."
+  },
+  "allowed": {
+    "nodes": [
+      "node-a",
+      "node-b",
+      "node-c"
+    ],
+    "containers": [
+      "service-container",
+      "benchmark-container"
+    ],
+    "model_paths": [
+      "/models/target"
+    ],
+    "resources": [
+      "node-a:npu:0",
+      "node-a:npu:1",
+      "node-a:npu:2",
+      "node-a:npu:3",
+      "node-a:npu:4",
+      "node-a:npu:5",
+      "node-a:npu:6",
+      "node-a:npu:7",
+      "node-a:npu:8",
+      "node-a:npu:9",
+      "node-a:npu:10",
+      "node-a:npu:11",
+      "node-a:npu:12",
+      "node-a:npu:13",
+      "node-a:npu:14",
+      "node-a:npu:15",
+      "node-b:npu:0",
+      "node-b:npu:1",
+      "node-b:npu:2",
+      "node-b:npu:3",
+      "node-b:npu:4",
+      "node-b:npu:5",
+      "node-b:npu:6",
+      "node-b:npu:7",
+      "node-b:npu:8",
+      "node-b:npu:9",
+      "node-b:npu:10",
+      "node-b:npu:11",
+      "node-b:npu:12",
+      "node-b:npu:13",
+      "node-b:npu:14",
+      "node-b:npu:15",
+      "node-c:npu:0",
+      "node-c:npu:1",
+      "node-c:npu:2",
+      "node-c:npu:3",
+      "node-c:npu:4",
+      "node-c:npu:5",
+      "node-c:npu:6",
+      "node-c:npu:7",
+      "node-c:npu:8",
+      "node-c:npu:9",
+      "node-c:npu:10",
+      "node-c:npu:11",
+      "node-c:npu:12",
+      "node-c:npu:13",
+      "node-c:npu:14",
+      "node-c:npu:15"
+    ],
+    "actions": [
+      "service",
+      "benchmark",
+      "profile"
+    ]
+  },
+  "limits": {},
+  "channels": {
+    "sg-a": {
+      "node": "node-a",
+      "container": "service-container",
+      "url": "http://192.0.2.10:31991",
+      "token_file": "/work/task-private/sg-a.cap"
+    },
+    "sg-b": {
+      "node": "node-b",
+      "container": "service-container",
+      "url": "http://192.0.2.11:31991",
+      "token_file": "/work/task-private/sg-b.cap"
+    },
+    "ais-a": {
+      "node": "node-a",
+      "container": "benchmark-container",
+      "url": "http://192.0.2.10:31992",
+      "token_file": "/work/task-private/ais-a.cap"
+    },
+    "sg-c": {
+      "node": "node-c",
+      "container": "service-container",
+      "url": "http://192.0.2.12:31991",
+      "token_file": "/work/task-private/sg-c.cap"
+    }
+  },
+  "objective": {
+    "version": "functional-v14",
+    "purpose": "Bounded functional integration; no formal throughput target",
+    "constraints": []
+  },
+  "test_only": true
+}

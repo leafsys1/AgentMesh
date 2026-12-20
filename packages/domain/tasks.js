@@ -436,8 +436,13 @@ export async function taskSubmit(cx,actor,input) {
     'MISSING_ACCEPTANCE','请逐条填写当前任务的验收结果',400);
   const artifactIds=new Set(input.artifact_versions);
   for (const entry of input.acceptance_results) {
-    ensure(entry.result==='pass' && entry.evidence_refs.length>0 && entry.evidence_refs.every(id=>artifactIds.has(id)),
-      'MISSING_ACCEPTANCE','提交审核要求每项通过并引用已选的成果版本',400);
+    if (entry.result === 'waived') {
+      ensure(Boolean(entry.waiver_by) && String(entry.waiver_reason || '').trim().length >= 4,
+        'WAIVER_REASON_REQUIRED','人工豁免验收项必须登记豁免人及明确豁免原因',400);
+    } else {
+      ensure(entry.result==='pass' && entry.evidence_refs.length>0 && entry.evidence_refs.every(id=>artifactIds.has(id)),
+        'MISSING_ACCEPTANCE','提交审核要求每项通过并引用已选的成果版本',400);
+    }
     credentialFree(entry.note);
   }
   const evidence=await checkArtifactRefs(cx,task.id,input.artifact_versions,{committed:true});

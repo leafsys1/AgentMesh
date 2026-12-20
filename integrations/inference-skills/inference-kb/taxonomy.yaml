@@ -1,0 +1,35 @@
+subsystems:
+  - kv_cache
+  - scheduler
+  - communication
+  - moe
+  - cpu_overhead
+  - kernel_hardware
+  - quantization_accuracy
+  - serving_pd
+metrics:
+  - TTFT
+  - TPOT
+  - Throughput
+  - Memory_OOM
+  - Accuracy
+synonyms:
+  TTFT: [首token, 首 token, 首字, 首字慢, 第一个token, 出字慢]
+  TPOT: [吐字慢, 生成卡顿, decode慢, 每输出token延迟]
+  Throughput: [吞吐, output tok/s]
+  Memory_OOM: [爆显存, OOM, out of memory, 显存不足]
+  Accuracy: [精度异常, 输出分歧, 逐token一致]
+  kv_cache: [缓存命中, 前缀缓存, RadixCache, HiCache, 主存回迁, 回迁, KV池, KV]
+  scheduler: [调度, 入队, 排队, 准入, 组批]
+  communication: [集体通信, HCCL, NCCL, AllReduce, AllToAll]
+  moe: [专家并行, 专家路由, 专家负载, dispatch, EP]
+  cpu_overhead: [主机同步, CPU偏移, CPU 偏移, host bound, 下发气泡]
+  kernel_hardware: [算子, 算子融合, CANN, CUDA, 图回放]
+  quantization_accuracy: [量化, W8A8, FP8, INT8]
+  serving_pd: [PD分离, 分离推理, KV传输, 流式返回]
+environment_aliases:
+  hardware:
+    ascend-910c: [910C, Ascend 910C]
+  framework:
+    sglang: [SGLang-Ascend, SGLang Ascend]
+    vllm-ascend: [vLLM Ascend]

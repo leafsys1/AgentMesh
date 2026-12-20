@@ -1,0 +1,4 @@
+interface:
+  display_name: "推理请求时间线"
+  short_description: "分析整轮发出与排空，追踪单条请求的调度、执行和交付"
+  default_prompt: "用 $inference-request-trace 追踪我指定的框架、模型和请求，打印逐阶段耗时并定位延迟来源。"

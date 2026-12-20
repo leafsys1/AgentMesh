@@ -10,7 +10,10 @@ export const status:Record<string,string>={draft:'草稿',ready:'待领取',in_p
   review:'待审核',review_withdrawn:'已退出审核',task_reopen_review:'撤回送审',changes_requested:'要求补充',accepted:'通过',rejected:'退回',pending:'待处理',not_requested:'未申请',not_configured:'未配置',
   unavailable:'暂不可用',available:'可用',reclaimed:'已回收',indexed:'已索引',quarantined:'访问已阻断，待清理',removed:'已清理',preview:'邮件预览',
   retain:'记忆索引',retry:'待重试',email:'邮件',sent:'已投递',delivery_unknown:'投递结果未知',derive:'知识派生',forget:'索引撤回',unknown:'待核对',
-  assigned:'任务指派',handoff:'待接手',blocker:'任务阻塞',question:'待回答问题',answer:'问题答复',review_result:'审核结果',update_due:'更新提醒',repo_comment:'仓库评论'};
+  assigned:'任务指派',handoff:'待接手',blocker:'任务阻塞',question:'待回答问题',answer:'问题答复',review_result:'审核结果',update_due:'更新提醒',repo_comment:'仓库评论',
+  tuning_delegation_invite:'子任务委派邀请',tuning_delegation_accepted:'同事已接手A2A',tuning_delegation_declined:'委派已退回',tuning_delegation_revoked:'委派授权已撤销',
+  tuning_backup_delegate_invite:'备选并行池邀请',tuning_backup_delegate_accepted:'备选池已就位',
+  tuning_oversight_invite:'独立监管邀请',tuning_oversight_accepted:'监管已接入',tuning_oversight_finding:'监管批判/阻断',tuning_oversight_response:'监管整改待复核',tuning_oversight_resolved:'监管已闭环',tuning_oversight_escalated:'A2A 交锋待裁决'};
 export { Icon } from './icons';
 export function uid(){
   const b=crypto.getRandomValues(new Uint8Array(16));b[6]=(b[6]&15)|64;b[8]=(b[8]&63)|128;

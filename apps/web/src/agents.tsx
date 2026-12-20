@@ -1,15 +1,16 @@
-import {useState} from 'react';
+import {useState, type ReactNode} from 'react';
 import {useQueryClient} from '@tanstack/react-query';
-import {ActionForm, api, ApiError, copy, Empty, ErrorMessage, Field, Icon, Loading, useData, val, write} from './core';
+import {ActionForm, api, ApiError, copy, ErrorMessage, Field, Icon, Loading, useData, val, write} from './core';
 import './agents.css';
 
-type Agent={
+export type Agent={
   id:string;
   name:string;
   kind:'managed'|'external';
   state:'provisioning'|'ready'|'failed';
   external_url?:string;
   failure?:string;
+  builtin?:boolean;
 };
 type Registry={agents:Agent[];managed_enabled:boolean;managed_launch_enabled:boolean;external_enabled:boolean};
 type Dialog={kind:'managed'|'external';agent?:Agent};
@@ -26,7 +27,7 @@ const failureLabels:Record<string,string>={
   AGENT_CONSOLE_ADMIN_FAILED:'CodexWeb 控制台验证失败。',
 };
 
-function AgentCard({agent,managedEnabled,launchEnabled,edit}:{
+function CompactAgentCard({agent,managedEnabled,launchEnabled,edit}:{
   agent:Agent;managedEnabled:boolean;launchEnabled:boolean;edit:()=>void;
 }){
   const cache=useQueryClient();
@@ -34,78 +35,149 @@ function AgentCard({agent,managedEnabled,launchEnabled,edit}:{
   const [copied,setCopied]=useState(false);
   const [error,setError]=useState<unknown>(null);
   const managed=agent.kind==='managed';
+  const builtin=Boolean(agent.builtin);
   const endpoint='/agents/'+agent.id;
-  const waitingForIngress=managed&&agent.state==='ready'&&!launchEnabled;
+  const waitingForIngress=managed&&!builtin&&agent.state==='ready'&&!launchEnabled;
   const visibleError=launchEnabled&&error instanceof ApiError&&error.detail?.code==='AGENT_ROUTE_UNAVAILABLE'?null:error;
-  const current=waitingForIngress?'入口待接通':agent.state==='ready'?'可用':agent.state==='failed'?'创建失败':'正在创建';
+  const current=waitingForIngress?'待接通':agent.state==='ready'?'可用':agent.state==='failed'?'失败':'创建中';
+
   async function perform(action:()=>Promise<void>){
     setError(null);
     setBusy(true);
-    try {await action();} catch(error){setError(error);} finally{setBusy(false);}
+    try {await action();} catch(e){setError(e);} finally{setBusy(false);}
   }
   async function openManagedAgent(){
-    // Open while the browser still recognizes the click, before requesting the launch URL.
     const tab=window.open('about:blank','_blank');
     if(!tab)throw new Error('请允许此站点打开新标签页后重试。');
     tab.opener=null;
     try {
       const {url}=await api<{url:string}>(endpoint+'/launch','POST');
       if(!tab.closed)tab.location.replace(url);
-    } catch(error){
+    } catch(e){
       tab.close();
-      throw error;
+      throw e;
     }
   }
-  return <article className="agent-card panel">
-    <header>
-      <div className="agent-card-title"><Icon name={managed?'terminal':'link'}/><h2>{agent.name}</h2></div>
-      <span className={'agent-state '+(waitingForIngress?'waiting':agent.state)} role="status">{current}</span>
-    </header>
-    <p className="agent-type">{managed?'托管 CodexWeb':'外部 CodexWeb'}</p>
-    {agent.external_url&&<p className="agent-address" title={agent.external_url}>{agent.external_url}</p>}
-    {agent.state==='provisioning'&&<p className="agent-detail">正在准备容器、工作区和登录配置。</p>}
-    {agent.state==='failed'&&<p className="agent-detail">{failureLabels[agent.failure||'']||'容器配置失败，请重试。'}</p>}
-    {waitingForIngress&&!visibleError&&<p className="agent-detail">容器已启动。公网 HTTPS 入口接通后即可打开。</p>}
-    <ErrorMessage error={visibleError}/>
-    <div className="row-actions">
-      {managed&&agent.state==='ready'&&<button className={waitingForIngress?'button':'button primary'} disabled={busy||!managedEnabled}
-        onClick={()=>void perform(openManagedAgent)}>{busy?'正在连接…':waitingForIngress?'检查 HTTPS 入口':'打开 CodexWeb'}<Icon name={waitingForIngress?'refresh':'link'}/></button>}
-      {managed&&agent.state==='failed'&&<button className="button" disabled={busy||!managedEnabled}
-        onClick={()=>void perform(async()=>{await write(endpoint+'/retry',{});await cache.invalidateQueries({queryKey:['hub','/agents']});})}>
-        <Icon name="refresh"/>重试创建</button>}
-      {!managed&&agent.external_url&&<>
-        <a className="button primary" href={agent.external_url} target="_blank" rel="noopener noreferrer">打开 CodexWeb<Icon name="link"/></a>
-        <button className="button" disabled={busy} onClick={()=>void perform(async()=>{
-          const {access_key}=await api<{access_key:string}>(endpoint+'/key','POST');
-          await copy(access_key);
-          setCopied(true);
-        })}><Icon name={copied?'check':'copy'}/>{copied?'已复制':'复制访问密钥'}</button>
-        <button className="button" onClick={edit}>编辑</button>
-      </>}
+
+  const displayUrl=(agent.external_url||'').replace(/\/+$/,'');
+  return <article className="agent-mini-card" data-testid={`agent-card-${agent.id}`}>
+    <div className="agent-mini-top">
+      <div className="agent-mini-title">
+        <Icon name={managed?'terminal':'link'}/>
+        <strong title={agent.name}>{agent.name}</strong>
+      </div>
+      <div className="agent-mini-badges">
+        <span className={`tuning-pill ${managed?'formal':'ext'}`}>{managed?'托管':'外部'}</span>
+        <span className={'agent-state '+(waitingForIngress?'waiting':agent.state)} role="status">{current}</span>
+      </div>
     </div>
+    <div className="agent-mini-bottom">
+      <span className="agent-mini-url mono" title={displayUrl||agent.name}>
+        {displayUrl||(agent.state==='provisioning'?'正在准备容器…':agent.state==='failed'?(failureLabels[agent.failure||'']||'配置失败'):'托管 CodexWeb')}
+      </span>
+      <div className="agent-mini-actions">
+        {builtin&&displayUrl&&(
+          <a className="button small primary" href={displayUrl} target="_blank" rel="noopener noreferrer">打开<Icon name="link"/></a>
+        )}
+        {managed&&!builtin&&agent.state==='ready'&&(
+          <button type="button" className={waitingForIngress?'button small':'button small primary'} disabled={busy||!managedEnabled}
+            onClick={()=>void perform(openManagedAgent)}>
+            {busy?'连接中…':waitingForIngress?'检查入口':'打开'}<Icon name={waitingForIngress?'refresh':'link'}/>
+          </button>
+        )}
+        {managed&&!builtin&&agent.state==='failed'&&(
+          <button type="button" className="button small" disabled={busy||!managedEnabled}
+            onClick={()=>void perform(async()=>{await write(endpoint+'/retry',{});await cache.invalidateQueries({queryKey:['hub','/agents']});})}>
+            <Icon name="refresh"/>重试
+          </button>
+        )}
+        {!managed&&displayUrl&&<>
+          <a className="button small primary" href={displayUrl} target="_blank" rel="noopener noreferrer">打开<Icon name="link"/></a>
+          <button type="button" className="button small" disabled={busy} title="复制访问密钥" onClick={()=>void perform(async()=>{
+            const {access_key}=await api<{access_key:string}>(endpoint+'/key','POST');
+            await copy(access_key);
+            setCopied(true);
+            setTimeout(()=>setCopied(false),1800);
+          })}><Icon name={copied?'check':'copy'}/>{copied?'已复制':'密钥'}</button>
+          <button type="button" className="button small" onClick={edit}>编辑</button>
+        </>}
+      </div>
+    </div>
+    <ErrorMessage error={visibleError}/>
   </article>;
 }
 
-export function AgentsPage(){
+/** Compact CodexWeb Instances Strip — used inside the merged「智能体」command center. */
+export function AgentsCompactSection({
+  toolbarMetrics,
+  primaryAction,
+}:{
+  toolbarMetrics?:ReactNode;
+  primaryAction?:ReactNode;
+}){
   const [dialog,setDialog]=useState<Dialog>();
   const [pendingRemoval,setPendingRemoval]=useState<Agent>();
   const data=useData<Registry>('/agents',true,4000);
+  const instancesQ=useData<{instances:Array<{id:string;name:string;kind:'managed'|'external';state:string;url?:string}>}>('/tuning/codexweb/instances',true,8000);
   const registry=data.data;
   const external=dialog?.kind==='external';
-  return <section className="agents-page">
-    <header className="agents-heading">
-      <h2>我的智能体</h2>
-      <div className="head-actions">
-        <button className="button" disabled={!registry?.external_enabled} onClick={()=>setDialog({kind:'external'})}><Icon name="link"/>添加外部 CodexWeb</button>
-        <button className="button primary" disabled={!registry?.managed_enabled} onClick={()=>setDialog({kind:'managed'})}><Icon name="plus"/>创建托管智能体</button>
+
+  // Combine registered /agents entries with built-in preview managed CodexWeb (when no upstream managed agent exists)
+  const rawAgents:Agent[]=registry?.agents||[];
+  const hasRealManaged=rawAgents.some(a=>a.kind==='managed');
+  const builtinManaged=(instancesQ.data?.instances||[]).find(i=>i.kind==='managed'&&i.id==='managed-default');
+  const displayAgents:Agent[]=[
+    ...(!hasRealManaged&&builtinManaged?[{
+      id:builtinManaged.id,
+      name:builtinManaged.name,
+      kind:'managed' as const,
+      state:'ready' as const,
+      external_url:builtinManaged.url,
+      builtin:true,
+    }]:[]),
+    ...rawAgents,
+  ];
+
+  return <>
+    <header className="agents-unified-bar" data-testid="agents-unified-toolbar">
+      <div className="agents-unified-left">
+        <div className="agents-inline-kpis">
+          <span className="tuning-pill">CodexWeb {displayAgents.length}</span>
+          {toolbarMetrics}
+        </div>
+      </div>
+      <div className="agents-unified-actions">
+        <button type="button" className="button small" disabled={registry? !registry.external_enabled : false} onClick={()=>setDialog({kind:'external'})}>
+          <Icon name="link"/>添加外部 CodexWeb
+        </button>
+        {registry?.managed_enabled&&(
+          <button type="button" className="button small" onClick={()=>setDialog({kind:'managed'})}>
+            <Icon name="plus"/>创建托管智能体
+          </button>
+        )}
+        {primaryAction}
       </div>
     </header>
+
     <ErrorMessage error={data.error}/>
-    {!registry&&!data.error&&<Loading/>}
-    {registry&&!registry.managed_enabled&&<p className="agent-note" role="status">托管智能体尚未配置。</p>}
-    {registry&&registry.agents.length===0&&<Empty title="还没有智能体"/>}
-    <div className="agents-grid">{registry?.agents.map(agent=><AgentCard key={agent.id} agent={agent} managedEnabled={registry.managed_enabled} launchEnabled={registry.managed_launch_enabled}
-      edit={()=>setDialog({kind:'external',agent})}/>)}</div>
+    {!registry&&!data.error&&!builtinManaged&&<Loading/>}
+
+    {displayAgents.length>0&&(
+      <div className="agents-compact-strip" data-testid="agents-instances-strip">
+        <div className="agents-strip-grid">
+          {displayAgents.map(agent=>(
+            <CompactAgentCard
+              key={agent.id}
+              agent={agent}
+              managedEnabled={Boolean(registry?.managed_enabled)}
+              launchEnabled={Boolean(registry?.managed_launch_enabled)}
+              edit={()=>setDialog({kind:'external',agent})}
+            />
+          ))}
+        </div>
+      </div>
+    )}
+
     {dialog&&<ActionForm title={dialog.agent?'编辑外部 CodexWeb':external?'添加外部 CodexWeb':'创建托管智能体'}
       label={dialog.agent?'保存':external?'添加':'创建'} close={()=>setDialog(undefined)} action={(fields,requestId)=>{
         const name=val(fields,'name').trim();
@@ -127,5 +199,10 @@ export function AgentsPage(){
       action={async(_,key)=>{await write('/agents/'+pendingRemoval.id,{},'DELETE',key);setDialog(undefined);}}>
       <p>删除「{pendingRemoval.name}」在 AgentMesh 中的登记和已保存的访问密钥。</p>
     </ActionForm>}
-  </section>;
+  </>;
+}
+
+/** Standalone export kept for backward compatibility */
+export function AgentsPage(){
+  return <section className="agents-page"><AgentsCompactSection/></section>;
 }

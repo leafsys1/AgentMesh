@@ -1,0 +1,4 @@
+interface:
+  display_name: "推理成果交付与复测"
+  short_description: "核对调优点和整版成果的交付材料，区分取件、复算和独立实测"
+  default_prompt: "使用 $inference-reproduction 核对这份推理成果的交付材料和复测证据，列出影响结论的缺项。"

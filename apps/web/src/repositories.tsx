@@ -4,6 +4,10 @@ import { ActionForm, DangerConfirm, Empty, ErrorMessage, Field, Icon, Link, Load
   chineseDate, go, useData, useRoute, val, write, type Identity, type Row } from './core';
 import {ReadingHeader,ReadingPager,ReadingTabs} from './reading-workspace';
 import {RepositoryMarkdown,RepositoryMirror,repositoryMirrorUrl} from './repository-mirror';
+import {DockerHubBoard} from './dockerhub';
+
+const hubTabs=[['github','GitHub'],['dockerhub','DockerHub']] as const;
+type HubKind=(typeof hubTabs)[number][0];
 
 const githubTabs=[['readme','仓库镜像'],['github','GitHub 提交'],['branches','分支'],['manual','登记记录']] as const;
 type RepositoryTab=(typeof githubTabs)[number][0];
@@ -147,7 +151,8 @@ export function GitCommitTable({commits,withdraw,canWithdraw,mirror}:{commits:Ro
 export function RepositoriesPage({me}:{me:Identity}){
   const [query,setQuery]=useState(''),[search,setSearch]=useState(''),[member,setMember]=useState(''),[cursor,setCursor]=useState(0);
   const [catalog,setCatalog]=useState<Row|null>(null),[record,setRecord]=useState(false);
-  const route=useRoute(),selected=new URLSearchParams(route.split('?')[1]).get('repository');
+  const route=useRoute(),routeSp=new URLSearchParams(route.split('?')[1]),selected=routeSp.get('repository');
+  const hub:HubKind=routeSp.get('hub')==='dockerhub'&&!selected?'dockerhub':'github';
   const [tab,setTab]=useState<RepositoryTab>('readme');
   const [removing,setRemoving]=useState<Row|null>(null);
   useEffect(()=>setTab('readme'),[route]);
@@ -184,7 +189,14 @@ export function RepositoriesPage({me}:{me:Identity}){
     catch{/* 浏览器拒绝剪贴板时保持按钮原样 */}
   }
   const reset=()=>{setCursor(0);if(selected)go('/repositories');};
+  const switchHub=(next:HubKind)=>{
+    go(next==='dockerhub'?'/repositories?hub=dockerhub':'/repositories');
+  };
   return <>
+    {!selected&&<div className="repo-hub-tabs-bar" data-testid="repositories-hub-tabs">
+      <ReadingTabs label="仓库类型" tabs={hubTabs} value={hub} onChange={switchHub}/>
+    </div>}
+    {hub==='dockerhub'&&!selected?<DockerHubBoard me={me}/>:<>
     {!selected&&<ReadingHeader description="GitHub 仓库、提交与任务"
       controls={<form className="filters" onSubmit={e=>{e.preventDefault();reset();setSearch(query.trim());}}>
       <label className="search"><Icon name="search"/><input aria-label="仓库关键词" placeholder="搜索仓库、任务或员工" value={query} onChange={e=>setQuery(e.target.value)} maxLength={160}/></label>
@@ -211,8 +223,8 @@ export function RepositoriesPage({me}:{me:Identity}){
       <ErrorMessage error={detail.error}/>{detail.isPending?<Loading/>:tab==='manual'?<GitCommitTable commits={detail.data?.history||[]} mirror={active}/>:
         tab==='readme'?<RepositoryReadme row={active} route={route} onEntry={setEntryKind}/>:active&&<GithubDetails repository={active} github={active.github} tab={tab}/>}
     </section>:
-    <Panel title="GitHub 仓库"><ErrorMessage error={board.error||directory.error}/>
-      {board.isPending?<Loading/>:board.data?.repositories.length?<div className="table-scroll"><table className="table">
+    <Panel><ErrorMessage error={board.error||directory.error}/>
+      {board.isPending?<Loading/>:board.data?.repositories.length?<div className="table-scroll repository-list"><table className="table" aria-label="GitHub 仓库">
         <thead><tr><th>仓库</th><th>最近 GitHub 提交</th><th>登记人和任务</th><th>操作</th></tr></thead>
         <tbody>{board.data.repositories.map((r:Row)=><tr key={r.repository}>
           <td><Link to={repositoryMirrorUrl(r)}><strong>{r.label}</strong></Link><small className="sub">{[r.general?'部门全员':r.project_name,r.label!==r.repository?r.repository:null].filter(Boolean).join(' · ')}</small>{r.notes&&<small className="sub">{r.notes}</small>}</td>
@@ -248,5 +260,6 @@ export function RepositoriesPage({me}:{me:Identity}){
         允许{catalog.general?'部门全员':'项目成员'}浏览和下载私有仓库镜像中的文件</label>}
     </ActionForm>}
     {record&&<CommitForm repository={selected||undefined} close={()=>setRecord(false)}/>}
+    </>}
   </>;
 }

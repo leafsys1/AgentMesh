@@ -5,6 +5,7 @@ import { ActionForm, Badge, Empty, ErrorMessage, Field, Icon, Link, Loading, Mem
 import { CommitForm, GitCommitTable } from './repositories';
 import {ReadingPager} from './reading-workspace';
 import {Preview} from './artifact-preview';
+import {MarkdownDocument} from './markdown-document';
 import workPolicy from '../../../packages/contracts/work-policy.json';
 
 const standardUses='选定产物、阶段进展与交接归档、日报、Wiki 草稿和工作记忆';
@@ -356,10 +357,10 @@ export function TaskPage({me,id}:{me:Identity;id:string}){
     <ErrorMessage error={error}/>
     <section className="reading-scroll task-detail-content" key={tab} tabIndex={0} role="tabpanel" aria-label="任务详情内容">
     {tab==='overview'&&<div className="two-panels">
-      <Panel title="工作目标"><p className="body-text">{task.goal}</p>{task.constraints?.length>0&&<ul>{task.constraints.map((item:string)=><li key={item}>{item}</li>)}</ul>}
+      <Panel title="工作目标"><div className="tuning-md task-cp-md"><MarkdownDocument source={String(task.goal || '')}/></div>{task.constraints?.length>0&&<ul>{task.constraints.map((item:string)=><li key={item}>{item}</li>)}</ul>}
         <h3>验收项</h3><ul className="checklist">{task.acceptance.map((x:Row)=><li key={x.id}><Icon name="check"/>{x.description}</li>)}</ul>
         {data.submissions?.length>0&&<div className="section-separator"><h3>提交记录</h3>{data.submissions.map((s:Row)=><div className="summary" key={s.id}>
-          <Badge value={s.decision||(activeSubmission?.id===s.id?'in_review':'review_withdrawn')}/><strong>任务版本 {s.task_version}</strong><p>{s.snapshot.summary}</p>{s.note&&<p className="muted">审核意见 · {s.note}</p>}
+          <Badge value={s.decision||(activeSubmission?.id===s.id?'in_review':'review_withdrawn')}/><strong>任务版本 {s.task_version}</strong><div className="tuning-md"><MarkdownDocument source={String(s.snapshot.summary || '')}/></div>{s.note&&<p className="muted">审核意见 · {s.note}</p>}
           {s.snapshot.artifact_versions?.map((a:Row)=><p key={a.id}><a href={'/api/v1/artifact-versions/'+a.id+'/download'}>{a.filename} · v{a.version}</a></p>)}
         </div>)}</div>}
       </Panel>
@@ -377,7 +378,7 @@ export function TaskPage({me,id}:{me:Identity;id:string}){
     </div>}
     {tab==='progress'&&<Panel title="阶段检查点">
       {data.checkpoints.length?data.checkpoints.map((r:Row)=><article className="timeline" key={r.id}><small>{chineseDate(r.created_at,true)} · {r.member_name} · {r.source.toUpperCase()} · 第 {r.epoch} 次</small>
-        <h3>{r.body.stage} <Badge value={r.body.reported_state}/></h3><p className="body-text">{r.body.summary}</p>
+        <h3>{r.body.stage} <Badge value={r.body.reported_state}/></h3><div className="tuning-md task-cp-md" data-testid="task-checkpoint-md"><MarkdownDocument source={String(r.body.summary || '')}/></div>
         {r.body.turn&&<p className="muted">{r.body.turn.mode==='goal'?'Goal':'对话'}第 {r.body.turn.number} 轮 · {chineseDate(r.body.turn.occurred_at,true)} · {r.body.turn.task_point}</p>}
         <ContinuationDetails value={r.body}/>
         {r.body.blockers?.length>0&&<p className="muted">阻塞 · {r.body.blockers.join('；')}</p>}{r.body.next_actions?.length>0&&<p className="muted">下一步 · {r.body.next_actions.join('；')}</p>}
@@ -402,11 +403,11 @@ export function TaskPage({me,id}:{me:Identity;id:string}){
     {tab==='collaboration'&&<div className="two-panels">
       <Panel title="留言与问题" aside={flags.write&&<div className="row-actions"><button className="button small" onClick={()=>show('comment')}>留言</button><button className="button small" onClick={()=>show('question')}>提出问题</button></div>}>
         {data.questions.length?data.questions.map((q:Row)=><article className="summary" key={q.id}><small>{q.author_name} · {chineseDate(q.created_at)}</small>
-          <p className="body-text">{q.body}</p>{q.answer?<p className="muted">答复 · {q.answer}</p>:q.kind==='question'&&flags.write&&<button className="button small" onClick={()=>show('answer',q)}>回答</button>}</article>):<Empty title="暂无留言或问题"/>}
+          <div className="tuning-md"><MarkdownDocument source={String(q.body || '')}/></div>{q.answer?<div className="tuning-md muted"><div className="wb-qa-role-tag"><b>答复：</b></div><MarkdownDocument source={String(q.answer)}/></div>:q.kind==='question'&&flags.write&&<button className="button small" onClick={()=>show('answer',q)}>回答</button>}</article>):<Empty title="暂无留言或问题"/>}
       </Panel>
       <Panel title="任务交接" aside={editable&&ownerRun&&binding&&!pendingHandoff&&<button className="button small" onClick={()=>show('handoff')}>发起交接</button>}>
         {data.handoffs.length?data.handoffs.map((r:Row)=><article className="summary" key={r.id}><span>{r.from_member} 到 {r.to_member}</span> <Badge value={r.state}/>
-          {r.capsule&&<><p className="body-text">{r.capsule.summary}</p><ContinuationDetails value={r.capsule}/></>}
+          {r.capsule&&<><div className="tuning-md"><MarkdownDocument source={String(r.capsule.summary || '')}/></div><ContinuationDetails value={r.capsule}/></>}
           {r.state==='pending'&&r.to_member===member&&<div className="row-actions">
             <button className="button small primary" disabled={updating} onClick={()=>void update('/handoffs/'+r.id+'/accept',{binding_id:binding?.id,expected_version:task.version})}>接手</button>
             <button className="button small" onClick={()=>void update('/handoffs/'+r.id+'/reject',{expected_version:task.version})}>拒绝</button>

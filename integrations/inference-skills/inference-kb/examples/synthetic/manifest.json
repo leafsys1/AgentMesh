@@ -1,0 +1,16 @@
+{
+  "evidence": [
+    {
+      "name": "timing",
+      "kind": "component",
+      "run_id": "synthetic-kv-queue",
+      "path": "inference-kb/examples/synthetic/timing.json",
+      "fields": [
+        "ttft_ms",
+        "queue_ms",
+        "admitted_to_first_token_ms"
+      ],
+      "sha256": "45b92379820c89b1628e67ee4286a2c258382d1d8d81a0266dc7425b832079df"
+    }
+  ]
+}

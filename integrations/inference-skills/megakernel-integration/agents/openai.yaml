@@ -1,0 +1,4 @@
+interface:
+  display_name: "Mega Kernel 框架集成取证与交接"
+  short_description: "从真实框架请求追到单卡端口、原生基线和首读，再生成可复跑的算子任务书"
+  default_prompt: "用 $megakernel-integration 从指定框架任务的已有源码与记录开始，完成数据取证、切点核对、shape 推导和任务书送审。"

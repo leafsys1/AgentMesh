@@ -1,0 +1,247 @@
+{
+  "schema": 1,
+  "execution_api": 2,
+  "request_id": "example-pd-expression-001",
+  "scope_digest": "REPLACE_WITH_INIT_SCOPE_DIGEST",
+  "parent_experiment": null,
+  "question": "Does the selected real backend carry the same logical request through prefill, KV/state transfer and decode?",
+  "reason": "PD expression example only. Verify backend, model capacity, transfer setup and current authorization before any run.",
+  "config": {
+    "framework": "sglang",
+    "mode": "pd",
+    "served_model_name": "target-functional",
+    "service_groups": [
+      {
+        "id": "prefill",
+        "role": "prefill",
+        "rendezvous": "192.0.2.10:29590",
+        "params": {
+          "attention_backend": "ascend",
+          "chunked_prefill_size": 1024,
+          "context_length": 2048,
+          "cuda_graph_backend_decode": "disabled",
+          "cuda_graph_backend_prefill": "disabled",
+          "device": "npu",
+          "dist_timeout": 600,
+          "dtype": "bfloat16",
+          "host": "0.0.0.0",
+          "max_running_requests": 4,
+          "mem_fraction_static": 0.85,
+          "model_impl": "sglang",
+          "page_size": 128,
+          "port": 31890,
+          "quantization": "modelslim",
+          "served_model_name": "target-functional",
+          "tp_size": 16,
+          "disaggregation_transfer_backend": "ascend",
+          "disaggregation_bootstrap_port": 8998
+        },
+        "env": {},
+        "participants": [
+          {
+            "id": "prefill-rank-0",
+            "channel": "sg-a",
+            "node": "node-a",
+            "container": "service-container",
+            "rank": 0,
+            "devices": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "model_path": "/models/target",
+            "params": {},
+            "env": {},
+            "url": "http://192.0.2.10:31890"
+          },
+          {
+            "id": "prefill-rank-1",
+            "channel": "sg-b",
+            "node": "node-b",
+            "container": "service-container",
+            "rank": 1,
+            "devices": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "model_path": "/models/target",
+            "params": {},
+            "env": {}
+          }
+        ]
+      },
+      {
+        "id": "decode",
+        "role": "decode",
+        "rendezvous": "192.0.2.10:29591",
+        "params": {
+          "attention_backend": "ascend",
+          "chunked_prefill_size": 1024,
+          "context_length": 2048,
+          "cuda_graph_backend_decode": "disabled",
+          "cuda_graph_backend_prefill": "disabled",
+          "device": "npu",
+          "dist_timeout": 600,
+          "dtype": "bfloat16",
+          "host": "0.0.0.0",
+          "max_running_requests": 4,
+          "mem_fraction_static": 0.85,
+          "model_impl": "sglang",
+          "page_size": 128,
+          "port": 31900,
+          "quantization": "modelslim",
+          "served_model_name": "target-functional",
+          "tp_size": 16,
+          "disaggregation_transfer_backend": "ascend",
+          "disaggregation_bootstrap_port": 8999
+        },
+        "env": {},
+        "participants": [
+          {
+            "id": "decode-rank-0",
+            "channel": "sg-a",
+            "node": "node-a",
+            "container": "service-container",
+            "rank": 0,
+            "devices": [
+              8,
+              9,
+              10,
+              11,
+              12,
+              13,
+              14,
+              15
+            ],
+            "model_path": "/models/target",
+            "params": {},
+            "env": {},
+            "url": "http://192.0.2.10:31900"
+          },
+          {
+            "id": "decode-rank-1",
+            "channel": "sg-b",
+            "node": "node-b",
+            "container": "service-container",
+            "rank": 1,
+            "devices": [
+              8,
+              9,
+              10,
+              11,
+              12,
+              13,
+              14,
+              15
+            ],
+            "model_path": "/models/target",
+            "params": {},
+            "env": {}
+          }
+        ]
+      }
+    ],
+    "auxiliaries": [],
+    "client_entry": {
+      "participant_id": "pd-router",
+      "url": "http://192.0.2.10:31910"
+    },
+    "measurement": {
+      "id": "ais-client",
+      "channel": "ais-a",
+      "node": "node-a",
+      "container": "benchmark-container",
+      "devices": [],
+      "params": {},
+      "env": {}
+    },
+    "router": {
+      "id": "pd-router",
+      "channel": "sg-a",
+      "node": "node-a",
+      "container": "service-container",
+      "url": "http://192.0.2.10:31910",
+      "devices": [],
+      "params": {
+        "host": "0.0.0.0",
+        "port": 31910
+      },
+      "env": {}
+    }
+  },
+  "protocol": {
+    "kind": "diagnostic",
+    "arrival": "closed_loop",
+    "concurrency": 2,
+    "timeout_seconds": 180,
+    "cache": "Unknown; this functional run is noncomparable.",
+    "tokenizer_ref": "Target checkpoint tokenizer; verify identity in producer facts.",
+    "output": {
+      "min_output_tokens": 1,
+      "exact_output_tokens": null,
+      "allowed_finish_reasons": [
+        "stop",
+        "length"
+      ],
+      "response_model": "target-functional",
+      "quality_check_required": true
+    },
+    "warmup_requests": [
+      {
+        "id": "quality-arithmetic",
+        "prompt": "Compute 2 + 3. Give the numeric answer in your final response.",
+        "max_tokens": 256
+      },
+      {
+        "id": "quality-word",
+        "prompt": "Reply with the English word blue in your final response.",
+        "max_tokens": 256
+      }
+    ],
+    "quality_reference": [
+      {
+        "request_id": "quality-arithmetic",
+        "expected_final": "5 or equivalent explicit arithmetic answer"
+      },
+      {
+        "request_id": "quality-word",
+        "expected_final": "blue"
+      }
+    ],
+    "requests": [
+      {
+        "id": "functional-0",
+        "prompt": "Give one short greeting.",
+        "max_tokens": 32
+      },
+      {
+        "id": "functional-1",
+        "prompt": "Name one color.",
+        "max_tokens": 32
+      },
+      {
+        "id": "functional-2",
+        "prompt": "State one brief fact about water.",
+        "max_tokens": 32
+      }
+    ],
+    "profile": {
+      "enabled": false
+    }
+  },
+  "limits": {
+    "wall_seconds": 1800,
+    "readiness_seconds": 1200
+  }
+}

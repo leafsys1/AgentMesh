@@ -72,7 +72,14 @@ const document = {
   title: text(160), format, content: z.string().min(1).max(65536), source_refs: refs,
   document_id: optionalId, expected_version: version.optional(),
 };
-const acceptResult = z.object({ criterion_id: id, result: z.enum(['pass','fail','pending']), note: text(2000,0).default(''), evidence_refs: refs }).strict();
+const acceptResult = z.object({
+  criterion_id: id,
+  result: z.enum(['pass','fail','pending','waived']),
+  note: text(2000,0).default(''),
+  evidence_refs: refs,
+  waiver_by: account.optional(),
+  waiver_reason: text(400).optional(),
+}).strict();
 const sha256 = z.string().regex(/^[a-f0-9]{64}$/);
 export const MAX_UPLOAD_BYTES = Number(process.env.HUB_MAX_UPLOAD_BYTES || 50 * 1024 * 1024);
 const file = {
@@ -303,11 +310,11 @@ export const tools = {
       tags:z.array(text(32)).max(20).default([]),sharing_intent:z.literal('user_confirmed') }),
   },
   resource_list: {
-    desc:'查计算资源台账、卡位预约和可见任务的观察记录。用户按节点或名称预约时先查目录，自行使用工具返回的 ID。',
+    desc:'查计算资源台账、有效及待开始的预约和可见任务的观察记录。已结束的预约可在网页「预约记录」中查看。用户按节点或名称预约时先查目录，自行使用工具返回的 ID。',
     read:true,schema:object({}),
   },
   reservation_manage: {
-    desc:'按员工明确要求登记或释放计算卡预约。多个成员或任务可以在相同时段共享同一节点和卡号，各自登记和上报。reserve 填任务、资源、卡号、含时区的起止时间。release 填 reservation_id 和核对实际已释放的 evidence。缺字段时用一次交互补齐，预约台账与机器上的作业分别核对。',
+    desc:'按员工明确要求登记或提前结束计算卡预约。预约到期自动结束，无需调用 release，不会停止机器上的作业。多个成员或任务可以在相同时段共享同一节点和卡号，各自登记和上报。reserve 填任务、资源、卡号、含时区的起止时间。仅提前结束时使用 release，填 reservation_id 和核对依据 evidence。缺字段时用一次交互补齐，预约台账与机器上的作业分别核对。',
     schema:object({...req,action:z.enum(['reserve','release']),task_id:optionalId,resource_id:optionalId,reservation_id:optionalId,
       cards:optional(z.array(text(24)).min(1).max(64)),start_at:optional(time),end_at:optional(time),evidence:optional(text(2000))})
       .superRefine((value,ctx)=>requireFields(value.action==='reserve'?['task_id','resource_id','cards','start_at','end_at']:['reservation_id','evidence'],value,ctx)),
@@ -324,6 +331,159 @@ export const tools = {
       native_session_ref:optional(text(120)),reconciled:optional(z.boolean()),
       capsule:optional(object({ ...continuation,summary:text(4000),next_actions:lines().default([]),evidence_refs:refs,open_questions:lines().default([]) })),
     }).superRefine((value,ctx)=>requireFields(value.action==='propose'?['task_id','binding_id','to_member','reconciled','capsule']:['handoff_id'],value,ctx)),
+  },
+  tuning_status: {
+    desc: '查询调优工作流状态、主控与各分支进展、16-Die 租约池及 Token 柔性守护状态。传 workflow_id 查单个工作流详情，省略则列出当前可见的调优工作流。',
+    read: true,
+    schema: object({ workflow_id: optionalId }),
+  },
+  tuning_decide: {
+    desc: '对调优工作流执行结构化控制动作（dispatch_branch 派活给子任务、force_pause、resume、mark_design_ready、quarantine_branch、reconcile_branch、cancel_trial、partial_accept、change_objective、waive_accept、submit_delivery、delivery_review、guardrail_ack）。',
+    schema: object({
+      ...req,
+      workflow_id: id,
+      action: z.enum(['dispatch_branch','sync_compute_env','force_pause','resume','mark_design_ready','quarantine_branch','reconcile_branch','cancel_trial','partial_accept','change_objective','waive_accept','submit_delivery','delivery_review','guardrail_ack']),
+      branch_key: optional(text(32)),
+      prompt: optional(text(32000)),
+      run_label: optional(text(140)),
+      reason: optional(text(400)),
+      note: optional(text(1000)),
+      evidence: optional(text(400)),
+      confirmed_clean: optional(z.boolean()),
+      decision: optional(z.enum(['continue','pause','accepted','changes_requested','rejected'])),
+      criteria: optional(z.array(text(200)).max(20)),
+      objective: optional(z.record(z.string(), z.unknown())),
+      summary: optional(text(1000)),
+    }),
+  },
+  tuning_ask: {
+    desc: '发起跨项目/跨分支协作提问或资源代取求助（kind 支持 question / resource_fetch / network_blocked / conflict_arbitration）并立即唤醒目标分支（通常为 lead 主控），服务端自动做全图 DFS 环路检测拦截死锁。子任务遇到私有 GitHub 仓、Docker 拉取、SSH 凭据或网络受限时，必须用 kind="resource_fetch" 请求主控代取中转。',
+    schema: object({
+      ...req,
+      workflow_id: id,
+      from_branch: text(32),
+      to_branch: text(32),
+      question: text(4000),
+      kind: z.enum(['question', 'resource_fetch', 'network_blocked', 'conflict_arbitration']).default('question'),
+      resource_hint: optional(text(400)),
+    }),
+  },
+  tuning_answer: {
+    desc: '回复跨分支提问或代取资源求助（可附带 artifact_refs 共享产物/文档路径）并自动唤醒等待方分支继续推进。',
+    schema: object({
+      ...req,
+      workflow_id: id,
+      wait_id: id,
+      answer: text(8000),
+      artifact_refs: optional(z.array(text(260)).max(10)),
+    }),
+  },
+  tuning_dispatch_branch: {
+    desc: '【主控派活专用】向指定已就绪的子任务分支（支持 DSH / Codex / AGY 及同事委派接手的外部/托管 CodexWeb）下发具体执行指令，自动携带当前目标版本与分支代次。当工作流存在子任务时，主控必须通过此工具派发实机探测、代码实现、压测与取证任务，严禁主控自己抢活。',
+    schema: object({
+      ...req,
+      workflow_id: id,
+      branch_key: text(32),
+      prompt: text(32000),
+      run_label: optional(text(140)),
+    }),
+  },
+  tuning_split_branch: {
+    desc: '【主控自主分裂并行子任务】在父子任务开启允许分裂且未超过 max_splits 上限时，由主控拆分为多个正交无重叠的并行子任务，服务端强制校验范围去重、独立目录隔离与明确终止条件，并在「主负责人 + 所有已接受备选委派人」之间自动均分负载并下发首轮指令。',
+    schema: object({
+      ...req,
+      workflow_id: id,
+      parent_branch_key: text(32),
+      shards: z.array(object({
+        title: text(120),
+        scope_contract: text(1000),
+        termination_criteria: text(600),
+        prompt: text(32000),
+        preferred_servers: optional(z.array(text(120)).max(16)),
+        harness: optional(z.enum(['dsh', 'codex', 'agy'])),
+        assignee_member_id: optional(text(80)),
+      })).min(1).max(8),
+    }),
+  },
+  tuning_terminate_branch: {
+    desc: '【主控终止/剪枝子任务】当某子任务或分裂分支达成终止条件、已被其他分支从根因解决（冗余）、连续无收益或需中止时，安全中止其会话并在确认停机后释放算力卡位，避免继续浪费 Token。',
+    schema: object({
+      ...req,
+      workflow_id: id,
+      branch_key: text(32),
+      outcome: z.enum(['converged', 'pruned_redundant', 'pruned_no_progress', 'aborted']).default('converged'),
+      reason: text(600),
+    }),
+  },
+  tuning_sync_compute_env: {
+    desc: '【受保护算力凭据同步（零明文泄露）】将当前工作流所选候选算力池在 AgentMesh 资源池中的 SSH/堡垒机连接配置安全下发到分支工作目录 `.am-compute/`（生成免交互脱敏脚本 `am-ssh.mjs` 与 `.gitignore`，仅返回非敏感主机清单，绝不返回明文密码）。支持按分支或全分支按需刷新。',
+    schema: object({
+      ...req,
+      workflow_id: id,
+      branch_key: optional(text(32)),
+      force: optional(z.boolean()),
+    }),
+  },
+  tuning_report_milestone: {
+    desc: '上报主控或子任务阶段进展、实测指标与 Token 消耗（支持完整 Markdown，推荐按 7 段规范格式汇报）；自动推进目标差距判定、达标后收敛快速探索分支，并同步写入原生团队任务阶段检查点（团队任务 > 进展）。',
+    schema: object({
+      ...req,
+      workflow_id: id,
+      branch_key: text(32),
+      run_label: optional(text(160)),
+      summary: text(8000),
+      tokens_delta: z.number().int().min(0).max(50_000_000).default(0),
+      has_progress: z.boolean().default(true),
+      metric: optional(z.record(z.string(), z.unknown())),
+      config: optional(z.record(z.string(), z.unknown())),
+      evidence_ref: optional(text(800)),
+      expected_objective_version: optional(z.number().int().positive()),
+      expected_branch_epoch: optional(z.number().int().positive()),
+      session_id: optional(text(80)),
+      session_url: optional(text(300)),
+    }),
+  },
+  tuning_closeout_update: {
+    desc: 'A2A 自动回填交付收尾进度（复现包镜像/源码/脚本/SHA256、独立复现证据、1–2 轮稳态复测草稿），免除人工手工填表。',
+    schema: object({
+      ...req,
+      workflow_id: id,
+      expected_objective_version: z.number().int().positive(),
+      expected_candidate_id: optional(text(80)),
+      expected_closeout_revision: optional(z.number().int().min(0)),
+      owner_branch_key: optional(text(32)),
+      repro_package: optional(z.record(z.string(), z.unknown())),
+      independent_repro: optional(z.record(z.string(), z.unknown())),
+      stability_check: optional(z.record(z.string(), z.unknown())),
+      summary: optional(text(4000)),
+    }),
+  },
+  tuning_closeout_complete: {
+    desc: 'A2A 自动提交最终交付收尾成果（复现包完整性 + 独立复现 + 1–2 轮稳态复测），系统自动触发独立监管 Agent 开展 A2A 对抗验收核查，核验通过后供人工最终一键审阅验收。',
+    schema: object({
+      ...req,
+      workflow_id: id,
+      expected_objective_version: z.number().int().positive(),
+      expected_candidate_id: optional(text(80)),
+      expected_closeout_revision: optional(z.number().int().min(0)),
+      owner_branch_key: optional(text(32)),
+      repro_package: z.record(z.string(), z.unknown()),
+      independent_repro: z.record(z.string(), z.unknown()),
+      stability_check: z.record(z.string(), z.unknown()),
+      summary: optional(text(4000)),
+      auto_submit_delivery: optional(z.boolean()),
+    }),
+  },
+  tuning_oversight_respond: {
+    desc: '主控对独立监管提出的问题/纠偏警告/改进建议进行裁决回执与闭环（decision 支持 accept 采纳闭环、dismiss 附理由驳回、forward_to_branch 批准转发指定子分支整改）。非阻断警告/建议可直接闭环；阻断级（blocker）回应后自动触发独立监管复核。',
+    schema: object({
+      ...req,
+      workflow_id: id,
+      finding_id: text(64),
+      decision: z.enum(['accept', 'dismiss', 'forward_to_branch']).default('accept'),
+      response: text(1200),
+      target_branch_key: optional(text(32)),
+    }),
   },
 };
 

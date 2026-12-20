@@ -1,0 +1,74 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<title>07 运维操作规程</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>body{font:1rem/1.65 sans-serif;max-width:74rem;margin:auto;padding:2rem}table{border-collapse:collapse;width:100%;margin-bottom:1.5rem}td,th{border:1px solid #888;padding:.4rem;text-align:left;vertical-align:top;overflow-wrap:anywhere}th{background:#eee}h2{margin-top:2rem}@media print{thead{display:table-header-group}h2{break-after:avoid}}</style>
+</head><body><main>
+<h1>07 运维操作规程</h1>
+<p>【首页导语可选。怎样完成一项可重复的维护作业？用本项目的结论、动作或适用条件直接回答。标题或首页摘要已答清时删去此提示。】</p>
+<p>表 0-2 文档基本信息</p>
+<table><thead>
+<tr><th>字段</th><th>填写内容</th></tr>
+</thead><tbody>
+<tr><td>文档名称与编号</td><td>【填写：对象、任务和用途；项目内唯一编号】</td></tr>
+<tr><td>版本与状态</td><td>【填写：版本、编制/复核日期、草稿/已复核/已发布】</td></tr>
+<tr><td>项目、作者与审核</td><td>【填写：项目名称、编写人、技术复核人；尚未复核则写明】</td></tr>
+<tr><td>适用对象</td><td>【填写：设备款型、模型、框架、软件版本、部署形态】</td></tr>
+<tr><td>读者与准备知识</td><td>【填写：谁使用、需要哪些权限或基础知识】</td></tr>
+<tr><td>目的与交付结果</td><td>【填写：完成后读者应理解什么、完成什么或得到什么结果】</td></tr>
+<tr><td>关联资料</td><td>【填写：上游需求、设计、部署、测试、案例及版本；正文同时写名称】</td></tr>
+<tr><td>数据与访问范围</td><td>【填写：公开/内部/客户受限；脱敏方式、原始资料访问位置】</td></tr>
+</tbody></table>
+<p>表 0-3 修订记录</p>
+<table><thead>
+<tr><th>版本与日期</th><th>修改章节</th><th>变更原因及具体内容</th><th>编写/复核</th></tr>
+</thead><tbody>
+<tr><td>【填写】</td><td>【填写】</td><td>【填写：哪些参数、步骤、判据或结论改变】</td><td>【填写】</td></tr>
+</tbody></table>
+<h2>1 概述</h2>
+<p>规程用于重复执行一项维护作业。固定目录：1 概述；2 前提条件与准备；3 操作步骤；4 结果检查；5 异常处理与恢复；6 作业记录。所有章节必填；停机、备份、切流、回退等按作业影响填写，不适用时写明原因。</p>
+<p>表 07-1 作业信息</p>
+<table><thead>
+<tr><th>字段</th><th>填写内容</th></tr>
+</thead><tbody>
+<tr><td>编号、名称与版本</td><td>【填写：规程编号、作业名称、版本】</td></tr>
+<tr><td>触发条件与目标</td><td>【填写：何时使用，完成后应是什么状态】</td></tr>
+<tr><td>适用对象与影响</td><td>【填写：设备、服务、进程、配置及业务影响】</td></tr>
+<tr><td>执行位置与角色</td><td>【填写：主机/容器、账号权限、执行与观察人员】</td></tr>
+<tr><td>时间和停止条件</td><td>【填写：窗口、预计时间、必须停止的异常】</td></tr>
+</tbody></table>
+<h2>2 前提条件与准备</h2>
+<p>表 07-2 作业前检查</p>
+<table><thead>
+<tr><th>检查项目</th><th>检查方法</th><th>合格条件</th><th>不满足时处理</th></tr>
+</thead><tbody>
+<tr><td>业务与承接能力</td><td>【填写：业务量、剩余节点验证】</td><td>【填写：容量及健康条件】</td><td>【填写：暂停或调整窗口】</td></tr>
+<tr><td>配置与备份</td><td>【填写：文件、容器、版本、校验值】</td><td>【填写：可恢复且不覆盖首次备份】</td><td>【填写：补齐备份】</td></tr>
+<tr><td>访问及协同</td><td>【填写：权限、其他操作者、直连入口】</td><td>【填写：执行路径唯一、并发变更已协调】</td><td>【填写：先消除冲突】</td></tr>
+</tbody></table>
+<h2>3 操作步骤</h2>
+<p>每一步按“目的—执行位置—操作—预期结果—异常处理”书写。命令单独列出，明确应替换的变量。破坏性动作前设置状态检查；恢复作业时先核实现状，再选择继续位置，不重复执行已经完成的删除或切换。</p>
+<p>表 07-3 步骤记录格式</p>
+<table><thead>
+<tr><th>步骤</th><th>操作与执行位置</th><th>预期结果</th><th>异常时动作</th></tr>
+</thead><tbody>
+<tr><td>1</td><td>【填写：备份及状态记录】</td><td>【填写：备份可读、版本一致】</td><td>【填写：停止后续步骤】</td></tr>
+<tr><td>2</td><td>【填写：摘流/停机/修改动作】</td><td>【填写：精确状态和观测方法】</td><td>【填写：保持或恢复的状态】</td></tr>
+<tr><td>3</td><td>【填写：验证与恢复业务】</td><td>【填写：真实业务完成及监控正常】</td><td>【填写：恢复入口】</td></tr>
+</tbody></table>
+<h2>4 结果检查</h2>
+<p>以服务实际可用为完成条件。检查进程、接口、真实业务、资源及相关告警；涉及摘流时同时确认新请求停止进入和既有请求结束。若存在旧 worker、长连接或异步任务，应分别说明检查方法。</p>
+<h2>5 异常处理与恢复</h2>
+<p>表 07-4 异常恢复</p>
+<table><thead>
+<tr><th>异常阶段/现象</th><th>立即动作</th><th>恢复方法</th><th>恢复成功条件</th></tr>
+</thead><tbody>
+<tr><td>【填写】</td><td>【填写：保留现场及限制影响】</td><td>【填写：配置、版本、命令或准确引用】</td><td>【填写：验证步骤和判据】</td></tr>
+</tbody></table>
+<h2>6 作业记录</h2>
+<p>表 07-5 作业完成记录</p>
+<table><thead>
+<tr><th>运行编号与起止时间</th><th>关键操作和实际状态</th><th>偏差/异常</th><th>结果、材料及交接人</th></tr>
+</thead><tbody>
+<tr><td>【填写：含时区】</td><td>【填写：切流、停止、启动、回接时间】</td><td>【填写；无则注明】</td><td>【填写：日志、配置及未完成事项】</td></tr>
+</tbody></table>
+</main></body></html>

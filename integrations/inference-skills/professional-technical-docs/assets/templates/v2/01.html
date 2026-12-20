@@ -1,0 +1,86 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<title>01 原理与架构说明</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>body{font:1rem/1.65 sans-serif;max-width:74rem;margin:auto;padding:2rem}table{border-collapse:collapse;width:100%;margin-bottom:1.5rem}td,th{border:1px solid #888;padding:.4rem;text-align:left;vertical-align:top;overflow-wrap:anywhere}th{background:#eee}h2{margin-top:2rem}@media print{thead{display:table-header-group}h2{break-after:avoid}}</style>
+</head><body><main>
+<h1>01 原理与架构说明</h1>
+<p>【首页导语可选。系统如何工作，组件为何这样组织？用本项目的结论、动作或适用条件直接回答。标题或首页摘要已答清时删去此提示。】</p>
+<p>表 0-2 文档基本信息</p>
+<table><thead>
+<tr><th>字段</th><th>填写内容</th></tr>
+</thead><tbody>
+<tr><td>文档名称与编号</td><td>【填写：对象、任务和用途；项目内唯一编号】</td></tr>
+<tr><td>版本与状态</td><td>【填写：版本、编制/复核日期、草稿/已复核/已发布】</td></tr>
+<tr><td>项目、作者与审核</td><td>【填写：项目名称、编写人、技术复核人；尚未复核则写明】</td></tr>
+<tr><td>适用对象</td><td>【填写：设备款型、模型、框架、软件版本、部署形态】</td></tr>
+<tr><td>读者与准备知识</td><td>【填写：谁使用、需要哪些权限或基础知识】</td></tr>
+<tr><td>目的与交付结果</td><td>【填写：完成后读者应理解什么、完成什么或得到什么结果】</td></tr>
+<tr><td>关联资料</td><td>【填写：上游需求、设计、部署、测试、案例及版本；正文同时写名称】</td></tr>
+<tr><td>数据与访问范围</td><td>【填写：公开/内部/客户受限；脱敏方式、原始资料访问位置】</td></tr>
+</tbody></table>
+<p>表 0-3 修订记录</p>
+<table><thead>
+<tr><th>版本与日期</th><th>修改章节</th><th>变更原因及具体内容</th><th>编写/复核</th></tr>
+</thead><tbody>
+<tr><td>【填写】</td><td>【填写】</td><td>【填写：哪些参数、步骤、判据或结论改变】</td><td>【填写】</td></tr>
+</tbody></table>
+<p>本模板用于解释系统怎样工作、为何采用当前设计，以及在什么条件下成立。章节和表格为必填；未采用的组件或机制写明原因。图用于表达连接关系，正文说明处理过程，表格记录可查询的信息。</p>
+<p>固定目录：1 概述；2 应用场景与设计目标；3 系统组成与部署；4 工作原理；5 关键设计与参数；6 异常处理与适用限制；7 验证与参考资料。</p>
+<h2>1 概述</h2>
+<p>表 01-1 文档信息</p>
+<table><thead>
+<tr><th>字段</th><th>填写内容</th></tr>
+</thead><tbody>
+<tr><td>名称、编号、版本</td><td>【填写：文档名称、唯一编号、版本和日期】</td></tr>
+<tr><td>读者与目的</td><td>【填写：面向谁，阅读后应能解释或判断什么】</td></tr>
+<tr><td>适用范围</td><td>【填写：设备、模型、软件版本、部署形态；不包括哪些内容】</td></tr>
+<tr><td>编写与复核</td><td>【填写：作者、复核人、状态及修改记录位置】</td></tr>
+</tbody></table>
+<h2>2 应用场景与设计目标</h2>
+<p>先说明业务如何使用系统，以及现状中的具体问题，再填写设计目标。</p>
+<p>表 01-2 场景与目标</p>
+<table><thead>
+<tr><th>场景</th><th>输入与请求特征</th><th>设计目标</th><th>验证方法</th></tr>
+</thead><tbody>
+<tr><td>【填写】</td><td>【填写：长度、并发、到达方式等】</td><td>【填写：功能、时延、容量或可靠性要求】</td><td>【填写：对应测试及通过标准】</td></tr>
+</tbody></table>
+<h2>3 系统组成与部署</h2>
+<p>给出物理部署图和逻辑连接关系；模型进程、设备、节点和网络平面应能相互对应。需要区分管理流量、业务流量、集合通信和 KV 传输时分别标注。</p>
+<p>[插入流程图-根据输出文件类型选择markdown渲染/html渲染]</p>
+<p>表 01-3 组件及职责</p>
+<table><thead>
+<tr><th>组件</th><th>实例与部署位置</th><th>职责</th><th>输入输出与依赖</th></tr>
+</thead><tbody>
+<tr><td>【填写】</td><td>【填写：节点、容器、进程、设备或端口】</td><td>【填写：负责什么】</td><td>【填写：调用对象、数据、协议及版本】</td></tr>
+</tbody></table>
+<h2>4 工作原理</h2>
+<p>用连续段落解释一次典型请求的完整过程：输入如何处理，关键计算和通信在哪里发生，状态存在哪里，何时释放。说明串行、并行、等待和失败之间的关系；首次出现的术语给出中文含义。</p>
+<p>表 01-4 请求处理过程</p>
+<table><thead>
+<tr><th>阶段</th><th>执行组件</th><th>输入与动作</th><th>输出或状态变化</th><th>异常去向</th></tr>
+</thead><tbody>
+<tr><td>【填写】</td><td>【填写】</td><td>【填写】</td><td>【填写】</td><td>【填写：转入哪个检查或处理步骤】</td></tr>
+</tbody></table>
+<h2>5 关键设计与参数</h2>
+<p>表 01-5 设计说明</p>
+<table><thead>
+<tr><th>设计项</th><th>采用方式</th><th>原理与选择原因</th><th>代价及适用条件</th></tr>
+</thead><tbody>
+<tr><td>【填写：并行、缓存、调度、通信等】</td><td>【填写：具体值或机制】</td><td>【填写：如何影响处理过程】</td><td>【填写：资源开销和限制】</td></tr>
+</tbody></table>
+<h2>6 异常处理与适用限制</h2>
+<p>表 01-6 异常与限制</p>
+<table><thead>
+<tr><th>情况</th><th>对业务的影响</th><th>处理方式</th><th>已验证范围</th></tr>
+</thead><tbody>
+<tr><td>【填写：节点、进程、网络、容量或版本变化】</td><td>【填写】</td><td>【填写：重试、恢复、降级或停止条件】</td><td>【填写：测试记录或尚未验证】</td></tr>
+</tbody></table>
+<h2>7 验证与参考资料</h2>
+<p>表 01-7 结论与依据</p>
+<table><thead>
+<tr><th>设计结论</th><th>对应测试或分析</th><th>结果位置</th><th>仍需确认的事项</th></tr>
+</thead><tbody>
+<tr><td>【填写】</td><td>【填写：名称及编号】</td><td>【填写：可定位的报告、图表或日志】</td><td>【填写；无则写无】</td></tr>
+</tbody></table>
+<p>参考资料应注明标题、版本、相关章节和链接。原理引用、设计推导和本项目验证结果分别说明来源；不能用产品支持列表代替具体部署组合的验收。</p>
+</main></body></html>

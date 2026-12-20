@@ -1,0 +1,73 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<title>06 测试报告</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>body{font:1rem/1.65 sans-serif;max-width:74rem;margin:auto;padding:2rem}table{border-collapse:collapse;width:100%;margin-bottom:1.5rem}td,th{border:1px solid #888;padding:.4rem;text-align:left;vertical-align:top;overflow-wrap:anywhere}th{background:#eee}h2{margin-top:2rem}@media print{thead{display:table-header-group}h2{break-after:avoid}}</style>
+</head><body><main>
+<h1>06 测试报告</h1>
+<p>【首页导语可选。实际测了什么，结果支持什么判断？用本项目的结论、动作或适用条件直接回答。标题或首页摘要已答清时删去此提示。】</p>
+<p>表 0-2 文档基本信息</p>
+<table><thead>
+<tr><th>字段</th><th>填写内容</th></tr>
+</thead><tbody>
+<tr><td>文档名称与编号</td><td>【填写：对象、任务和用途；项目内唯一编号】</td></tr>
+<tr><td>版本与状态</td><td>【填写：版本、编制/复核日期、草稿/已复核/已发布】</td></tr>
+<tr><td>项目、作者与审核</td><td>【填写：项目名称、编写人、技术复核人；尚未复核则写明】</td></tr>
+<tr><td>适用对象</td><td>【填写：设备款型、模型、框架、软件版本、部署形态】</td></tr>
+<tr><td>读者与准备知识</td><td>【填写：谁使用、需要哪些权限或基础知识】</td></tr>
+<tr><td>目的与交付结果</td><td>【填写：完成后读者应理解什么、完成什么或得到什么结果】</td></tr>
+<tr><td>关联资料</td><td>【填写：上游需求、设计、部署、测试、案例及版本；正文同时写名称】</td></tr>
+<tr><td>数据与访问范围</td><td>【填写：公开/内部/客户受限；脱敏方式、原始资料访问位置】</td></tr>
+</tbody></table>
+<p>表 0-3 修订记录</p>
+<table><thead>
+<tr><th>版本与日期</th><th>修改章节</th><th>变更原因及具体内容</th><th>编写/复核</th></tr>
+</thead><tbody>
+<tr><td>【填写】</td><td>【填写】</td><td>【填写：哪些参数、步骤、判据或结论改变】</td><td>【填写】</td></tr>
+</tbody></table>
+<h2>1 概述</h2>
+<p>报告说明测试对象在规定条件下的实际表现，并回答是否满足测试规程。固定目录：1 概述；2 执行环境与偏差；3 执行结果；4 性能与质量分析；5 缺陷及未完成事项；6 结论与材料索引。各章必填，未涉及的性能或质量项目应说明原因。</p>
+<p>表 06-1 报告信息</p>
+<table><thead>
+<tr><th>字段</th><th>填写内容</th></tr>
+</thead><tbody>
+<tr><td>编号、版本与日期</td><td>【填写：文档编号、版本、测试起止时间和时区】</td></tr>
+<tr><td>对象与依据</td><td>【填写：测试对象；规程编号/版本；用例范围】</td></tr>
+<tr><td>环境及执行人员</td><td>【填写：环境快照、运行配置；执行和复核人员】</td></tr>
+<tr><td>结论摘要</td><td>【填写：通过情况、主要问题、允许范围和保留条件】</td></tr>
+</tbody></table>
+<h2>2 执行环境与偏差</h2>
+<p>记录实际环境与规程的差异。发生设备、版本、参数、数据、负载或统计方法变化时，说明原因、影响及哪些结果仍可比较。报告应能找到实际命令和配置，不能只引用计划环境。</p>
+<p>表 06-2 执行偏差</p>
+<table><thead>
+<tr><th>计划要求</th><th>实际情况</th><th>影响及处理</th><th>关联运行/记录</th></tr>
+</thead><tbody>
+<tr><td>【填写】</td><td>【填写；无偏差也应注明】</td><td>【填写：可比较、需重测或限制范围】</td><td>【填写：实际材料】</td></tr>
+</tbody></table>
+<h2>3 执行结果</h2>
+<p>表 06-3 用例结果</p>
+<table><thead>
+<tr><th>用例及运行编号</th><th>预期判据</th><th>实际结果</th><th>状态</th><th>证据/缺陷</th></tr>
+</thead><tbody>
+<tr><td>【填写】</td><td>【填写：引用准确条款】</td><td>【填写：观察值和现象】</td><td>【通过/失败/阻塞/未执行/不适用】</td><td>【填写：可访问位置】</td></tr>
+</tbody></table>
+<p>分别统计计划总数、适用数、已执行数和通过数。未执行项保留在适用范围，不适用项注明原因。重复测试次数与用例数量分别统计；分母不得混用。</p>
+<h2>4 性能与质量分析</h2>
+<p>先列各次运行，再按规程汇总。说明基线是否可比，列出改善和退化；百分比变化写明公式，比例变化区分百分比与百分点。</p>
+<p>表 06-4 对比结果</p>
+<table><thead>
+<tr><th>指标/单位/统计值</th><th>基线</th><th>本次</th><th>变化</th><th>判定及数据位置</th></tr>
+</thead><tbody>
+<tr><td>【填写】</td><td>【填写】</td><td>【填写】</td><td>【填写：绝对值及相对变化】</td><td>【填写：规程判据和原始数据】</td></tr>
+</tbody></table>
+<p>功能正确、质量评分和稳定性单独说明，不能用吞吐或接口返回成功代替。真实缺测值写“未采集”，不填零。</p>
+<h2>5 缺陷及未完成事项</h2>
+<p>表 06-5 缺陷与复测</p>
+<table><thead>
+<tr><th>问题/用例</th><th>首次表现与影响</th><th>修改内容及版本</th><th>复测结果/运行</th><th>后续要求</th></tr>
+</thead><tbody>
+<tr><td>【填写】</td><td>【填写】</td><td>【填写；未改则说明】</td><td>【填写；未复测则注明】</td><td>【填写：负责人、完成条件】</td></tr>
+</tbody></table>
+<p>未执行项目另列原因、当前无法证明的能力以及补测安排。不得将两小时轻载通过写成长时间满载稳定。</p>
+<h2>6 结论与材料索引</h2>
+<p>按规程回答每个测试目标。结论说明支持的配置和场景、未满足项、使用限制及下次复核条件。附原始结果、配置、日志和缺陷材料的文件名、版本或校验信息；复核人确认的是报告内容，不自动等同于生产发布授权。</p>
+</main></body></html>

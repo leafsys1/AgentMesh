@@ -1,0 +1,4 @@
+interface:
+  display_name: "Agent 主导推理调优"
+  short_description: "由 Agent 为 SGLang 或 vLLM-Ascend 选择实验并复验端到端收益"
+  default_prompt: "使用 $agent-led-inference-tuner，沿用用户的基线、目标负载和验收或寻优要求，自主选择实验，根据实际输出和端到端结果决定下一步。"

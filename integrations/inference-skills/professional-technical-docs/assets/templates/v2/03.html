@@ -1,0 +1,100 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<title>03 部署与升级手册</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>body{font:1rem/1.65 sans-serif;max-width:74rem;margin:auto;padding:2rem}table{border-collapse:collapse;width:100%;margin-bottom:1.5rem}td,th{border:1px solid #888;padding:.4rem;text-align:left;vertical-align:top;overflow-wrap:anywhere}th{background:#eee}h2{margin-top:2rem}@media print{thead{display:table-header-group}h2{break-after:avoid}}</style>
+</head><body><main>
+<h1>03 部署与升级手册</h1>
+<p>【首页导语可选。在指定环境中如何安装、升级、检查和恢复？用本项目的结论、动作或适用条件直接回答。标题或首页摘要已答清时删去此提示。】</p>
+<p>表 0-2 文档基本信息</p>
+<table><thead>
+<tr><th>字段</th><th>填写内容</th></tr>
+</thead><tbody>
+<tr><td>文档名称与编号</td><td>【填写：对象、任务和用途；项目内唯一编号】</td></tr>
+<tr><td>版本与状态</td><td>【填写：版本、编制/复核日期、草稿/已复核/已发布】</td></tr>
+<tr><td>项目、作者与审核</td><td>【填写：项目名称、编写人、技术复核人；尚未复核则写明】</td></tr>
+<tr><td>适用对象</td><td>【填写：设备款型、模型、框架、软件版本、部署形态】</td></tr>
+<tr><td>读者与准备知识</td><td>【填写：谁使用、需要哪些权限或基础知识】</td></tr>
+<tr><td>目的与交付结果</td><td>【填写：完成后读者应理解什么、完成什么或得到什么结果】</td></tr>
+<tr><td>关联资料</td><td>【填写：上游需求、设计、部署、测试、案例及版本；正文同时写名称】</td></tr>
+<tr><td>数据与访问范围</td><td>【填写：公开/内部/客户受限；脱敏方式、原始资料访问位置】</td></tr>
+</tbody></table>
+<p>表 0-3 修订记录</p>
+<table><thead>
+<tr><th>版本与日期</th><th>修改章节</th><th>变更原因及具体内容</th><th>编写/复核</th></tr>
+</thead><tbody>
+<tr><td>【填写】</td><td>【填写】</td><td>【填写：哪些参数、步骤、判据或结论改变】</td><td>【填写】</td></tr>
+</tbody></table>
+<p>本模板适用于首次部署、同版本配置发布和软件版本升级。三种场景分别说明执行路径。步骤、检查、异常处理和恢复为必填；升级路径、数据迁移和降级限制在软件升级时必填。</p>
+<p>固定目录：1 概述；2 部署方案与流程；3 版本配套与升级路径；4 准备软件和数据；5 前提检查与备份；6 操作步骤；7 结果检查；8 异常处理；9 回退与恢复；10 交付记录。</p>
+<h2>1 概述</h2>
+<p>表 03-1 作业信息</p>
+<table><thead>
+<tr><th>字段</th><th>填写内容</th></tr>
+</thead><tbody>
+<tr><td>名称、编号、版本</td><td>【填写】</td></tr>
+<tr><td>场景与范围</td><td>【填写：首次部署/配置发布/软件升级；节点、服务和模型】</td></tr>
+<tr><td>作业条件</td><td>【填写：执行角色、时间窗口、业务影响及可停止条件】</td></tr>
+</tbody></table>
+<h2>2 部署方案与流程</h2>
+<p>表 03-2 部署流程</p>
+<table><thead>
+<tr><th>顺序</th><th>执行对象</th><th>操作内容</th><th>进入下一步的条件</th></tr>
+</thead><tbody>
+<tr><td>【填写】</td><td>【填写：管理节点、计算节点或网关】</td><td>【填写：对应章节】</td><td>【填写：明确检查结果】</td></tr>
+</tbody></table>
+<h2>3 版本配套与升级路径</h2>
+<p>按CPU架构、OS/内核、Docker、固件、驱动、框架、模型等组件逐行填写。</p>
+<p>表 03-3 配套及升级矩阵</p>
+<table><thead>
+<tr><th>组件</th><th>当前版本或配置</th><th>目标版本或配置</th><th>配套依据与升级路径</th><th>停机、迁移及回退限制</th></tr>
+</thead><tbody>
+<tr><td>【组件名称】</td><td>【填写】</td><td>【填写】</td><td>【填写：直接升级/中间版本/重装】</td><td>【填写：数据格式、接口或降级约束】</td></tr>
+</tbody></table>
+<p>软件升级必须说明旧程序能否读取新数据、旧配置能否复用、缓存或编译产物是否需要重建。存在不可逆操作时，单独写清备份和恢复方法。配置发布须说明是否热加载及哪些进程需要重启。</p>
+<h2>4 准备软件和数据</h2>
+<p>表 03-4 物料清单</p>
+<table><thead>
+<tr><th>物料</th><th>版本或唯一标识</th><th>来源与校验</th><th>保存或安装位置</th></tr>
+</thead><tbody>
+<tr><td>【填写：软件包、镜像、权重、配置、脚本等】</td><td>【填写：版本、revision、digest或commit】</td><td>【填写：来源、签名或校验依据】</td><td>【填写：节点和绝对路径】</td></tr>
+</tbody></table>
+<h2>5 前提检查与备份</h2>
+<p>逐项检查设备与配套、可用主存和共享内存、模型磁盘、连通、端口、权限及业务状态。</p>
+<p>表 03-5 操作前检查</p>
+<table><thead>
+<tr><th>检查项</th><th>检查方法</th><th>通过标准</th><th>实际结果与备份位置</th></tr>
+</thead><tbody>
+<tr><td>【检查项】</td><td>【填写：命令或界面】</td><td>【填写：实际配置所需容量和状态】</td><td>【填写；未检查不得填通过】</td></tr>
+</tbody></table>
+<p>备份应包括有效配置、启动命令、运行环境、必要数据和恢复材料。首次备份不得被后续重试覆盖。</p>
+<h2>6 操作步骤</h2>
+<p>每个步骤使用以下固定结构，按节点和动作连续编号。</p>
+<p>步骤1：【填写动作名称】</p>
+<p>执行位置：【填写节点、宿主机/容器、账号权限、工作目录】。</p>
+<p>操作：【填写完整命令或配置；解释必须替换的变量】。</p>
+<p>预期结果：【填写具体字段、文件、状态或返回值】。</p>
+<p>异常处理：【填写停止位置、保留内容和恢复步骤】。</p>
+<h2>7 结果检查</h2>
+<p>表 03-6 部署后检查</p>
+<table><thead>
+<tr><th>检查项</th><th>操作方法</th><th>通过标准</th><th>结果记录</th></tr>
+</thead><tbody>
+<tr><td>【填写：版本、配置生效、设备、接口、业务、性能与质量】</td><td>【填写】</td><td>【填写：关联测试编号】</td><td>【填写：结果与附件】</td></tr>
+</tbody></table>
+<h2>8 异常处理</h2>
+<p>表 03-7 异常处理表</p>
+<table><thead>
+<tr><th>现象</th><th>检查位置</th><th>处理动作</th><th>恢复或继续条件</th></tr>
+</thead><tbody>
+<tr><td>【填写】</td><td>【填写：日志、进程或配置】</td><td>【填写】</td><td>【填写】</td></tr>
+</tbody></table>
+<h2>9 回退与恢复</h2>
+<p>写清触发条件、可回退的最后阶段、恢复对象、执行顺序和完整命令。恢复后重新验证版本、配置、数据和业务；恢复配置成功不等于业务已恢复。</p>
+<h2>10 交付记录</h2>
+<p>表 03-8 作业结果</p>
+<table><thead>
+<tr><th>最终配置与状态</th><th>已完成检查</th><th>未完成事项</th><th>记录位置与交接人</th></tr>
+</thead><tbody>
+<tr><td>【填写】</td><td>【填写】</td><td>【填写；无则写无】</td><td>【填写：命令、日志、结果和备份】</td></tr>
+</tbody></table>
+</main></body></html>

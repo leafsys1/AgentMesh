@@ -1,0 +1,4 @@
+interface:
+  display_name: "技术文档审查"
+  short_description: "按 V2.0 固定大纲和字段核对三种格式的技术文档，并审查证据与入库条件"
+  default_prompt: "使用 $technical-docs-review 从原始请求和材料核对模板选择、可读性及支持结论的证据。"

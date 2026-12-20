@@ -494,10 +494,13 @@ function CredentialPolicyDialog({close}:{close:()=>void}){
   </ActionForm>;
 }
 
-function reservationStatus(row:Row){
+function reservationOpen(row:Row,now:number){
+  return !row.released_at&&Date.parse(row.end_at)>now;
+}
+
+function reservationStatus(row:Row,now:number){
   if(row.released_at)return '已释放';
-  const now=Date.now();
-  if(new Date(row.end_at).getTime()<=now)return '已到期 · 待核对释放';
+  if(!reservationOpen(row,now))return '已到期自动结束';
   return new Date(row.start_at).getTime()>now?'待开始':'预约有效';
 }
 
@@ -643,8 +646,24 @@ export function ResourcesPage({me}:{me:Identity}){
   const history=useData<{reservations:Row[];next_cursor:string|null}>(
     '/reservations'+(pages.length?'?before='+pages.at(-1):''),view==='reservations',15000);
   const nextReservationPage=history.data?.next_cursor;
+  const now=Date.now();
+  // 在最近的起止时刻重绘，页面无需等到下一轮轮询。
+  const [tick,redraw]=useState(0);
+  const rows:Row[]=view==='reservations'?history.data?.reservations??[]:data.data?.reservations??[];
+  let nextChange=Infinity;
+  for(const row of rows){
+    if(!reservationOpen(row,now))continue;
+    const start=Date.parse(row.start_at);
+    nextChange=Math.min(nextChange,start>now?start:Date.parse(row.end_at));
+  }
+  useEffect(()=>{
+    if(!Number.isFinite(nextChange))return;
+    const timer=window.setTimeout(()=>redraw(n=>n+1),Math.min(2147483647,Math.max(0,nextChange-Date.now())));
+    return ()=>window.clearTimeout(timer);
+  },[nextChange,tick]);
   const bookings=new Map<string,Row[]>();
   for(const row of data.data?.reservations||[]){
+    if(!reservationOpen(row,now))continue;
     const existing=bookings.get(row.resource_id);
     if(existing)existing.push(row);else bookings.set(row.resource_id,[row]);
   }
@@ -674,7 +693,7 @@ export function ResourcesPage({me}:{me:Identity}){
         {r.notes&&<p>{r.notes}</p>}
         <CardStateStrip resource={r}/>
         {bookings.get(r.id)?.map(booking=><div className="resource-reservation" key={booking.id}>
-          <strong>{booking.member_name}</strong> · 卡 {booking.cards.join('、')} · {reservationStatus(booking)}
+          <strong>{booking.member_name}</strong> · 卡 {booking.cards.join('、')} · {reservationStatus(booking,now)}
           <small className="sub">有效期 {reservationWindow(booking)}</small>
         </div>)}
         <div className="row-actions">
@@ -688,12 +707,12 @@ export function ResourcesPage({me}:{me:Identity}){
         {history.isPending?<Loading/>:history.data?.reservations.length?<div className="table-scroll"><table className="table">
           <thead><tr><th>资源与卡号</th><th>预约人</th><th>有效期</th><th>状态</th><th>任务与操作</th></tr></thead>
           <tbody>{history.data.reservations.map(r=><tr key={r.id}><td><strong>{r.resource_label}</strong><small className="sub">卡 {r.cards.join('、')}</small></td>
-            <td>{r.member_name}</td><td>{reservationWindow(r)}</td><td>{reservationStatus(r)}
+            <td>{r.member_name}</td><td>{reservationWindow(r)}</td><td>{reservationStatus(r,now)}
               {r.released_at&&<small className="sub">{chineseDate(r.released_at,true)}</small>}</td>
             <td><div className="row-actions">
               {r.task_id&&<Link to={'/tasks/'+r.task_id}>关联任务</Link>}
-              {r.task_id&&!r.released_at&&r.member_id===me.member.id&&me.member.role!=='viewer'&&
-                <button className="button small" onClick={()=>setModal({kind:'release',row:r})}>确认释放</button>}
+              {r.task_id&&reservationOpen(r,now)&&r.member_id===me.member.id&&me.member.role!=='viewer'&&
+                <button className="button small" onClick={()=>setModal({kind:'release',row:r})}>提前结束</button>}
             </div></td></tr>)}</tbody></table></div>:!history.error&&<Empty title="暂无预约记录"/>}
         <ReadingPager previous={pages.length?()=>setPages(pages.slice(0,-1)):undefined}
           next={nextReservationPage?()=>setPages([...pages,nextReservationPage]):undefined}/>
@@ -725,10 +744,10 @@ export function ResourcesPage({me}:{me:Identity}){
       start_at:new Date(val(v,'start_at')).toISOString(),end_at:new Date(val(v,'end_at')).toISOString()},'POST',key)}>
       <Field label="卡号（逗号分隔）" hint="同一时段，多位成员可以为各自的任务预约相同卡号。"><input name="cards" defaultValue={modal.row?.cards.join(',')} required/></Field>
       <Field label="关联任务"><select name="task_id" required><option value="">选择任务</option>{tasks.data?.items.map(t=><option key={t.id} value={t.id}>{t.title}</option>)}</select></Field>
-      <Field label="开始时间"><input name="start_at" type="datetime-local" required/></Field><Field label="结束时间"><input name="end_at" type="datetime-local" required/></Field>
+      <Field label="开始时间"><input name="start_at" type="datetime-local" required/></Field><Field label="结束时间" hint="预约到期自动结束，无需手动释放。"><input name="end_at" type="datetime-local" required/></Field>
     </ActionForm>}
-    {modal?.kind==='release'&&<ActionForm title="核对并释放预约" close={()=>setModal(null)} action={(v,key)=>write('/reservations/'+modal.row?.id+'/release',{evidence:val(v,'evidence')},'POST',key)}>
-      <Field label="人工核对的实际状态与证据"><textarea name="evidence" rows={4} required/></Field></ActionForm>}
+    {modal?.kind==='release'&&<ActionForm title="提前结束预约" close={()=>setModal(null)} action={(v,key)=>write('/reservations/'+modal.row?.id+'/release',{evidence:val(v,'evidence')},'POST',key)}>
+      <Field label="提前结束的依据" hint="预约到期会自动结束。提前结束预约不会停止机器上的作业。"><textarea name="evidence" rows={4} required/></Field></ActionForm>}
   </>;
 }
 
@@ -941,6 +960,11 @@ export function NotificationsPage(){
             {item.payload.repository} {item.payload.kind==='pull'?'PR':'Issue'} #{item.payload.number} 有新评论</strong></Link>
           <p className="muted">{item.payload.author}：{(item.payload.excerpt||'').slice(0,160)}</p>
           <small className="sub">{chineseDate(item.created_at)} · {pretty(item.mail_state)}</small>
+        </div>:item.kind?.startsWith('tuning_')&&item.payload?.url?<div>
+          <Badge value={item.kind}/>
+          <Link to={String(item.payload.url)}><strong>{item.title}</strong></Link>
+          {item.payload.message&&<p className="muted" style={{margin:'4px 0 2px'}}>{String(item.payload.message)}</p>}
+          <small className="sub">{chineseDate(item.created_at,true)} · <Link to={String(item.payload.url)} data-testid={`notice-cta-${item.kind}`}>前往调优工作台处理 →</Link></small>
         </div>:<div><Badge value={item.kind}/><Link to={'/tasks/'+item.task_id}><strong>{item.title}</strong></Link>
           <small className="sub">{chineseDate(item.created_at)} · {pretty(item.mail_state)}</small></div>}
         {!item.read_at&&<button className="button small" onClick={()=>void mark(item.id)}>标为已读</button>}

@@ -166,9 +166,9 @@ textarea{resize:vertical;width:100%}
 .form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
 .checkline,.checks label{display:flex;align-items:flex-start;gap:7px;margin:10px 0;font-size:.9rem}.checkline input,.checks input{margin-top:5px;accent-color:var(--accent)}
 @media(max-width:1100px){:root{--sidebar:152px}.two-panels{grid-template-columns:minmax(0,1fr)}.board{grid-auto-columns:minmax(170px,1fr)}}
-@media(max-width:700px){.app-layout{display:block}.sidebar{position:fixed;inset:0 auto 0 0;width:196px;z-index:30;transform:translateX(-100%)}.sidebar.open{transform:none}
+@media(max-width:700px){html,body{overflow-x:clip}.app-layout{display:block;width:100%;max-width:100vw;overflow-x:clip}.sidebar{position:fixed;inset:0 auto 0 0;width:196px;z-index:30;transform:translateX(-100%)}.sidebar.open{transform:none}
 .drawer-overlay{display:block;position:fixed;inset:0;z-index:25;border:0;background:#1f17426e}.mobile-trigger{display:inline-flex}
-.topbar{padding:0 12px;height:55px;justify-content:flex-start}.top-path{font-size:.78rem}.top-tools{margin-left:auto}.top-tools>a:first-child{display:none}
-.main{padding:20px 8px 48px}.page-head{align-items:flex-start;flex-direction:column;margin-bottom:16px}.metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
-.panel{padding:13px}.form-grid{grid-template-columns:1fr}.table td,.table th{padding:8px 6px}}
+.topbar{padding:0 10px;height:55px;justify-content:flex-start;max-width:100vw;box-sizing:border-box;gap:8px}.top-path{font-size:.78rem;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.top-tools{margin-left:auto;flex-shrink:0}.top-tools>a:first-child{display:none}
+.main{padding:14px 8px 48px;width:100%;max-width:100vw;min-width:0;box-sizing:border-box;overflow-x:clip}.page-head{align-items:flex-start;flex-direction:column;margin-bottom:14px;min-width:0;max-width:100%}.metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.panel{padding:11px;min-width:0;max-width:100%;box-sizing:border-box}.form-grid{grid-template-columns:1fr}.table td,.table th{padding:8px 6px}}
 @media(prefers-reduced-motion:reduce){.spinner{animation:none}}
