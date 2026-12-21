@@ -192,11 +192,12 @@ export function RepositoriesPage({me}:{me:Identity}){
   const switchHub=(next:HubKind)=>{
     go(next==='dockerhub'?'/repositories?hub=dockerhub':'/repositories');
   };
+  const hubTabsEl = <ReadingTabs label="仓库类型" tabs={hubTabs} value={hub} onChange={switchHub}/>;
   return <>
-    {!selected&&<div className="repo-hub-tabs-bar" data-testid="repositories-hub-tabs">
-      <ReadingTabs label="仓库类型" tabs={hubTabs} value={hub} onChange={switchHub}/>
+    {!selected && hub !== 'dockerhub' && <div className="repo-hub-tabs-bar" data-testid="repositories-hub-tabs">
+      {hubTabsEl}
     </div>}
-    {hub==='dockerhub'&&!selected?<DockerHubBoard me={me}/>:<>
+    {hub==='dockerhub'&&!selected?<DockerHubBoard me={me} tabsSlot={hubTabsEl}/>:<>
     {!selected&&<ReadingHeader description="GitHub 仓库、提交与任务"
       controls={<form className="filters" onSubmit={e=>{e.preventDefault();reset();setSearch(query.trim());}}>
       <label className="search"><Icon name="search"/><input aria-label="仓库关键词" placeholder="搜索仓库、任务或员工" value={query} onChange={e=>setQuery(e.target.value)} maxLength={160}/></label>

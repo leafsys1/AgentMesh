@@ -1,9 +1,10 @@
 187395d4b065bb86d19a81a8cf1d765c92e0f0198e4df69dc68145618abff854  ./.gitignore
 11ec4b6b0c1e0ec701fd88c8b135d1556a4c5c51ca6c273049e7c4021dc10430  ./Dockerfile
-bd492c802bc3256b44744709fcbced43eb71202bc626309c2d6c173e20eb8e30  ./README.md
+79b7b956ae50506006376bc52d960e0aa6f980a766bb9545a907e00d6b369608  ./README.md
 87ed84a43bc5ee6aecd0fdada33de78bf210c3021b75609a4a42c089ff3973ea  ./THIRD_PARTY_NOTICES.md
+0828c389eee209f1acbe46e15ba1674fd6efe7ded3640e244ea7f975fb687ac9  ./apps/api/agent-gateway-server.js
 fc3974214ab1fc210954eaba7fb526f0c760c87d8facb4668b3298e2600835f6  ./apps/api/agent-gateway.js
-bbe207a5c48dd6a3220b94d2db3ffe91c14f1f599246687f633c688d52b1db79  ./apps/api/index.js
+1037a2ca1435d079dd86859540e5ad61cc3d12659fd307800a3c5f2b1940a660  ./apps/api/index.js
 ea77f4348a45ec80bea7f62dacebc0639cfb30c81517936b5b5d5238ab657a09  ./apps/web/index.html
 8db44f2757955c8108d6259b818f2c17e199bfe21a83ecbb53d6c2efd9141c8a  ./apps/web/public/assets/agentmesh-mark.png
 207565d17144bf9d97f5c1078630bd3240f1d0f849fe6f868eaf33ea5f02adbb  ./apps/web/src/SkillLogicGraph.tsx
@@ -13,7 +14,7 @@ cf71ed84d52be3baba31c40677b3904016ef9ea5af3137c1b6ef7cfed5fb2dac  ./apps/web/src
 029f15f52c588ee858d1d665094cf3ca3a6e648bc85c2f967491ed5b7a8885fd  ./apps/web/src/assets.d.ts
 fa0f11f4aa0f69b3394f1c25b61942a80ab7c2197eda0fd514a756271aa82438  ./apps/web/src/core.tsx
 7885e75271753d0082c702cea17ccc474e48709da740bd4425046a9497cd7dc6  ./apps/web/src/daily-status.tsx
-53233d2bdbd1a823b8b06eb76e5e50ea7acfea687e3c5ce281f22b8753c6864a  ./apps/web/src/dockerhub.tsx
+5dce0eb51ce5b0ad89d94145b8b6d9832b8a61c7878d0d8d764f04a8ae86d581  ./apps/web/src/dockerhub.tsx
 a423e9c10d994140d117372f5a127af3295fe2c4b69940a49536a50c10688b8b  ./apps/web/src/help.css
 4c5fbf18dcb22d555708a96afd23d9a8346be7d317fc2a16908f15128e035215  ./apps/web/src/help.tsx
 f8f705b66f07e1585a3d68ec89764b6c76241def678efdd3f81c44eeb7057057  ./apps/web/src/icons.tsx
@@ -34,7 +35,7 @@ fcb0612841309046aa6b20b06a645a466fb717b5266af54eb2e47d4a4354e952  ./apps/web/src
 3b727b763aa5275b8284fab265348693d720765224afe1ae5f29f8b6e9b34218  ./apps/web/src/reading-workspace.css
 55430ad2599feadd9801052e114ec948bcdebc35e01c2d5494f18954c57d9023  ./apps/web/src/reading-workspace.tsx
 d9665fc77f3b58cdd2bf0d8156e96d16a81b3ca3011bad071cdd8cf4052b836b  ./apps/web/src/reports-page.tsx
-38fa5ac265378171a2e12b653a8254ff98593000bdbe387bbbd9cda848e3ec0d  ./apps/web/src/repositories.tsx
+1f9d70dedbc307b8ad87e45ea62d5e80cd4408522940893f3c0a94bfabf69219  ./apps/web/src/repositories.tsx
 1ba44f97f8cf0af92c27cdd5e567874f4435542e9e712c78c8b55fef69ac3b14  ./apps/web/src/repository-mirror.tsx
 1507b0734e205e1bfd06b16ab95f5ce61aa94bacf95aa31c8dacaeb66f199ba5  ./apps/web/src/resource-login.ts
 74b85f16182aa9951098c053e6284cb9b558930b4b11b38a9fd378049e72529a  ./apps/web/src/results-page.css
@@ -46,8 +47,8 @@ dfe5cb181a477fc89f8ebccb93b3b674e0aea9119eb90844325085a2d1a5d73c  ./apps/web/src
 213d1faf3d7f3846bb7e1ce3ff594e31911a23abf8f13452b33abf378bf8e2fe  ./apps/web/src/tuning-collab.tsx
 f6cde1bd5e9fe4acce5f4242966a3566564787eeadf26f704e14cbc3961ee6e7  ./apps/web/src/tuning-subtask.tsx
 464ecb669781f788d51f1ab929f4c742550cd359dacb2c8e707ae18ca8dabefd  ./apps/web/src/tuning-templates.tsx
-6bf9ae6b7921ba2cda8524481f1e8618f3edfe1d94c8583b1797ca602d21f699  ./apps/web/src/tuning.css
-5cd86a819e592da8268022e0cc2708caf9e33b201ab86c257ca6ae4195ec1dfb  ./apps/web/src/tuning.tsx
+b29a98cc90b6f8a7d4f0e98ed03e531b84c3718d3b41d85b912425d1746f4e3a  ./apps/web/src/tuning.css
+8d3503d91f9c711e569c50cc3a31463d9f09007d011ab041f21e129b09a54a82  ./apps/web/src/tuning.tsx
 bfd2a0160948d6a0366b116c548ef26117c4e5a8cf6f6294db1fbdcb59c72b81  ./apps/web/tsconfig.json
 28fcc1f7fc050158e888262922a27c87d1102f638a29080360d512aa44a644b8  ./apps/web/vite.config.js
 f8c4218794fd47df33501be2ed13263227708c5c30a7799d0e07ae63aeaad3f2  ./apps/worker/index.js
@@ -72,11 +73,11 @@ d8acfe37b0c928f605b399f1339496fbb3d4b253a458a0a7026bb58662db53b0  ./deploy/syste
 153f9cb90ecab2d8ad1538dfdbd06397acdc4beba7da15c04b973467db00a8c4  ./deploy/systemd/team-agent-hub-postgres.service.in
 271a4b9d9db95121b4d4aea886c9039578021fc515e959ffea152ee43369306d  ./deploy/systemd/team-agent-hub-worker.service.in
 8db44f2757955c8108d6259b818f2c17e199bfe21a83ecbb53d6c2efd9141c8a  ./dist/web/assets/agentmesh-mark.png
-4dc909a221c669a76b9ee0bb17fb715aa38e9a6818baa05937c8306f30a16282  ./dist/web/assets/help-C6R2Vkia.js
+2fc7a710a0226ad9b02b6af723d3d3b7e04c82547c5ed7ce888d75df553cda2d  ./dist/web/assets/help-CDbkbJFY.js
 934e21df47632b06c259ce6f09abe92815d73a8940abc7b7d0e82a3a9872f442  ./dist/web/assets/help-DRtGW6Uv.css
-d656e99390b532019100121901d3658475cfe749d40b038b05a0cf9ed6f490e5  ./dist/web/assets/index-CuUVuLq_.css
-d8ff73a650f821c80f9d9ea6a96fd526dd99ad9c7f72142e544d929d7b41a290  ./dist/web/assets/index-DNAby3V6.js
-47b01f804bf97bab1164c3d51c136a28d7e5f45a6416c1c3e01e1a23e262953d  ./dist/web/index.html
+9e037a70ef8328a477cfd02b256eab5a1c33463145fbdb306441017d82262c90  ./dist/web/assets/index-Bm19mmaV.js
+57ccb7dedc67bc3ddc3f43e71896a60e6306274de5331731be434b872b65613b  ./dist/web/assets/index-DBOWPVk5.css
+c6c7c70298bc4e6b56df4dffc341be49764b9feaa362e9925ba68d986f3bb586  ./dist/web/index.html
 eab0618e8cbc0347afcbeaedad154699c6544cf63b6448afb190088c1d46aa06  ./dist/web/team-hub-session-resume.tar.gz
 bbaf4b9ee392ea6c3dca0fc8e1d7e0c4c5e50cf6ae91baa9a1dc7a765b62a2e6  ./docs/contracts/mcp-tools.json
 d13d70b030c828864dc0b7ac51f6d0f573638c6a08edbaf3160c9fb7f46146a2  ./docs/help/guide.md
@@ -324,8 +325,8 @@ a323312e87dc216ec747d2c310e5491ae7461d49d5525ee19f91b4071443a711  ./integrations
 e9066a93ef319fe288d08d32aff999b8492939f276410302819a44176fa6f4dd  ./integrations/session-resume/memory.mjs
 33c05b87318f959380dba1a756be7a5b9aa838b907d0c0e90272168c25d6048c  ./integrations/session-resume/resume.mjs
 a1d10d8a655882af242888ad202558d9fa76136d711a2fb3c95679509d5bf786  ./integrations/session-resume/verify.mjs
-b0c83b865c09e96c945cc450e378783ff6cf5a8f971334fd7958dba3e49d7051  ./package-lock.json
-d5f952fde9033ba6c72c205efa4a6b429208ce137c08806514cb3a2076aa5a17  ./package.json
+20409ba408be518a3cb68f9ca28e09f4ff5793290d87f4f1dd0824a4566fe8ac  ./package-lock.json
+04dc36298369ffde5830ddeb1df229cc28cc14db659e034535d6eab486d0d2c0  ./package.json
 9ce9d0be3a899f46213109b3f3fdea4cd40f5ab07e1bf4368736618688edd04c  ./packages/auth/bootstrap.js
 96c9711bfd0834113604977f43f95fa4fb586879ef9e592372b88d31f45616a3  ./packages/auth/index.js
 ac4c28c674e4dce0b33db97cfbe9ed6b3afef88ea106745a678636d1b9035bdd  ./packages/contracts/account-limits.json
@@ -377,6 +378,7 @@ b22611532bc5fad54cb985d5c2aedb6fdecd7cdd6299da91b3609671228b5ae2  ./packages/dat
 1c72a2c472049b05b2c08757738bf84aa2539ae0c4e5638fdb28fd4694ee45fe  ./packages/database/migrations/037.sql
 9f1716db77eebc46b990d9caf4ff55cc054c241f167bee6c96267d4cca829070  ./packages/database/migrations/038.sql
 564f07a57d3df40a3b26b4990f4facf7c06ff580aaaade38c352cb785574d0ea  ./packages/database/migrations/039.sql
+04a63c128272319713873002e66119a931a5ef4ce38d1d05a9c0b57ee144c938  ./packages/database/migrations/040.sql
 2595d112f2abd645ca9d85aabe94d30894f3ce518e0ab99b8402faea4790aa4d  ./packages/domain/access.js
 f1e2b71856b7c5db2a65308b02e9e354e8b3b1913c35ca07fc809e785ae53ff8  ./packages/domain/admin.js
 f31dabb17624795347edbc7fa7d41b12a099214b46469064939834c969e2e530  ./packages/domain/agent-runtime.js
@@ -386,7 +388,7 @@ de88cab7ce7f66182580ba83cac4c8f6620730d4d6b8158be1c177cfb9c27c2a  ./packages/dom
 d928cbd34ef61bb887f3f9bf6e5685c7ee93cb5a9d9e8e4005dcb92320185407  ./packages/domain/codexweb-adapter.js
 d84a0dbc68fd7e719189188087554f875543ad2b74ec6cfa1f2cd9273e20051f  ./packages/domain/daily.js
 7553e9f76cbfcce3c0445a93d205f930da8e3904bbb2ade197cd735f8ddc489f  ./packages/domain/delivery.js
-bb146d2f7259e50525c5276525599543fc6df5a270c46474f79d81e6d3cb23aa  ./packages/domain/dockerhub.js
+e287cc816b95e8c0cd195b008fec050b11b8c37096699bdbdca7a3f5cb2a40f0  ./packages/domain/dockerhub.js
 cb046cc09d009ab2ed7989c505a2ab9d89b802cd416fe081dacaed1958a2f08f  ./packages/domain/errors.js
 1264edd241f8444c12c54021df183caeb462eacdd6a23b9c6f2d64a0393a726b  ./packages/domain/github-feed.js
 4172a29c1ad61b77dfb16d53c7d4c255a1e05b4b15168ad20cab90d68dfa579a  ./packages/domain/github-monitor.js
@@ -403,7 +405,7 @@ e72d63f5f9d28948b1af824c267444e005bd9f6bfcce626bf57dd21ea65e8a20  ./packages/dom
 83e2b43ed6f4b0a5bb2c6d109af145b67bc8927e6a23db41041b44b2127134bf  ./packages/domain/repositories.js
 2723c95a621e9c572c5f38beae722cc26032d7079edea156266ef448dd3760b1  ./packages/domain/repository-mirror.js
 88406ce79da04017b4f03869777d0087e7da2e968088bc845eab2361f595bb96  ./packages/domain/resource-passwords.js
-57dcca892f91e7078e699c63b4f8ec9c921ffa41f45ba895e3f4a7c9c090ed6f  ./packages/domain/resource-probe.js
+67796351a747a30b26b9bddd5b378d6a4a4624e9c47032472a8755c31b6e6742  ./packages/domain/resource-probe.js
 ce0288699fa092d2a1a54e74c8b3d9db90e6c8201ca17395b08c67b4ed378336  ./packages/domain/result-github.js
 d647bea10aef07a5bd05853aff0283ed2c44c2594f01d87d8429c19106113452  ./packages/domain/results.js
 462c0e9294f274f2c9bce03508881a947f7296d06ca99158e74feb0b3bef1891  ./packages/domain/service.js
@@ -411,8 +413,8 @@ b07bb23285fd364eb9b02065f9e1810220543de320182be84990e62bd6c48092  ./packages/dom
 e75ab0d89b6186c7142e47875f9011b7e969f11729c83706ff84de2f878b1649  ./packages/domain/task-logs.js
 130b8a45606b60e84be6159d3bed42446ee9d658f144fd7493d9488396ffc363  ./packages/domain/tasks.js
 e4d44ae5fe3f16e5c37bb165c23b29c49ce6b2168ac1489832165687950c3350  ./packages/domain/tuning-compute-env.js
-2a79ea8c2459dc7c61781776f5118516dc7a726b6b230d3996a9b4dc271ac33b  ./packages/domain/tuning-worker.js
-6219aa4a713f6c860ab35470bf901b7a1d4e0faa86b23ebe397c857eb07f36d3  ./packages/domain/tuning.js
+203e9e97f46edf521839271a1cc6a377ecc39d014dbceba768e335a0530baf65  ./packages/domain/tuning-worker.js
+9ae64cb5378f60d95160fb56e8fcd3bbd767c77967b4dbc17a4b2d52739d3bc2  ./packages/domain/tuning.js
 46ea3de753f7313fe275a1c77f28fb185fc1ad7cddbfe8856552beca2a03e2dc  ./packages/knowledge/activity.js
 39f3723d1ee29cc701b9b91cdcddd9fee5df8c8b1e10179a2b234be4ab632661  ./packages/knowledge/daily-compilation.js
 d493e19f18456706393c4239a9ef746030d24add16cc48e5f0097e7124b951cf  ./packages/knowledge/gateway.js

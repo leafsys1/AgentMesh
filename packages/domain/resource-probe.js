@@ -260,7 +260,44 @@ export function interpret({ error, stdout, stderr, timedOut = false, timeout = 0
     return failed(detail ? '采集失败：' + detail.slice(0, 200) : '采集失败：ssh 非零退出且没有输出');
   }
   const parsed = parseNpuSmi(stdout);
-  if (!parsed.cards.length) return { state: 'unknown', message: '未能解析 npu-smi 输出', cards: [], processes: [] };
+  if (!parsed.cards.length) {
+    const cleanOut = String(stdout || '').replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').trim();
+    const cleanErr = failureDetail(stderr);
+    const firstLine = (cleanOut.split(/\r?\n/).map(s => s.trim()).filter(Boolean)[0] || cleanErr || '')
+      .replace(/\s*%s\s*$/g, '')
+      .trim();
+    const combined = `${cleanOut}\n${cleanErr}`;
+    if (/match asset failed|未发现匹配的资产|no asset matched|asset not found/i.test(combined)) {
+      return {
+        state: 'unreachable',
+        message: '堡垒机未匹配到资产（账号可能无该机授权或资产已变更）：' + (firstLine || 'match asset failed').slice(0, 180),
+        cards: [],
+        processes: [],
+      };
+    }
+    if (/permission denied|authentication failed|access denied|没有权限|无权限|account.*expired|账号已过期/i.test(combined)) {
+      return {
+        state: 'unreachable',
+        message: '堡垒机或目标机拒绝访问：' + firstLine.slice(0, 180),
+        cards: [],
+        processes: [],
+      };
+    }
+    if (/npu-smi.*not found|command not found/i.test(combined)) {
+      return {
+        state: 'unknown',
+        message: '目标机未找到 npu-smi 命令：' + firstLine.slice(0, 160),
+        cards: [],
+        processes: [],
+      };
+    }
+    return {
+      state: 'unknown',
+      message: firstLine ? '未能解析 npu-smi 输出：' + firstLine.slice(0, 160) : '未能解析 npu-smi 输出',
+      cards: [],
+      processes: [],
+    };
+  }
   const cards = summarizeCards(parsed.cards, parsed.processes);
   const states = new Set(cards.map(card => card.state));
   const state = states.has('unhealthy') ? 'unhealthy' : states.has('computing') ? 'computing'
@@ -282,9 +319,19 @@ export async function recordProbe(cx, resource, result) {
       JSON.stringify({ processes: result.processes ?? 0, cards: (result.cards || []).length })]);
   const expected = expandCards(resource.cards);
   const reported = new Map((result.cards || []).map(card => [String(card.card), card]));
-  const rows = expected.map(card => reported.get(card) ?? { card, state: result.state === 'unreachable' ? 'unknown' : 'unhealthy',
-    health: null, aicore: null, hbm_used_mb: null, hbm_total_mb: null, processes: [],
-    message: result.state === 'unreachable' ? result.message : 'npu-smi 未报告该卡' });
+  // Only mark missing expected cards as 'unhealthy' (dropped PCIe card) when npu-smi genuinely returned a card table!
+  // When SSH failed, bastion rejected, or npu-smi produced 0 parseable cards ('unreachable' / 'unknown'), mark cards as 'unknown' (采集异常), NEVER 'unhealthy' (健康异常)!
+  const noCardTable = result.state === 'unreachable' || result.state === 'unknown' || (result.cards || []).length === 0;
+  const rows = expected.map(card => reported.get(card) ?? {
+    card,
+    state: noCardTable ? 'unknown' : 'unhealthy',
+    health: null,
+    aicore: null,
+    hbm_used_mb: null,
+    hbm_total_mb: null,
+    processes: [],
+    message: noCardTable ? (result.message || '未能采集到 npu-smi 输出') : 'npu-smi 未报告该卡',
+  });
   if (rows.length) {
     await cx.query('DELETE FROM resource_cards WHERE resource_id=$1 AND NOT card=ANY($2::text[])', [resource.id, expected]);
     for (const card of rows) {

@@ -727,7 +727,13 @@ function WorkflowLogicGraph({
         <div>
           <div className="tuning-tags" style={{ marginBottom: 4 }}>
             <span className="tuning-pill formal">AM·TASK-{wf.task_number}</span>
-            <Badge value={wf.status === 'completed' ? 'accepted' : wf.status === 'waiting_review' ? 'in_review' : wf.status === 'paused' ? 'blocked' : 'in_progress'} />
+            {wf.status === 'running' && wf.liveness?.state === 'stalled_no_workers' ? (
+              <span className="tuning-pill danger" data-testid="wf-liveness-pill">⚠️ 无活跃分支·已停摆</span>
+            ) : wf.status === 'running' && wf.liveness?.state === 'idle_no_sessions' ? (
+              <span className="tuning-pill warn" data-testid="wf-liveness-pill">⏸️ 全员待命·0 会话运行</span>
+            ) : (
+              <Badge value={wf.status === 'completed' ? 'accepted' : wf.status === 'waiting_review' ? 'in_review' : wf.status === 'paused' ? 'blocked' : 'in_progress'} />
+            )}
             <span className={`tuning-pill ${wf.target_agent_kind === 'external' ? 'ext' : ''}`}>
               {wf.target_agent_kind === 'external' ? '外部' : '托管'} CodexWeb · {wf.target_agent_name || '默认'}
             </span>
@@ -2639,6 +2645,14 @@ export function TuningListPage({ me }: { me: Identity }) {
         to: `/tuning/${wf.id}?tab=oversight`,
       });
     }
+    if (wfCanManage && wf.status === 'running' && wf.liveness?.state === 'stalled_no_workers') {
+      pendingActions.push({
+        key: `stall-${wf.id}`,
+        severity: 'danger',
+        label: `⚠️ TASK-${wf.task_number} 无活跃执行分支（已停摆，点此恢复）`,
+        to: `/tuning/${wf.id}`,
+      });
+    }
     const actionableWaits = openWaits.filter(w => wfCanManage || wfEditableSet.has(String(w.to_branch)));
     if (actionableWaits.length > 0) {
       pendingActions.push({ key: `w-${wf.id}`, severity: 'warn', label: `TASK-${wf.task_number} 有 ${actionableWaits.length} 条跨分支提问待回复`, to: `/tuning/${wf.id}?tab=waits` });
@@ -2715,7 +2729,13 @@ export function TuningListPage({ me }: { me: Identity }) {
                     <div className="wf-list-main">
                       <div className="wf-list-title-line">
                         <span className="tuning-pill formal">AM·TASK-{wf.task_number}</span>
-                        <Badge value={wf.status === 'completed' ? 'accepted' : wf.status === 'waiting_review' ? 'in_review' : wf.status === 'paused' ? 'blocked' : 'in_progress'} />
+                        {wf.status === 'running' && wf.liveness?.state === 'stalled_no_workers' ? (
+                          <span className="tuning-pill danger" data-testid={`wf-liveness-${wf.task_number}`}>⚠️ 无活跃分支·已停摆</span>
+                        ) : wf.status === 'running' && wf.liveness?.state === 'idle_no_sessions' ? (
+                          <span className="tuning-pill warn" data-testid={`wf-liveness-${wf.task_number}`}>⏸️ 全员待命·0 会话运行</span>
+                        ) : (
+                          <Badge value={wf.status === 'completed' ? 'accepted' : wf.status === 'waiting_review' ? 'in_review' : wf.status === 'paused' ? 'blocked' : 'in_progress'} />
+                        )}
                         {wfAccessRole === 'overseer' && (
                           <span className="tuning-pill" data-testid={`wf-role-${wf.task_number}`}>🛡️ 独立监管 · 只读</span>
                         )}
@@ -3481,17 +3501,24 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
         const runningCnt = branches.filter(b => b.status === 'running').length;
         const waitingCnt = branches.filter(b => b.status === 'waiting_answer').length;
         const quarantinedCnt = branches.filter(b => b.status === 'quarantined').length;
+        const livenessState = String(wf.liveness?.state || '');
         const execPill = quarantinedCnt > 0
           ? { cls: 'danger', text: `隔离冻结 (${quarantinedCnt})` }
           : wf.status === 'paused'
             ? { cls: 'warn', text: '已暂停' }
-            : runningCnt > 0
-              ? { cls: 'fast', text: `会话执行中 (${runningCnt})` }
-              : waitingCnt > 0
-                ? { cls: 'warn', text: `等待回复 (${waitingCnt})` }
-                : wf.status === 'completed'
-                  ? { cls: 'overlay', text: '已完结' }
-                  : { cls: '', text: '会话待命' };
+            : livenessState === 'stalled_no_workers'
+              ? { cls: 'danger', text: '⚠️ 无活跃执行分支（已停摆）' }
+              : runningCnt > 0
+                ? { cls: 'fast', text: `会话执行中 (${runningCnt})` }
+                : Number(wf.liveness?.pending_dispatches || 0) > 0
+                  ? { cls: 'fast', text: `派单启动中 (${wf.liveness.pending_dispatches})` }
+                  : waitingCnt > 0
+                    ? { cls: 'warn', text: `等待回复 (${waitingCnt})` }
+                    : wf.status === 'completed'
+                      ? { cls: 'overlay', text: '已完结' }
+                      : livenessState === 'idle_no_sessions'
+                        ? { cls: 'warn', text: '⏸️ 全员待命（0 会话运行）' }
+                        : { cls: '', text: '会话待命' };
         const focusMetric = (m: 'ttft' | 'tpot' | 'tps' | 'accuracy') => {
           selectBottomTab('experiments');
           setHighlightMetric(prev => (prev === m ? null : m));
@@ -3674,15 +3701,26 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
         );
       })()}
 
-      {/* Prominent Top Alert Banner when workflow is paused, has open A2A waits/blockers, or quarantined dies */}
+      {/* Prominent Top Alert Banner when workflow is paused, stalled (0 active workers/sessions), has open A2A waits/blockers, or quarantined dies */}
       {(() => {
         const openWaitsList = waits.filter(w => w.status === 'open');
         const quarantinedList = branches.filter(b => b.status === 'quarantined' || Number(b.quarantined_leases_count || 0) > 0);
         const latestPauseEv = events.find(ev => ev.kind === 'force_paused' || ev.kind === 'guardrail_review_requested') || null;
         const pauseReason = String(latestPauseEv?.detail_json?.reason || '').trim()
           || String(branches.find(b => b.role === 'master')?.last_summary || '').replace(/^工作流已强停并归还共享算力[:：]\s*/, '').trim();
-        if (wf.status !== 'paused' && openWaitsList.length === 0 && quarantinedList.length === 0) return null;
-        const tone = wf.status === 'paused' || quarantinedList.length > 0 ? 'danger' : 'warn';
+        const liveness: Row = wf.liveness || {};
+        const isStalledNoWorkers = wf.status === 'running' && liveness.state === 'stalled_no_workers';
+        const isIdleNoSessions = wf.status === 'running' && liveness.state === 'idle_no_sessions';
+        const cancelledTrunks: Row[] = Array.isArray(liveness.cancelled_primary_trunks) ? liveness.cancelled_primary_trunks : [];
+        const leadBranch = branches.find(b => b.role === 'master' || b.track === 'lead') || null;
+        if (
+          wf.status !== 'paused'
+          && openWaitsList.length === 0
+          && quarantinedList.length === 0
+          && !isStalledNoWorkers
+          && !isIdleNoSessions
+        ) return null;
+        const tone = wf.status === 'paused' || quarantinedList.length > 0 || isStalledNoWorkers ? 'danger' : 'warn';
         return (
           <div className={`wf-status-banner tone-${tone}`} data-testid="wf-status-banner" role="alert">
             <div className="wf-status-banner-main">
@@ -3710,7 +3748,19 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
                     {String(quarantinedList[0].quarantine_reason || quarantinedList[0].last_summary || '请点击对应节点完成远端核查并放卡')}
                   </div>
                 </>
-              ) : (
+              ) : isStalledNoWorkers ? (
+                <>
+                  <div className="wf-status-banner-head">
+                    <strong>⚠️ 工作流已停摆：所有执行分支均已终止或结束，当前 0 个会话在运行</strong>
+                    {liveness.last_activity_at && (
+                      <small className="muted">最近活动：{chineseDate(liveness.last_activity_at)}</small>
+                    )}
+                  </div>
+                  <div className="wf-status-banner-body" data-testid="wf-stall-reason">
+                    {String(cancelledTrunks[0]?.reason || leadBranch?.last_summary || '所有子任务执行分支已停止，请恢复主干执行分支或新增子任务后唤醒主控继续推进。').slice(0, 320)}
+                  </div>
+                </>
+              ) : openWaitsList.length > 0 ? (
                 <>
                   <div className="wf-status-banner-head">
                     <strong>⏳ 当前有 {openWaitsList.length} 条未决跨智能体阻塞/求助等待裁决</strong>
@@ -3720,9 +3770,72 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
                     {String(openWaitsList[0].question || '').slice(0, 260)}
                   </div>
                 </>
+              ) : (
+                <>
+                  <div className="wf-status-banner-head">
+                    <strong>⏸️ 全员待命：当前 0 个智能体会话在运行</strong>
+                    {liveness.last_activity_at && (
+                      <small className="muted">最近活动：{chineseDate(liveness.last_activity_at)}</small>
+                    )}
+                  </div>
+                  <div className="wf-status-banner-body" data-testid="wf-idle-reason">
+                    {String(leadBranch?.last_summary || '主控与全部子任务当前均处于待命态且无在途派单，点击右侧可立即唤醒主控继续推进。').slice(0, 280)}
+                  </div>
+                </>
               )}
             </div>
             <div className="wf-status-banner-actions">
+              {isStalledNoWorkers && canManageWorkflow && cancelledTrunks.length > 0 && (
+                <button
+                  type="button"
+                  className="button small primary"
+                  disabled={busy}
+                  data-testid="btn-recover-stalled-workflow"
+                  onClick={async () => {
+                    const targetTrunk = cancelledTrunks[0];
+                    const ok = await runControl(
+                      { action: 'update_branch_config', branch_key: targetTrunk.branch_key, reopen: true },
+                      `已重新激活主干分支 ${targetTrunk.branch_key}`,
+                    );
+                    if (ok && leadBranch) {
+                      await runControl(
+                        {
+                          action: 'dispatch_dsh',
+                          branch_key: leadBranch.branch_key,
+                          expected_objective_version: Number(wf.objective_version || 1),
+                          expected_branch_epoch: Number(leadBranch.epoch || 1),
+                          prompt: `人工已恢复主干执行分支「${targetTrunk.branch_key}」为就绪待命态。请调用 tuning_status 确认最新状态，按当前算力规则核查可用节点并立即向 ${targetTrunk.branch_key} 派发下一步实验推进任务。`,
+                          run_label: `恢复主干 ${targetTrunk.branch_key} 并唤醒推进`,
+                        },
+                        `已恢复 ${targetTrunk.branch_key} 并唤醒主控继续推进`,
+                      );
+                    }
+                  }}
+                >
+                  🔄 恢复 {cancelledTrunks[0].branch_key} 并唤醒主控
+                </button>
+              )}
+              {isIdleNoSessions && canManageWorkflow && leadBranch && (
+                <button
+                  type="button"
+                  className="button small primary"
+                  disabled={busy}
+                  data-testid="btn-wake-idle-lead"
+                  onClick={() => void runControl(
+                    {
+                      action: 'dispatch_dsh',
+                      branch_key: leadBranch.branch_key,
+                      expected_objective_version: Number(wf.objective_version || 1),
+                      expected_branch_epoch: Number(leadBranch.epoch || 1),
+                      prompt: '人工唤醒通知：当前工作流全员待命且 0 个会话在运行。请调用 tuning_status 核对最新进展与活跃子任务，立即安排下一轮推进指令（或明确汇报当前阻塞与需求）。',
+                      run_label: '人工一键唤醒主控继续推进',
+                    },
+                    '已发送唤醒指令给主控继续推进',
+                  )}
+                >
+                  ⚡ 唤醒主控继续推进
+                </button>
+              )}
               <button
                 type="button"
                 className="dag-mini-btn"

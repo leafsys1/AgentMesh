@@ -5,26 +5,151 @@ import { orgAdmin } from '../auth/index.js';
 import { ensure, forbid, HubError } from './errors.js';
 
 export const DEFAULT_IMAGE_DESCRIPTION_TEMPLATE = [
-  '### 1. 镜像用途与核心改动',
-  '- **用途说明**：（如 DeepSeek-V4 910C 推理优化定版 / 算子开发环境 / 复现交付镜像）',
-  '- **核心补丁 / Commit**：（如 repo@commit_sha 或关键改动摘要）',
+  '## 镜像用途',
+  '（一句话写清框架/硬件/形态定位，如：SGLang Ascend A3 单机单框架适配版本，面向 DeepSeek-V4.1-Flash-1017-W8A8 高性能推理、长上下文压测与算子/图融合调优；注明对应任务与实验编号，以及本镜像是否自包含补丁/算子/缓存或依赖外部复现包。）',
   '',
-  '### 2. 基础环境与依赖版本',
-  '- **基础镜像 / OS**：（如 Ubuntu 22.04 / ARM64）',
-  '- **CANN / 驱动 / 框架版本**：（如 CANN 9.2.1 · Python 3.11 · vLLM-Ascend 0.34.0 / DeepInfer）',
+  '## 基础环境',
+  '| 配置项 | 版本及配置 |',
+  '|---|---|',
+  '| CPU 架构 | arm64（aarch64）/ amd64 |',
+  '| 适配硬件与拓扑 | 如 Ascend 910C（A3）单机 8 卡 16 Die / 双机 PD 分离 / MetaX C600U |',
+  '| 推理框架与 Commit | 如 SGLang / vLLM / DeepInfer @ <git_commit_sha> |',
+  '| CANN / 驱动 / 固件 | CANN <版本> · 宿主驱动 <版本> · NPU 固件 <版本> |',
+  '| Python / PyTorch / 加速库 | Python <版本> · PyTorch <版本> · torch_npu <版本> · Triton Ascend <版本> |',
+  '| 权重与量化 / KV Cache | <模型全名与量化方式，如 ModelSlim W8A8> · KV Cache <BF16/INT8> |',
   '',
-  '### 3. 启动与验证方式',
-  '- **启动命令 / 入口脚本**：（如 `bash /workspace/run_serve.sh --tp 16`）',
-  '- **实测卡型与结论**：（如 910C 16-Die 实测 TTFT/TPOT/TPS 及精度对拍结论）',
+  '## 核心优化内容',
+  '1. **<优化项 1>**：改动模块、核心机制、生效开关与解决的瓶颈。',
+  '2. **<优化项 2>**：改动模块、核心机制、生效开关与解决的瓶颈。',
   '',
-  '### 4. 注意事项 / 已知限制',
-  '- （如挂载路径、端口要求、环境变量或已知限制）',
+  '## 推荐推理配置（复现性能必填，禁止省略）',
+  '| 参数 | 实测配置 |',
+  '|---|---|',
+  '| 物理卡 / 逻辑设备 | 如 8 卡 / 16 × 64 GiB |',
+  '| TP / EP / Attention DP | 如 TP=16 / EP=16 / DP=4（PD 分离需分别写明 P/D 配比） |',
+  '| Context Length / Max Total Tokens / Max Running Requests | 如 270336 / 1100000 / 16 |',
+  '| Chunked Prefill Size / 每路 Prefill / Mem Fraction Static | 如 32768 / 8192 / 0.93 |',
+  '| Attention / MoE / 投机解码后端 | 如 dsv4 / ascend_fuseep / DSPARK（Block=4, Draft=5） |',
+  '| Random Seed / 确定性开关 | 如 Random Seed / HCCL_DETERMINISTIC=1 |',
+  '',
+  '## 实测性能与精度对拍',
+  '- 测试日期与节点：YYYY-MM-DD · 机器型号与卡数 · 评测工具（如 AISBench）',
+  '- 测试口径：并发数、输入/输出长度、预热条数、正式请求条数、统计轮数、冷/热启动及 Prefix Cache 开关',
+  '- 基线说明：对比基线版本、是否同机同口径对照',
+  '',
+  '| 输入长度 | 输出吞吐（tok/s） | 平均 / P99 TTFT（s） | 平均 / P99 TPOT（ms） | 相对基线提升 | 精度对拍 |',
+  '|---|---:|---:|---:|---:|---|',
+  '| 32K | - | - | - | - | PASS / 指标 |',
+  '| 64K | - | - | - | - | PASS / 指标 |',
+  '| 128K | - | - | - | - | PASS / 指标 |',
+  '| 256K | - | - | - | - | PASS / 指标 |',
+  '',
+  '- 综合结论：多档汇总吞吐、相对基线变化、多轮稳定性波动及精度验证边界。',
+  '',
+  '## 关联资料',
+  '- 关联任务 / 实验编号 / 镜像版本与发布日期：',
+  '- 完整报告 / 复现指南 / 独立复现包（含 SHA256）/ 成果库 PR 链接：',
+  '',
+  '## 注意事项',
+  '- 硬件/架构/驱动/固件强约束、镜像是否包含模型权重、是否依赖外部复现包或预编译缓存、精度与跨机稳定性边界。',
+].join('\n');
+
+export const DEFAULT_IMAGE_USAGE_NOTES_TEMPLATE = [
+  '## 1. 镜像拉取与版本校验（建议使用固定 Tag + Digest）',
+  '```bash',
+  'docker pull dockerhub.leafs.dpdns.org:8899/<repository>:<tag>',
+  '# 建议核对 Digest：sha256:<manifest_digest>',
+  '```',
+  '',
+  '## 2. 前置依赖与挂载目录（复现必备，缺一不可）',
+  '- 模型权重（只读挂载 `:ro`）：`<宿主机权重绝对路径>`（注明模型版本/SHA）',
+  '- 配套复现包 / 补丁 / 初始 Triton 缓存（若未内置于镜像则必填）：下载地址、SHA256、解压与挂载路径',
+  '- 驱动与网络配置：`/usr/local/Ascend/driver:ro`、`/etc/hccn.conf:ro`、所需设备映射与共享内存要求',
+  '',
+  '## 3. 完整容器启动命令（可直接复制执行，勿省略关键参数）',
+  '```bash',
+  'docker run -d --name <container_name> \\',
+  '  --privileged --net=host --ipc=host --shm-size=128g \\',
+  '  -v <宿主机模型路径>:/models:ro \\',
+  '  -v <宿主机复现包路径>:/opt/repro \\',
+  '  -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \\',
+  '  -v /etc/hccn.conf:/etc/hccn.conf:ro \\',
+  '  dockerhub.leafs.dpdns.org:8899/<repository>:<tag> \\',
+  '  sleep infinity',
+  '```',
+  '',
+  '## 4. 必填环境变量与完整服务启动命令',
+  '```bash',
+  '# 列出全部影响性能/精度的环境变量（禁止写“其余默认”）',
+  'export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7',
+  'export HCCL_DETERMINISTIC=1',
+  '',
+  '# 完整服务启动命令（PD 分离需分别给出 Prefill 与 Decode 完整命令）',
+  '<完整 python3 / 启动脚本命令及全部参数>',
+  '```',
+  '',
+  '## 5. 离线自检、健康检查与性能复现命令',
+  '```bash',
+  '# 1) 离线/补丁自检（如有）',
+  'python3 -B verify.py',
+  '# 2) 服务就绪探测',
+  'curl -s http://127.0.0.1:<port>/health',
+  '# 3) 与「实测性能」同口径的压测及精度复现命令',
+  '<完整 AISBench / run.py 压测与对拍命令>',
+  '```',
+  '',
+  '## 6. 排障与环境备注',
+  '- 端口占用、HCCL 通信网卡、首次编译耗时、显存/OOM 规避及清理说明。',
 ].join('\n');
 
 const SAFE_PW_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789@#%+=_-';
 const USERNAME_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
 const REPO_RE = /^[a-z0-9]+(?:[._/-][a-z0-9]+)*$/;
 const TAG_RE = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
+
+export const DOCKER_LABEL_COLORS = ['purple', 'blue', 'emerald', 'amber', 'rose', 'cyan', 'indigo', 'slate'];
+export const DOCKER_LABEL_CATEGORIES = ['hardware', 'framework', 'model', 'topology', 'custom'];
+const DOCKER_LABEL_COLOR_SET = new Set(DOCKER_LABEL_COLORS);
+const DOCKER_LABEL_CATEGORY_SET = new Set(DOCKER_LABEL_CATEGORIES);
+
+// Non-inference utility / platform software repositories hidden into "查看其他" by default unless explicitly promoted
+const DEFAULT_OTHER_REPO_RE = /(?:^|\/)(?:codexweb|agentmesh|team-agent-hub|hello-world|ext-test|nginx|caddy|postgres|postgresql|redis|mysql|alpine|busybox|ubuntu|debian|centos|openclaw|hermes|grafana|prometheus|minio|registry)(?:$|[-_])/i;
+
+export function isDefaultOtherRepo(repository) {
+  return DEFAULT_OTHER_REPO_RE.test(String(repository || '').trim().toLowerCase());
+}
+
+export function normalizeDockerLabels(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    let text = '';
+    let color = 'purple';
+    let category = 'custom';
+    if (typeof item === 'string') {
+      text = item.trim();
+    } else if (item && typeof item === 'object') {
+      text = String(item.text || item.label || '').trim();
+      const c = String(item.color || '').trim().toLowerCase();
+      if (DOCKER_LABEL_COLOR_SET.has(c)) color = c;
+      const cat = String(item.category || '').trim().toLowerCase();
+      if (DOCKER_LABEL_CATEGORY_SET.has(cat)) category = cat;
+    }
+    if (!text) continue;
+    if (text.length > 48) text = text.slice(0, 48).trim();
+    const dedupeKey = text.toLowerCase();
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    out.push({ text, color, category });
+    if (out.length >= 24) break;
+  }
+  return out;
+}
+
+function extractLabelSearchTexts(tags) {
+  return normalizeDockerLabels(tags).map(t => t.text);
+}
 
 const CATALOG_CACHE_TTL_MS = 15_000;
 let catalogCache = { at: 0, items: null, error: null, reachable: false };
@@ -153,9 +278,11 @@ export async function ensureDockerHubSchema() {
       try {
         const probe = await one(
           `SELECT to_regclass('public.dockerhub_accounts') IS NOT NULL AS has_acc,
-                  to_regclass('public.dockerhub_images') IS NOT NULL AS has_img`,
+                  to_regclass('public.dockerhub_images') IS NOT NULL AS has_img,
+                  EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='dockerhub_images' AND column_name='topology') AS has_topology,
+                  EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='dockerhub_images' AND column_name='is_other') AS has_is_other`,
         );
-        if (probe?.has_acc && probe?.has_img) return;
+        if (probe?.has_acc && probe?.has_img && probe?.has_topology && probe?.has_is_other) return;
       } catch {
         // Fallback to DDL creation when running with DDL-capable DB role (e.g. dev-preview)
       }
@@ -181,9 +308,11 @@ export async function ensureDockerHubSchema() {
           hardware_target text NOT NULL DEFAULT '',
           framework_stack text NOT NULL DEFAULT '',
           model_target text NOT NULL DEFAULT '',
+          topology text NOT NULL DEFAULT '',
           task_ref text NOT NULL DEFAULT '',
           usage_notes text NOT NULL DEFAULT '',
           tags_json jsonb NOT NULL DEFAULT '[]'::jsonb,
+          is_other boolean,
           digest text,
           size_bytes bigint,
           registry_created_at timestamptz,
@@ -194,8 +323,12 @@ export async function ensureDockerHubSchema() {
           updated_at timestamptz NOT NULL DEFAULT now(),
           UNIQUE(repository, tag)
         );
+        ALTER TABLE dockerhub_images
+          ADD COLUMN IF NOT EXISTS topology text NOT NULL DEFAULT '',
+          ADD COLUMN IF NOT EXISTS is_other boolean;
         CREATE INDEX IF NOT EXISTS idx_dockerhub_images_status_updated ON dockerhub_images(status, updated_at DESC);
         CREATE INDEX IF NOT EXISTS idx_dockerhub_images_repo ON dockerhub_images(repository, tag);
+        CREATE INDEX IF NOT EXISTS idx_dockerhub_images_is_other ON dockerhub_images(is_other);
       `);
     })().catch(err => {
       schemaReadyPromise = null;
@@ -591,11 +724,31 @@ export async function listDockerHubBoard(actor, { query = '', status = '', refre
   }
 
   const dbByKey = new Map(dbRows.map(r => [`${r.repository}:${r.tag}`, r]));
+  // Track repo-level explicit visibility preference when all explicit rows of a repo agree
+  const repoExplicitSet = new Map();
+  for (const r of dbRows) {
+    if (typeof r.is_other !== 'boolean') continue;
+    let s = repoExplicitSet.get(r.repository);
+    if (!s) {
+      s = new Set();
+      repoExplicitSet.set(r.repository, s);
+    }
+    s.add(r.is_other);
+  }
+  const resolveRowIsOther = (repo, explicitFlag) => {
+    if (typeof explicitFlag === 'boolean') return explicitFlag;
+    const repoSet = repoExplicitSet.get(repo);
+    if (repoSet && repoSet.size === 1) return [...repoSet][0];
+    return isDefaultOtherRepo(repo);
+  };
+
   const combined = [];
 
   for (const r of dbRows) {
     const key = `${r.repository}:${r.tag}`;
     const inRegistry = liveMap.has(key);
+    const normalizedTags = normalizeDockerLabels(r.tags_json);
+    const isOther = resolveRowIsOther(r.repository, r.is_other);
     combined.push({
       id: r.id,
       repository: r.repository,
@@ -609,9 +762,12 @@ export async function listDockerHubBoard(actor, { query = '', status = '', refre
       hardware_target: r.hardware_target || '',
       framework_stack: r.framework_stack || '',
       model_target: r.model_target || '',
+      topology: r.topology || '',
       task_ref: r.task_ref || '',
       usage_notes: r.usage_notes || '',
-      tags: Array.isArray(r.tags_json) ? r.tags_json : [],
+      tags: normalizedTags,
+      is_other: isOther,
+      is_other_override: typeof r.is_other === 'boolean' ? r.is_other : null,
       digest: r.digest || null,
       size_bytes: r.size_bytes != null ? Number(r.size_bytes) : null,
       registry_created_at: r.registry_created_at || null,
@@ -628,6 +784,7 @@ export async function listDockerHubBoard(actor, { query = '', status = '', refre
   // Append live registry tags that haven't been manually configured in AgentMesh yet
   for (const [key, hit] of liveMap.entries()) {
     if (dbByKey.has(key)) continue;
+    const isOther = resolveRowIsOther(hit.repository, null);
     combined.push({
       id: null,
       repository: hit.repository,
@@ -641,9 +798,12 @@ export async function listDockerHubBoard(actor, { query = '', status = '', refre
       hardware_target: '',
       framework_stack: '',
       model_target: '',
+      topology: '',
       task_ref: '',
       usage_notes: '',
       tags: [],
+      is_other: isOther,
+      is_other_override: null,
       digest: hit.digest || null,
       size_bytes: hit.size_bytes != null ? Number(hit.size_bytes) : null,
       registry_created_at: hit.registry_created_at || null,
@@ -716,10 +876,11 @@ function compareDockerImageVersions(a, b) {
       item.hardware_target,
       item.framework_stack,
       item.model_target,
+      item.topology,
       item.task_ref,
       item.usage_notes,
       item.created_by_name,
-      ...(item.tags || []),
+      ...extractLabelSearchTexts(item.tags),
     ].join(' ').toLowerCase();
     return hay.includes(q);
   });
@@ -740,8 +901,11 @@ function compareDockerImageVersions(a, b) {
     } : null,
     account_summary: accountSummary,
     default_description_template: DEFAULT_IMAGE_DESCRIPTION_TEMPLATE,
+    default_usage_notes_template: DEFAULT_IMAGE_USAGE_NOTES_TEMPLATE,
     stats: {
       total: combined.length,
+      primary_count: combined.filter(x => !x.is_other).length,
+      other_count: combined.filter(x => x.is_other).length,
       published: combined.filter(x => x.status === 'published').length,
       pending: combined.filter(x => x.status === 'pending').length,
       repositories_count: new Set(combined.map(x => x.repository)).size,
@@ -761,12 +925,14 @@ export async function submitDockerHubImage(actor, input) {
   const liveHit = live.items.find(x => x.repository === repository && x.tag === tag) || null;
   const initialStatus = liveHit ? 'published' : 'pending';
 
+  const submitTags = normalizeDockerLabels(input.tags);
+  const submitIsOther = typeof input.is_other === 'boolean' ? input.is_other : null;
   const row = await one(
     `INSERT INTO dockerhub_images(
        repository, tag, status, description, source_image, architecture,
-       hardware_target, framework_stack, model_target, task_ref, usage_notes,
-       tags_json, digest, size_bytes, registry_created_at, created_by, updated_by
-     ) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $14, $15, $16, $16)
+       hardware_target, framework_stack, model_target, topology, task_ref, usage_notes,
+       tags_json, is_other, digest, size_bytes, registry_created_at, created_by, updated_by
+     ) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14, $15, $16, $17, $18, $18)
      ON CONFLICT(repository, tag) DO UPDATE SET
        status = CASE WHEN dockerhub_images.status = 'published' OR EXCLUDED.status = 'published' THEN 'published' ELSE 'pending' END,
        description = EXCLUDED.description,
@@ -775,13 +941,15 @@ export async function submitDockerHubImage(actor, input) {
        hardware_target = EXCLUDED.hardware_target,
        framework_stack = EXCLUDED.framework_stack,
        model_target = EXCLUDED.model_target,
+       topology = EXCLUDED.topology,
        task_ref = EXCLUDED.task_ref,
        usage_notes = EXCLUDED.usage_notes,
        tags_json = EXCLUDED.tags_json,
+       is_other = COALESCE(EXCLUDED.is_other, dockerhub_images.is_other),
        digest = COALESCE(EXCLUDED.digest, dockerhub_images.digest),
        size_bytes = COALESCE(EXCLUDED.size_bytes, dockerhub_images.size_bytes),
        registry_created_at = COALESCE(EXCLUDED.registry_created_at, dockerhub_images.registry_created_at),
-       updated_by = $16,
+       updated_by = $18,
        version = dockerhub_images.version + 1,
        updated_at = now()
      RETURNING *`,
@@ -795,9 +963,11 @@ export async function submitDockerHubImage(actor, input) {
       String(input.hardware_target || '').trim(),
       String(input.framework_stack || '').trim(),
       String(input.model_target || '').trim(),
+      String(input.topology || '').trim(),
       String(input.task_ref || '').trim(),
       String(input.usage_notes || '').trim(),
-      json(Array.isArray(input.tags) ? input.tags.map(s => String(s).trim()).filter(Boolean).slice(0, 12) : []),
+      json(submitTags),
+      submitIsOther,
       liveHit?.digest || null,
       liveHit?.size_bytes ?? null,
       liveHit?.registry_created_at || null,
@@ -824,7 +994,9 @@ export async function submitDockerHubImage(actor, input) {
     image: {
       ...row,
       image_ref: imageRef,
-      tags: Array.isArray(row.tags_json) ? row.tags_json : [],
+      tags: normalizeDockerLabels(row.tags_json),
+      is_other: typeof row.is_other === 'boolean' ? row.is_other : isDefaultOtherRepo(repository),
+      is_other_override: typeof row.is_other === 'boolean' ? row.is_other : null,
     },
     username: creds.username,
     registry_host: c.registryHost,
@@ -1091,9 +1263,15 @@ export async function saveDockerHubImageConfig(actor, input) {
   const nextHw = String(input.hardware_target ?? existing?.hardware_target ?? '').trim();
   const nextFw = String(input.framework_stack ?? existing?.framework_stack ?? '').trim();
   const nextModel = String(input.model_target ?? existing?.model_target ?? '').trim();
+  const nextTopology = String(input.topology ?? existing?.topology ?? '').trim();
   const nextTask = String(input.task_ref ?? existing?.task_ref ?? '').trim();
   const nextNotes = String(input.usage_notes ?? existing?.usage_notes ?? '').trim();
-  const nextTags = json(Array.isArray(input.tags) ? input.tags.map(s => String(s).trim()).filter(Boolean).slice(0, 12) : (existing?.tags_json || []));
+  const nextTags = json(Array.isArray(input.tags) ? normalizeDockerLabels(input.tags) : normalizeDockerLabels(existing?.tags_json));
+  const nextIsOther = typeof input.is_other === 'boolean'
+    ? input.is_other
+    : input.is_other === null
+      ? null
+      : (typeof existing?.is_other === 'boolean' ? existing.is_other : null);
   const nextDigest = liveHit?.digest || existing?.digest || null;
   const nextSize = liveHit?.size_bytes ?? existing?.size_bytes ?? null;
   const nextRegAt = liveHit?.registry_created_at || existing?.registry_created_at || null;
@@ -1111,13 +1289,15 @@ export async function saveDockerHubImageConfig(actor, input) {
            hardware_target=$8,
            framework_stack=$9,
            model_target=$10,
-           task_ref=$11,
-           usage_notes=$12,
-           tags_json=$13::jsonb,
-           digest=COALESCE($14, digest),
-           size_bytes=COALESCE($15, size_bytes),
-           registry_created_at=COALESCE($16::timestamptz, registry_created_at),
-           updated_by=$17,
+           topology=$11,
+           task_ref=$12,
+           usage_notes=$13,
+           tags_json=$14::jsonb,
+           is_other=$15,
+           digest=COALESCE($16, digest),
+           size_bytes=COALESCE($17, size_bytes),
+           registry_created_at=COALESCE($18::timestamptz, registry_created_at),
+           updated_by=$19,
            version=version + 1,
            updated_at=now()
        WHERE id=$1
@@ -1133,9 +1313,11 @@ export async function saveDockerHubImageConfig(actor, input) {
         nextHw,
         nextFw,
         nextModel,
+        nextTopology,
         nextTask,
         nextNotes,
         nextTags,
+        nextIsOther,
         nextDigest,
         nextSize,
         nextRegAt,
@@ -1146,9 +1328,9 @@ export async function saveDockerHubImageConfig(actor, input) {
     row = await one(
       `INSERT INTO dockerhub_images(
          repository, tag, status, description, source_image, architecture,
-         hardware_target, framework_stack, model_target, task_ref, usage_notes,
-         tags_json, digest, size_bytes, registry_created_at, created_by, updated_by
-       ) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $14, $15, $16, $16)
+         hardware_target, framework_stack, model_target, topology, task_ref, usage_notes,
+         tags_json, is_other, digest, size_bytes, registry_created_at, created_by, updated_by
+       ) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14, $15, $16, $17, $18, $18)
        ON CONFLICT(repository, tag) DO UPDATE SET
          status = $3,
          description = EXCLUDED.description,
@@ -1157,13 +1339,15 @@ export async function saveDockerHubImageConfig(actor, input) {
          hardware_target = EXCLUDED.hardware_target,
          framework_stack = EXCLUDED.framework_stack,
          model_target = EXCLUDED.model_target,
+         topology = EXCLUDED.topology,
          task_ref = EXCLUDED.task_ref,
          usage_notes = EXCLUDED.usage_notes,
          tags_json = EXCLUDED.tags_json,
+         is_other = EXCLUDED.is_other,
          digest = COALESCE(EXCLUDED.digest, dockerhub_images.digest),
          size_bytes = COALESCE(EXCLUDED.size_bytes, dockerhub_images.size_bytes),
          registry_created_at = COALESCE(EXCLUDED.registry_created_at, dockerhub_images.registry_created_at),
-         updated_by = $16,
+         updated_by = $18,
          version = dockerhub_images.version + 1,
          updated_at = now()
        RETURNING *`,
@@ -1177,9 +1361,11 @@ export async function saveDockerHubImageConfig(actor, input) {
         nextHw,
         nextFw,
         nextModel,
+        nextTopology,
         nextTask,
         nextNotes,
         nextTags,
+        nextIsOther,
         nextDigest,
         nextSize,
         nextRegAt,
@@ -1197,12 +1383,62 @@ export async function saveDockerHubImageConfig(actor, input) {
     image: {
       ...row,
       image_ref: `${c.registryHost}/${repository}:${tag}`,
-      tags: Array.isArray(row.tags_json) ? row.tags_json : [],
+      tags: normalizeDockerLabels(row.tags_json),
+      is_other: typeof row.is_other === 'boolean' ? row.is_other : isDefaultOtherRepo(repository),
+      is_other_override: typeof row.is_other === 'boolean' ? row.is_other : null,
     },
     renamed: isRename,
     registry_renamed: registryRenamed,
     old_ref: isRename ? `${orig.repository}:${orig.tag}` : null,
   };
+}
+
+export async function setDockerHubImageVisibility(actor, input) {
+  ensure(actor.role !== 'viewer', 'FORBIDDEN', '只读成员无权修改镜像分类', 403);
+  await ensureDockerHubSchema();
+  const { repository, tag } = normalizeRepoAndTag(input.repository, input.tag);
+  const isOther = Boolean(input.is_other);
+  const applyRepo = Boolean(input.apply_repo);
+
+  const live = await fetchLiveRegistryCatalog(actor, { forceRefresh: false });
+  const liveHit = live.items.find(x => x.repository === repository && x.tag === tag) || null;
+
+  await transaction(async cx => {
+    if (applyRepo) {
+      await cx.query(
+        `UPDATE dockerhub_images SET is_other=$2, updated_by=$3, version=version+1, updated_at=now() WHERE repository=$1`,
+        [repository, isOther, actor.id],
+      );
+    }
+    await cx.query(
+      `INSERT INTO dockerhub_images(
+         repository, tag, status, architecture, is_other, digest, size_bytes, registry_created_at, created_by, updated_by
+       ) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)
+       ON CONFLICT(repository, tag) DO UPDATE SET
+         is_other = EXCLUDED.is_other,
+         updated_by = $9,
+         version = dockerhub_images.version + 1,
+         updated_at = now()`,
+      [
+        repository,
+        tag,
+        liveHit ? 'published' : 'pending',
+        liveHit?.architecture || '',
+        isOther,
+        liveHit?.digest || null,
+        liveHit?.size_bytes ?? null,
+        liveHit?.registry_created_at || null,
+        actor.id,
+      ],
+    );
+  });
+
+  await db.query(
+    `INSERT INTO audit(actor, action, target, result) VALUES($1, 'dockerhub_image_visibility', $2, 'committed')`,
+    [actor.id, `${repository}:${tag} is_other=${isOther}${applyRepo ? ' (repo)' : ''}`],
+  ).catch(() => {});
+
+  return { ok: true, repository, tag, is_other: isOther, apply_repo: applyRepo };
 }
 
 export async function deletePendingDockerHubImage(actor, imageId) {

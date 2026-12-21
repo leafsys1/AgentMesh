@@ -636,20 +636,32 @@ app.post('/api/v1/tasks/:id/git-commits',r=>operation(r,'git_commit_recorded',re
 app.post('/api/v1/git-commits/:id/withdraw',r=>operation(r,'git_commit_withdrawn',repositories.withdrawTaskCommit,
   shape({...req,commit_id:id}),{...r.body,commit_id:pathId(r)}));
 // ==================== PRIVATE DOCKERHUB REGISTRY BOARD & PER-MEMBER ACCOUNTS ====================
+const dockerhubLabelColor=z.enum(['purple','blue','emerald','amber','rose','cyan','indigo','slate']);
+const dockerhubLabelCategory=z.enum(['hardware','framework','model','topology','custom']);
+const dockerhubTagItem=z.union([
+  text(48),
+  shape({
+    text:text(48),
+    color:dockerhubLabelColor.optional().default('purple'),
+    category:dockerhubLabelCategory.optional().default('custom'),
+  }),
+]);
 const dockerhubImageBody=shape({
   repository:text(160),
   tag:text(128,0).default(''),
   original_repository:text(160,0).optional(),
   original_tag:text(128,0).optional(),
-  description:text(8000,0).default(''),
+  description:z.string().trim().default(''),
   source_image:text(240,0).default(''),
   architecture:text(64,0).default(''),
   hardware_target:text(120,0).default(''),
   framework_stack:text(200,0).default(''),
   model_target:text(200,0).default(''),
+  topology:text(64,0).optional().default(''),
   task_ref:text(64,0).default(''),
-  usage_notes:text(4000,0).default(''),
-  tags:z.array(text(40)).max(12).optional(),
+  usage_notes:z.string().trim().default(''),
+  tags:z.array(dockerhubTagItem).max(24).optional(),
+  is_other:z.boolean().nullable().optional(),
   expected_version:z.number().int().min(0).optional(),
 });
 app.get('/api/v1/dockerhub/images',async r=>{
@@ -657,15 +669,25 @@ app.get('/api/v1/dockerhub/images',async r=>{
   const q=shape({query:text(160,0).optional(),status:text(24,0).optional(),refresh:text(8,0).optional()}).parse(r.query);
   return dockerhub.listDockerHubBoard(actor,{query:q.query||'',status:q.status||'',refresh:q.refresh==='1'||q.refresh==='true'});
 });
-app.post('/api/v1/dockerhub/images/submit',async r=>{
+app.post('/api/v1/dockerhub/images/submit',{bodyLimit:16*1024*1024},async r=>{
   const actor=await browser(r);
   const body=dockerhubImageBody.parse(r.body);
   return dockerhub.submitDockerHubImage(actor,body);
 });
-app.post('/api/v1/dockerhub/images/config',async r=>{
+app.post('/api/v1/dockerhub/images/config',{bodyLimit:16*1024*1024},async r=>{
   const actor=await browser(r);
   const body=dockerhubImageBody.parse(r.body);
   return dockerhub.saveDockerHubImageConfig(actor,body);
+});
+app.post('/api/v1/dockerhub/images/visibility',async r=>{
+  const actor=await browser(r);
+  const body=shape({
+    repository:text(160),
+    tag:text(128),
+    is_other:z.boolean(),
+    apply_repo:z.boolean().optional().default(false),
+  }).parse(r.body);
+  return dockerhub.setDockerHubImageVisibility(actor,body);
 });
 app.delete('/api/v1/dockerhub/images/:id',async r=>{
   const actor=await browser(r);
@@ -1031,6 +1053,8 @@ app.post('/api/v1/tuning/runner/claim',async r=>{
 app.post('/api/v1/tuning/runner/dispatches/:id/authorize',async r=>tuning.runnerAuthorizeDispatch(await tuningRunnerActor(r),pathId(r),fromRequest(r)));
 app.post('/api/v1/tuning/runner/dispatches/:id/ack',async r=>tuning.runnerAckDispatch(await tuningRunnerActor(r),pathId(r),fromRequest(r)));
 app.post('/api/v1/tuning/runner/runtime-sync',async r=>tuning.runnerSyncRuntimeState(await tuningRunnerActor(r),fromRequest(r)));
+const activeSseAborts=new Set();
+app.addHook('onClose',async()=>{for(const a of activeSseAborts) a.abort(); activeSseAborts.clear();});
 app.get('/api/v1/events',async (r,reply)=>{
   const actor=await browser(r);
   const supplied=r.headers['last-event-id']??r.query.cursor;
@@ -1043,6 +1067,7 @@ app.get('/api/v1/events',async (r,reply)=>{
     'X-Content-Type-Options':'nosniff'});
   let last=start;
   const abort=new AbortController();
+  activeSseAborts.add(abort);
   stream.once('close',()=>abort.abort());
   const end=Date.now()+55000;
   try {
@@ -1064,7 +1089,7 @@ app.get('/api/v1/events',async (r,reply)=>{
     }
   } catch (error) {
     if(error.name!=='AbortError') console.error('SSE closed',error.code||error.name);
-  } finally { if(!stream.destroyed) stream.end(); }
+  } finally { activeSseAborts.delete(abort); if(!stream.destroyed) stream.end(); }
 });
 
 app.get('/api/v1/integrations/session-resume',async(request,reply)=>{
@@ -1094,11 +1119,19 @@ app.get('/*',async(request,reply)=>{
 });
 if(process.argv[1] && path.resolve(process.argv[1])===fileURLToPath(import.meta.url)) {
   const ingressPort=process.env.HUB_AGENT_LOOPBACK_PORT;
-  const startIngress=agents.managedEnabled&&ingressPort?agentLoopbackIngress(app,Number(ingressPort),proxyKey):null;
+  const dedicatedGateway=process.env.HUB_AGENT_GATEWAY_DEDICATED==='1';
+  const startIngress=agents.managedEnabled&&ingressPort&&!dedicatedGateway?agentLoopbackIngress(app,Number(ingressPort),proxyKey):null;
   await app.listen({host:process.env.HUB_BIND||'127.0.0.1',port:browserPort});
   try { await startIngress?.(); }
   catch(error) { await app.close(); await db.end(); throw error; }
-  console.log('Team Agent Hub',serverVersion,'listening on',browserPort);
-  for(const signal of ['SIGTERM','SIGINT']) process.once(signal,async()=>{await app.close(); await db.end();});
+  console.log('Team Agent Hub',serverVersion,'listening on',browserPort,dedicatedGateway?`(dedicated agent gateway on ${ingressPort})`:'');
+  let shuttingDown=false;
+  for(const signal of ['SIGTERM','SIGINT']) process.once(signal,async()=>{
+    if(shuttingDown) return;
+    shuttingDown=true;
+    try { await app.close(); } catch {}
+    try { await db.end(); } catch {}
+    process.exit(0);
+  });
 }
 export { app };

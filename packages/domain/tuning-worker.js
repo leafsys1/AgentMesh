@@ -501,7 +501,7 @@ async function pruneStaleAgentMeshCodexQueue(client, sid) {
   return { before: items.length, removed };
 }
 
-async function executeCodexDispatch(dispatch, payload, target, client) {
+async function executeCodexDispatch(dispatch, payload, target, client, siblingSids = new Set()) {
   const pubOrigin = String(target.publicUrl || '').replace(/\/+$/, '');
   const isStop = ['pause_branch', 'cancel_trial', 'stop_workflow'].includes(dispatch.action);
   const effectiveSessionPath = payload.session_project_path || payload.project_path || 'projects/AM-推理框架调优';
@@ -532,15 +532,20 @@ async function executeCodexDispatch(dispatch, payload, target, client) {
   }
 
   const tag = payload.extra?.oversight_mode ? 'AM·监管' : `AM·TASK-${payload.task_number ?? '?'}`;
-  const title = `[${tag}] ${payload.branch_title || payload.branch_key}`;
+  const rawTitle = payload.branch_title || payload.branch_key;
+  const title = payload.branch_key && rawTitle !== payload.branch_key
+    ? `[${tag}] ${rawTitle} (${payload.branch_key})`
+    : `[${tag}] ${rawTitle}`;
+  const legacyTitle = `[${tag}] ${rawTitle}`;
 
-  if (!sid) {
-    // Idempotency guard on worker retries: reuse existing non-archived session with same folder/title if already created
+  // NEVER reuse an existing session on handoff_resume (must create a fresh session on target instance/harness)!
+  // On non-handoff retries, match strictly by exact branch title (NEVER by cwd alone, avoiding lead/fw-main collision) and exclude sibling branch session IDs!
+  if (!sid && dispatch.action !== 'handoff_resume') {
     const listRes = await client.req('/api/sessions', { method: 'GET', timeoutMs: 8000 }).catch(() => ({ ok: false, json: null }));
     if (listRes.ok && Array.isArray(listRes.json?.sessions)) {
-      const existing = listRes.json.sessions.find(s => !s.archivedAt && (
-        s.title === title || (typeof s.cwd === 'string' && s.cwd.replace(/\\/g, '/').endsWith(`/${effectiveSessionPath}`))
-      ));
+      const existing = listRes.json.sessions.find(s => !s.archivedAt
+        && !siblingSids.has(String(s.id || ''))
+        && (s.title === title || s.title === legacyTitle));
       if (existing?.id) sid = String(existing.id);
     }
   }
@@ -632,7 +637,7 @@ async function executeCodexDispatch(dispatch, payload, target, client) {
   };
 }
 
-async function executeAgyDispatch(dispatch, payload, target, client) {
+async function executeAgyDispatch(dispatch, payload, target, client, siblingSids = new Set()) {
   const pubOrigin = String(target.publicUrl || '').replace(/\/+$/, '');
   const isStop = ['pause_branch', 'cancel_trial', 'stop_workflow'].includes(dispatch.action);
   const effectiveSessionPath = payload.session_project_path || payload.project_path || 'projects/AM-推理框架调优';
@@ -661,12 +666,20 @@ async function executeAgyDispatch(dispatch, payload, target, client) {
     };
   }
 
+  const agyTag = payload.extra?.oversight_mode ? 'AM·监管' : `AM·TASK-${payload.task_number ?? '?'}`;
+  const agyTitle = `[${agyTag}] ${payload.branch_title || payload.branch_key}`;
+  const agyAttnText = (payload.extra?.oversight_mode
+    ? `AM·监管·T${payload.task_number ?? '?'}`
+    : `AM·T${payload.task_number ?? '?'}·${payload.branch_key}`
+  ).slice(0, 24);
   let configOptions = [];
   let alreadyRunning = false;
   if (!sid && dispatch.action === 'spawn_session') {
     const listRes = await client.req('/integrations/agy/api/sessions', { method: 'GET', timeoutMs: 6000 }).catch(() => ({ ok: false, json: null }));
     if (listRes.ok && Array.isArray(listRes.json?.sessions)) {
-      const existing = listRes.json.sessions.find(s => !s.web?.archived && typeof s.cwd === 'string' && s.cwd.replace(/\\/g, '/').endsWith(`/${effectiveSessionPath}`));
+      const existing = listRes.json.sessions.find(s => !s.web?.archived
+        && !siblingSids.has(String(s.sessionId || ''))
+        && (s.web?.attentionLabel?.text === agyAttnText || s.title === agyTitle));
       if (existing?.sessionId) {
         sid = String(existing.sessionId);
         alreadyRunning = Boolean(existing.running);
@@ -675,8 +688,7 @@ async function executeAgyDispatch(dispatch, payload, target, client) {
   }
 
   if (!sid) {
-    const tag = payload.extra?.oversight_mode ? 'AM·监管' : `AM·TASK-${payload.task_number ?? '?'}`;
-    const title = `[${tag}] ${payload.branch_title || payload.branch_key}`;
+    const title = agyTitle;
     const createRes = await client.req('/integrations/agy/api/sessions', {
       method: 'POST',
       headers: agyHeaders,
@@ -931,13 +943,19 @@ export async function runTuningDispatchCycle(signal) {
       // (cached by digest so unchanged pools incur zero file writes; automatically provisions existing tasks & password rotations!)
       await syncBranchComputeEnv(actor, dispatch.workflow_id, dispatch.branch_key).catch(() => {});
     }
+    const siblingSids = new Set(
+      (await many(
+        `SELECT session_id FROM tuning_branches WHERE workflow_id=$1 AND branch_key<>$2 AND session_id IS NOT NULL`,
+        [dispatch.workflow_id, dispatch.branch_key],
+      )).map(r => String(r.session_id || '')).filter(Boolean),
+    );
     let ackBody;
     if (harness === 'dsh') {
       ackBody = await executeDshDispatch(actor, dispatch, payload, target, client, signal);
     } else if (harness === 'codex') {
-      ackBody = await executeCodexDispatch(dispatch, payload, target, client);
+      ackBody = await executeCodexDispatch(dispatch, payload, target, client, siblingSids);
     } else {
-      ackBody = await executeAgyDispatch(dispatch, payload, target, client);
+      ackBody = await executeAgyDispatch(dispatch, payload, target, client, siblingSids);
     }
 
     await runnerAckDispatch(actor, dispatch.id, {

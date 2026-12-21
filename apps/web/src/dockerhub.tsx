@@ -1,10 +1,395 @@
-import { Fragment, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import {
   Empty, ErrorMessage, Field, Icon, Loading, Panel,
   api, bytes, chineseDate, useData, type Identity, type Row,
 } from './core';
 import { MarkdownDocument } from './markdown-document';
+
+export type DockerLabelColor = 'purple' | 'blue' | 'emerald' | 'amber' | 'rose' | 'cyan' | 'indigo' | 'slate';
+export type DockerLabelCategory = 'hardware' | 'framework' | 'model' | 'topology' | 'custom';
+export type DockerLabel = {
+  text: string;
+  color: DockerLabelColor;
+  category: DockerLabelCategory;
+};
+
+const LABEL_COLOR_PALETTE: { key: DockerLabelColor; name: string; dot: string }[] = [
+  { key: 'purple', name: '紫', dot: '#7c5ce6' },
+  { key: 'blue', name: '蓝', dot: '#2b7de9' },
+  { key: 'emerald', name: '绿', dot: '#1b9e63' },
+  { key: 'amber', name: '琥珀', dot: '#d98218' },
+  { key: 'rose', name: '玫红', dot: '#d93d6b' },
+  { key: 'cyan', name: '青', dot: '#1395ac' },
+  { key: 'indigo', name: '靛蓝', dot: '#4c5bd4' },
+  { key: 'slate', name: '灰', dot: '#64708a' },
+];
+const LABEL_COLOR_SET = new Set<string>(LABEL_COLOR_PALETTE.map(c => c.key));
+
+const LABEL_CATEGORY_META: { key: DockerLabelCategory; label: string }[] = [
+  { key: 'custom', label: '自定义' },
+  { key: 'hardware', label: '硬件生态' },
+  { key: 'framework', label: '推理框架' },
+  { key: 'model', label: '模型' },
+  { key: 'topology', label: '拓扑' },
+];
+const LABEL_CATEGORY_SET = new Set<string>(LABEL_CATEGORY_META.map(c => c.key));
+
+const PRESET_COLOR_LABELS: DockerLabel[] = [
+  { text: 'Ascend 910C', color: 'purple', category: 'hardware' },
+  { text: 'Ascend 910B', color: 'purple', category: 'hardware' },
+  { text: 'Ascend 950', color: 'indigo', category: 'hardware' },
+  { text: 'MetaX C600U', color: 'cyan', category: 'hardware' },
+  { text: 'SGLang', color: 'blue', category: 'framework' },
+  { text: 'vLLM', color: 'blue', category: 'framework' },
+  { text: 'DeepInfer', color: 'indigo', category: 'framework' },
+  { text: 'MindIE', color: 'cyan', category: 'framework' },
+  { text: '混布', color: 'emerald', category: 'topology' },
+  { text: 'PD分离', color: 'amber', category: 'topology' },
+  { text: '生产推荐', color: 'emerald', category: 'custom' },
+  { text: '融合优化', color: 'rose', category: 'custom' },
+];
+
+const DEFAULT_OTHER_REPO_RE = /(?:^|\/)(?:codexweb|agentmesh|team-agent-hub|hello-world|ext-test|nginx|caddy|postgres|postgresql|redis|mysql|alpine|busybox|ubuntu|debian|centos|openclaw|hermes|grafana|prometheus|minio|registry)(?:$|[-_])/i;
+
+const NON_FRAMEWORK_STACK_TOKENS = new Set([
+  'cann', 'cuda', 'rocm', 'maca', 'python', 'pytorch', 'torch', 'torch_npu', 'triton',
+  'ubuntu', 'centos', 'debian', 'linux', 'arm64', 'amd64', 'aarch64', 'x86_64', 'ascend',
+]);
+
+function normalizeLabels(raw: unknown): DockerLabel[] {
+  if (!Array.isArray(raw)) return [];
+  const out: DockerLabel[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    let text = '';
+    let color: DockerLabelColor = 'purple';
+    let category: DockerLabelCategory = 'custom';
+    if (typeof item === 'string') {
+      text = item.trim();
+    } else if (item && typeof item === 'object') {
+      const obj = item as Record<string, unknown>;
+      text = String(obj.text || obj.label || '').trim();
+      const c = String(obj.color || '').trim().toLowerCase();
+      if (LABEL_COLOR_SET.has(c)) color = c as DockerLabelColor;
+      const cat = String(obj.category || '').trim().toLowerCase();
+      if (LABEL_CATEGORY_SET.has(cat)) category = cat as DockerLabelCategory;
+    }
+    if (!text) continue;
+    if (text.length > 48) text = text.slice(0, 48).trim();
+    const k = text.toLowerCase();
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push({ text, color, category });
+    if (out.length >= 24) break;
+  }
+  return out;
+}
+
+function normalizeModelShortName(raw: string): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const idx = s.lastIndexOf('/');
+  return idx >= 0 && idx < s.length - 1 ? s.slice(idx + 1).trim() : s;
+}
+
+function extractImageHardwares(img: Row): string[] {
+  const found: string[] = [];
+  const pushUnique = (v: string) => {
+    const clean = v.trim();
+    if (!clean || /^(通用服务器|通用|未知|无|-|—)$/.test(clean)) return;
+    if (!found.some(x => x.toLowerCase() === clean.toLowerCase())) found.push(clean);
+  };
+  const hwRaw = String(img.hardware_target || '').trim();
+  if (hwRaw) {
+    for (const part of hwRaw.split(/[,，|]+/)) pushUnique(part);
+  }
+  for (const lbl of normalizeLabels(img.tags)) {
+    if (lbl.category === 'hardware') pushUnique(lbl.text);
+  }
+  return found;
+}
+
+function extractImageFrameworks(img: Row): string[] {
+  const found: string[] = [];
+  const pushUnique = (v: string) => {
+    const clean = v.trim();
+    if (!clean || clean.length < 2) return;
+    if (!found.some(x => x.toLowerCase() === clean.toLowerCase())) found.push(clean);
+  };
+  for (const lbl of normalizeLabels(img.tags)) {
+    if (lbl.category === 'framework') pushUnique(lbl.text);
+  }
+  const stackRaw = String(img.framework_stack || '').trim();
+  if (stackRaw) {
+    const segments = stackRaw.split(/[·|,/；;]+/).map(s => s.trim()).filter(Boolean);
+    for (const seg of segments) {
+      const asciiMatch = seg.match(/^([A-Za-z][A-Za-z0-9+._-]{1,24})/);
+      if (asciiMatch) {
+        const tok = asciiMatch[1];
+        if (!NON_FRAMEWORK_STACK_TOKENS.has(tok.toLowerCase())) {
+          pushUnique(tok);
+          break;
+        }
+      } else if (seg.length <= 24) {
+        pushUnique(seg);
+        break;
+      }
+    }
+  }
+  return found;
+}
+
+function extractImageTopologies(img: Row): string[] {
+  const found: string[] = [];
+  const pushUnique = (v: string) => {
+    const clean = v.trim();
+    if (!clean) return;
+    if (!found.some(x => x.toLowerCase() === clean.toLowerCase())) found.push(clean);
+  };
+  const explicitTopo = String(img.topology || '').trim();
+  if (explicitTopo) {
+    for (const part of explicitTopo.split(/[\/,，·|]+/)) pushUnique(part);
+  }
+  for (const lbl of normalizeLabels(img.tags)) {
+    if (lbl.category === 'topology') pushUnique(lbl.text);
+  }
+  if (found.length === 0) {
+    const tagAndDesc = `${String(img.tag || '')} ${String(img.description || '').slice(0, 600)} ${String(img.framework_stack || '')}`.toLowerCase();
+    if (/(?:^|[-_\s/])pd(?:[-_\s/]|分离|$)|prefill.*decode|disaggregated/.test(tagAndDesc)) {
+      pushUnique('PD分离');
+    } else if (/混布|混部|单机单框架|colocated/.test(tagAndDesc)) {
+      pushUnique('混布');
+    }
+  }
+  return found;
+}
+
+function matchesHardwareFilter(img: Row, selected: string): boolean {
+  if (!selected) return true;
+  const target = selected.trim().toLowerCase();
+  if (extractImageHardwares(img).some(h => h.toLowerCase() === target || h.toLowerCase().includes(target))) return true;
+  const labels = normalizeLabels(img.tags);
+  if (labels.some(l => l.text.toLowerCase() === target || l.text.toLowerCase().includes(target))) return true;
+  const hay = `${String(img.hardware_target || '')} ${String(img.description || '').slice(0, 600)}`.toLowerCase();
+  return hay.includes(target);
+}
+
+function matchesFrameworkFilter(img: Row, selected: string): boolean {
+  if (!selected) return true;
+  const target = selected.trim().toLowerCase();
+  if (extractImageFrameworks(img).some(f => f.toLowerCase() === target || f.toLowerCase().includes(target))) return true;
+  const labels = normalizeLabels(img.tags);
+  if (labels.some(l => l.text.toLowerCase() === target || l.text.toLowerCase().includes(target))) return true;
+  const hay = `${String(img.framework_stack || '')} ${String(img.repository || '')} ${String(img.description || '').slice(0, 600)}`.toLowerCase();
+  return hay.includes(target);
+}
+
+function matchesModelFilter(img: Row, selected: string): boolean {
+  if (!selected) return true;
+  const targetNorm = normalizeModelShortName(selected).toLowerCase();
+  const rawTarget = selected.trim().toLowerCase();
+  const modelVal = String(img.model_target || '').trim();
+  if (modelVal) {
+    const mvLow = modelVal.toLowerCase();
+    const mvShort = normalizeModelShortName(modelVal).toLowerCase();
+    if (mvLow === rawTarget || mvShort === targetNorm || mvLow.includes(targetNorm)) return true;
+  }
+  const labels = normalizeLabels(img.tags);
+  if (labels.some(l => l.text.toLowerCase() === rawTarget || normalizeModelShortName(l.text).toLowerCase() === targetNorm)) {
+    return true;
+  }
+  return String(img.description || '').slice(0, 600).toLowerCase().includes(targetNorm);
+}
+
+function matchesTopologyFilter(img: Row, selected: string): boolean {
+  if (!selected) return true;
+  const target = selected.trim().toLowerCase();
+  if (extractImageTopologies(img).some(t => t.toLowerCase() === target || t.toLowerCase().includes(target))) return true;
+  const labels = normalizeLabels(img.tags);
+  if (labels.some(l => l.text.toLowerCase() === target)) return true;
+  return String(img.description || '').slice(0, 600).toLowerCase().includes(target);
+}
+
+function matchesCustomTagFilter(img: Row, selected: string): boolean {
+  if (!selected) return true;
+  const target = selected.trim().toLowerCase();
+  return normalizeLabels(img.tags).some(l => l.text.toLowerCase() === target);
+}
+
+const FALLBACK_DESCRIPTION_SPEC_TEMPLATE = [
+  '## 镜像用途',
+  '（写清框架/硬件/形态定位、适用模型、对应任务与实验编号，以及是否自包含代码补丁/算子/缓存或依赖外部复现包）',
+  '',
+  '## 基础环境',
+  '| 配置项 | 版本及配置 |',
+  '|---|---|',
+  '| CPU 架构 | arm64（aarch64）/ amd64 |',
+  '| 适配硬件与拓扑 | Ascend 910C（A3）单机 8 卡 16 Die / 双机 PD 分离 / MetaX C600U |',
+  '| 推理框架与 Commit | SGLang / vLLM / DeepInfer @ <git_commit_sha> |',
+  '| CANN / 驱动 / 固件 | CANN <版本> · 宿主驱动 <版本> · NPU 固件 <版本> |',
+  '| Python / PyTorch / 加速库 | Python <版本> · PyTorch <版本> · torch_npu <版本> · Triton Ascend <版本> |',
+  '| 权重与量化 / KV Cache | <模型全名与量化方式> · KV Cache <BF16/INT8> |',
+  '',
+  '## 核心优化内容',
+  '1. **<优化项 1>**：改动模块、核心机制、生效开关与解决的瓶颈。',
+  '',
+  '## 推荐推理配置（复现性能必填，禁止省略）',
+  '| 参数 | 实测配置 |',
+  '|---|---|',
+  '| 物理卡 / 逻辑设备 | 如 8 卡 / 16 × 64 GiB |',
+  '| TP / EP / Attention DP | 如 TP=16 / EP=16 / DP=4 |',
+  '| Context Length / Max Total Tokens / Max Running Requests | 如 270336 / 1100000 / 16 |',
+  '| Chunked Prefill Size / 每路 Prefill / Mem Fraction Static | 如 32768 / 8192 / 0.93 |',
+  '| Attention / MoE / 投机解码后端 | 如 dsv4 / ascend_fuseep / DSPARK |',
+  '| Random Seed / 确定性开关 | 如 Random Seed / HCCL_DETERMINISTIC=1 |',
+  '',
+  '## 实测性能与精度对拍',
+  '- 测试日期与节点 / 测试口径（并发、输入输出长度、预热/正式条数、统计轮数、冷热启动）/ 基线来源',
+  '',
+  '| 输入长度 | 输出吞吐（tok/s） | 平均 / P99 TTFT（s） | 平均 / P99 TPOT（ms） | 相对基线提升 | 精度对拍 |',
+  '|---|---:|---:|---:|---:|---|',
+  '| 32K | - | - | - | - | PASS / 指标 |',
+  '',
+  '## 关联资料与注意事项',
+  '- 关联任务 / 实验报告 / 复现包链接（含 SHA256）/ PR 链接；写清硬件驱动限制、是否含权重及精度稳定性边界。',
+].join('\n');
+
+const FALLBACK_USAGE_NOTES_SPEC_TEMPLATE = [
+  '## 1. 镜像拉取与校验（固定 Tag + Digest）',
+  '```bash',
+  'docker pull dockerhub.leafs.dpdns.org:8899/<repository>:<tag>',
+  '```',
+  '',
+  '## 2. 前置依赖与挂载目录（复现必备，缺一不可）',
+  '- 模型权重（`:ro`）：`<宿主机权重绝对路径>`',
+  '- 外部复现包 / 补丁 / 初始缓存（若未内置于镜像则必填）：下载地址、SHA256 与挂载路径',
+  '- 驱动与网络配置：`/usr/local/Ascend/driver:ro`、`/etc/hccn.conf:ro`、设备映射与 shm 要求',
+  '',
+  '## 3. 完整容器启动命令 + 必填环境变量 + 服务拉起命令',
+  '```bash',
+  '# 完整 docker run 命令 + 全部影响性能/精度的环境变量 + 完整服务启动参数（PD 分离需分列 P/D）',
+  '```',
+  '',
+  '## 4. 离线自检、健康检查与同口径性能复现命令',
+  '```bash',
+  '# verify.py / health check / 完整 AISBench 或压测脚本命令（与「实测性能」口径严格一致）',
+  '```',
+].join('\n');
+
+function buildDualSpecTemplateForAgent(descTpl: string, usageTpl: string): string {
+  return [
+    '请严格按照以下两段规范模板，结合本次任务的真实镜像配置、启动脚本、环境变量与实测记录，完整总结并分别输出可直接粘贴到 AgentMesh DockerHub 仓库「镜像描述」与「启动命令 / 挂载与使用备注」两个输入框的 Markdown 内容。',
+    '',
+    '> **完整性强制要求（确保他人复制即可独立复现同等性能与精度）**：',
+    '> 1. 所有影响性能与精度的参数（架构/卡型/宿主驱动/固件/CANN/框架 Commit、TP/EP/DP、上下文与批处理上限、Chunked Prefill、显存占比、Attention/MoE/投机解码配置、随机种子与确定性开关、全部生效环境变量、挂载路径、完整启动与压测复现命令）必须写全写实，禁止使用“略/同上/默认”省略。',
+    '> 2. 仅依据真实实测记录填写，未验证项或依赖外部复现包/预编译缓存/权重的条件必须在「注意事项」与「前置依赖」中明确声明，严禁编造数据。',
+    '',
+    '---',
+    '',
+    '# 一、【镜像描述】填写规范模板',
+    '',
+    descTpl.trim(),
+    '',
+    '---',
+    '',
+    '# 二、【启动命令 / 挂载与使用备注】填写规范模板',
+    '',
+    usageTpl.trim(),
+    '',
+  ].join('\n');
+}
+
+function buildImageDetailMarkdown(img: Row, registryHost: string): string {
+  const repo = String(img.repository || '').trim();
+  const tag = String(img.tag || '').trim();
+  const imageRef = String(img.image_ref || `${registryHost}/${repo}:${tag}`);
+  const isPending = img.status === 'pending';
+  const customTags = normalizeLabels(img.tags);
+  const metaFacts = [
+    img.size_bytes != null ? bytes(Number(img.size_bytes)) : null,
+    img.digest ? String(img.digest).replace(/^sha256:/, '').slice(0, 12) : null,
+    img.registry_created_at ? `推送 ${chineseDate(img.registry_created_at, true)}` : null,
+    img.created_by_name ? `维护 ${img.created_by_name}` : null,
+    img.updated_at ? `更新 ${chineseDate(img.updated_at, true)}` : null,
+  ].filter(Boolean);
+
+  const lines: string[] = [
+    `# ${repo}:${tag}`,
+    '',
+    `- **镜像地址**：\`${imageRef}\``,
+    `- **状态**：${isPending ? '待提交' : '已入库'}`,
+  ];
+  if (img.architecture) lines.push(`- **CPU 架构**：\`${String(img.architecture).trim()}\``);
+  if (img.hardware_target) lines.push(`- **硬件生态**：${String(img.hardware_target).trim()}`);
+  if (img.model_target) lines.push(`- **适用模型**：${String(img.model_target).trim()}`);
+  if (img.framework_stack) lines.push(`- **框架 / 依赖**：${String(img.framework_stack).trim()}`);
+  if (img.topology) lines.push(`- **部署拓扑**：${String(img.topology).trim()}`);
+  if (img.source_image) lines.push(`- **源镜像**：\`${String(img.source_image).trim()}\``);
+  if (img.task_ref) lines.push(`- **关联任务**：${String(img.task_ref).trim()}`);
+  if (customTags.length > 0) {
+    lines.push(`- **标签**：${customTags.map(t => `\`${t.text}\``).join('、')}`);
+  }
+  if (metaFacts.length > 0) {
+    lines.push(`- **镜像信息**：${metaFacts.join(' · ')}`);
+  }
+
+  const descText = String(img.description || '').trim();
+  if (descText) {
+    lines.push('', '## 镜像描述', '', descText);
+  }
+  const usageText = String(img.usage_notes || '').trim();
+  if (usageText) {
+    lines.push('', '## 启动命令 / 挂载与使用备注', '', usageText);
+  }
+  return lines.join('\n').trim() + '\n';
+}
+
+function stripMarkdownToInlineText(raw: string): string {
+  if (!raw) return '';
+  const lines = raw.replace(/\r\n?/g, '\n').split('\n');
+  const parts: string[] = [];
+  let inFence = false;
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (trimmed.startsWith('```')) {
+      inFence = !inFence;
+      continue;
+    }
+    if (!trimmed) continue;
+    // Skip pure section headings (e.g. "## 镜像用途", "### 用途与版本"), horizontal rules & table separators
+    if (/^#{1,6}\s+/.test(trimmed)) continue;
+    if (/^\|?[\s:-]+(?:\|[\s:-]+)+\|?$/.test(trimmed)) continue;
+    if (/^[-*_]{3,}$/.test(trimmed)) continue;
+    const clean = trimmed
+      .replace(/^>\s*/, '')
+      .replace(/^[-*+]\s+/, '')
+      .replace(/^\d+\.\s+/, '')
+      .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+      .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+      .replace(/`([^`]+)`/g, '$1')
+      .replace(/\*\*([^*]+)\*\*/g, '$1')
+      .replace(/__([^_]+)__/g, '$1')
+      .replace(/\*([^*]+)\*/g, '$1')
+      .replace(/\|/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (clean) parts.push(clean);
+    if (parts.join(' ').length >= 300) break;
+  }
+  if (parts.length === 0) {
+    return raw.replace(/[#*_`>\-\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+  }
+  return parts.join(' ').replace(/\s+/g, ' ').trim();
+}
+
+function buildUniformDescPreview(descText: string, usageText: string): string {
+  const fromDesc = stripMarkdownToInlineText(descText);
+  if (fromDesc.length >= 120) return fromDesc;
+  const fromUsage = stripMarkdownToInlineText(usageText);
+  if (fromDesc && fromUsage) return `${fromDesc} · ${fromUsage}`;
+  return fromDesc || fromUsage;
+}
 
 function imageEffectiveTimeMs(item: Row): number {
   return Math.max(
@@ -62,22 +447,14 @@ function extractTagSeriesVariant(repository: string, tag: string): string {
   let t = tag.trim().toLowerCase();
   if (!t || PURE_ALIAS_TAG_RE.test(t) || PURE_VERSION_TAG_RE.test(t)) return '';
 
-  // 1. Optional trailing commit/build/test suffix after a version/date (e.g. -v1.0-7647, -git87bcf5b)
   t = t.replace(/[-_.](?:git|sha)[0-9a-f]{6,12}$/i, '');
   t = t.replace(/([-_.](?:20\d{6}|[vr]\d+(?:\.\d+)*))[-_.]\d{2,8}$/i, '$1');
-
-  // 2. Optional trailing revision / prerelease / semver token (e.g. -r1, -rc2, -v1.0, -v1.2.3)
   t = t.replace(/[-_.](?:rc|alpha|beta|rev|build|b|r)\d+$/i, '');
   t = t.replace(/[-_.]v\d+(?:\.\d+){0,3}$/i, '');
-
-  // 3. Optional trailing date / datetime token (e.g. -20261218, -2026-12-18, -202612181203)
   t = t.replace(/[-_.]20\d{2}[-_.]\d{2}[-_.]\d{2}$/i, '');
   t = t.replace(/[-_.]20\d{6,12}$/i, '');
-
-  // 4. Handle version-before-date case (e.g. repo:v1.0-20261218 -> remaining is pure v1.0)
   t = t.replace(/[-_.]v\d+(?:\.\d+){0,3}$/i, '');
 
-  // Normalize if empty, pure version/alias, or repeats repository name itself (e.g. sglang-a3:sglang-a3-20261216-v1.0)
   const repoBase = repoNorm.includes('/') ? repoNorm.slice(repoNorm.lastIndexOf('/') + 1) : repoNorm;
   if (!t || PURE_ALIAS_TAG_RE.test(t) || PURE_VERSION_TAG_RE.test(t) || t === repoNorm || t === repoBase) {
     return '';
@@ -86,7 +463,6 @@ function extractTagSeriesVariant(repository: string, tag: string): string {
 }
 
 function groupDockerImagesByRepo(images: Row[]): RepoVersionGroup[] {
-  // First pass: bucket by repository to resolve digest affinity for pure alias tags (e.g. `latest`)
   const byRepo = new Map<string, Row[]>();
   for (const img of images) {
     const repo = String(img.repository || '');
@@ -97,7 +473,6 @@ function groupDockerImagesByRepo(images: Row[]): RepoVersionGroup[] {
 
   const bySeries = new Map<string, { repository: string; variant: string; items: Row[] }>();
   for (const [repository, repoItems] of byRepo.entries()) {
-    // Map non-alias tags' digests to their resolved variant series within this repository
     const digestToVariant = new Map<string, Set<string>>();
     const initialVariants = new Map<Row, string>();
     for (const img of repoItems) {
@@ -118,7 +493,6 @@ function groupDockerImagesByRepo(images: Row[]): RepoVersionGroup[] {
     for (const img of repoItems) {
       const tag = String(img.tag || '').trim();
       let variant = initialVariants.get(img) || '';
-      // If this is a pure alias tag like `latest` and its digest uniquely matches a variant in this repo, attach it there!
       if (PURE_ALIAS_TAG_RE.test(tag) && img.digest) {
         const matches = digestToVariant.get(String(img.digest));
         if (matches && matches.size === 1) {
@@ -167,25 +541,16 @@ function escapeRegExp(s: string): string {
 function stripTagDateAndRevision(rawTag: string): string {
   let t = String(rawTag || '').trim();
   if (!t || PURE_ALIAS_TAG_RE.test(t)) return '';
-  // Pure date-rev tags like `20261216-r01`, `20261216-r1`, `20261216` have empty model prefix
   if (/^20\d{6}(?:[-_.]?(?:r|v|rc|rev)\d+(?:\.\d+)*)?$/i.test(t)) return '';
-  // Strip trailing revision (`-r02`, `-r1`, `-v1.0`, `-rc1`)
   t = t.replace(/[-_.](?:r|rc|rev|build)\d+$/i, '');
-  // Strip trailing date (`-20261218` or `-2026-12-18`)
   t = t.replace(/[-_.]20\d{2}[-_.]\d{2}[-_.]\d{2}$/i, '');
   t = t.replace(/[-_.]20\d{6}$/i, '');
-  // Strip leftover trailing revision before date if any
   t = t.replace(/[-_.](?:r|rc|rev)\d+$/i, '');
   t = t.replace(/[-_.]+$/g, '');
   if (!t || PURE_ALIAS_TAG_RE.test(t)) return '';
   return t;
 }
 
-/**
- * Generate the next standardized Tag (`<prefix>-<YYYYMMDD>-r<NN>` or `<YYYYMMDD>-r<NN>`)
- * from an inherited tag, automatically advancing today's revision (`r01`, `r02`, `r03`, ...)
- * without colliding with any existing tag in the target repository.
- */
 function buildInheritedNextTag(baseTag: string, existingTagsInRepo: string[], todayStr = getTodayYyyymmdd()): string {
   let effectiveBase = String(baseTag || '').trim();
   if (!effectiveBase || PURE_ALIAS_TAG_RE.test(effectiveBase)) {
@@ -255,14 +620,17 @@ type BannerNotice = {
   copied: boolean;
 };
 
-export function DockerHubBoard({ me }: { me: Identity }) {
+export function DockerHubBoard({ me, tabsSlot }: { me: Identity; tabsSlot?: ReactNode }) {
   const cache = useQueryClient();
   const isAdmin = ['owner', 'admin'].includes(me.member.role);
   const canWrite = me.member.role !== 'viewer';
 
   const [queryInput, setQueryInput] = useState('');
-  const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'published' | 'pending'>('all');
+  const [hardwareFilter, setHardwareFilter] = useState('');
+  const [frameworkFilter, setFrameworkFilter] = useState('');
+  const [modelFilter, setModelFilter] = useState('');
+  const [topologyFilter, setTopologyFilter] = useState('');
+  const [tagFilter, setTagFilter] = useState('');
   const [refreshTick, setRefreshTick] = useState(0);
   const [banner, setBanner] = useState<BannerNotice | null>(null);
   const [showRawCmd, setShowRawCmd] = useState(false);
@@ -270,34 +638,188 @@ export function DockerHubBoard({ me }: { me: Identity }) {
   const [actionErr, setActionErr] = useState<unknown>(null);
 
   const [submitOpen, setSubmitOpen] = useState(false);
+  const [otherModalOpen, setOtherModalOpen] = useState(false);
   const [editing, setEditing] = useState<Row | null>(null);
-  const [expandedKey, setExpandedKey] = useState<string>('');
+  const [viewing, setViewing] = useState<Row | null>(null);
   const [expandedRepos, setExpandedRepos] = useState<Record<string, boolean>>({});
 
   const qs = new URLSearchParams();
-  if (search) qs.set('query', search);
-  if (statusFilter !== 'all') qs.set('status', statusFilter);
   if (refreshTick > 0) qs.set('refresh', '1');
   const url = '/dockerhub/images' + (qs.toString() ? `?${qs.toString()}` : '');
   const board = useData<Row>(url, true, 30000);
-  const isFiltered = Boolean(search) || statusFilter !== 'all';
-  const allBoard = useData<Row>('/dockerhub/images', submitOpen && isFiltered);
 
   const data = board.data || {};
-  const images: Row[] = Array.isArray(data.images) ? data.images : [];
-  const inheritPoolImages: Row[] = isFiltered && Array.isArray(allBoard.data?.images)
-    ? allBoard.data.images
-    : images;
-  const repoGroups = useMemo(() => groupDockerImagesByRepo(images), [images]);
+  const allImages: Row[] = Array.isArray(data.images) ? data.images : [];
+  const primaryImages = useMemo(() => allImages.filter(img => !img.is_other), [allImages]);
+  const otherImages = useMemo(() => allImages.filter(img => Boolean(img.is_other)), [allImages]);
+  const otherRepoGroups = useMemo(() => groupDockerImagesByRepo(otherImages), [otherImages]);
+
+  // Build 100% data-driven categorized filter options purely from actual primary images (zero hardcoded empty options)
+  const hardwareOptions = useMemo(() => {
+    const ordered: string[] = [];
+    const seen = new Set<string>();
+    const add = (v: string) => {
+      const clean = v.trim();
+      if (!clean) return;
+      const k = clean.toLowerCase();
+      if (seen.has(k)) return;
+      seen.add(k);
+      ordered.push(clean);
+    };
+    for (const img of primaryImages) {
+      for (const h of extractImageHardwares(img)) add(h);
+    }
+    return ordered
+      .map(val => ({
+        value: val,
+        count: primaryImages.filter(img => matchesHardwareFilter(img, val)).length,
+      }))
+      .filter(opt => opt.count > 0)
+      .sort((a, b) => b.count - a.count || a.value.localeCompare(b.value));
+  }, [primaryImages]);
+
+  const frameworkOptions = useMemo(() => {
+    const ordered: string[] = [];
+    const seen = new Set<string>();
+    const add = (v: string) => {
+      const clean = v.trim();
+      if (!clean) return;
+      const k = clean.toLowerCase();
+      if (seen.has(k)) return;
+      seen.add(k);
+      ordered.push(clean);
+    };
+    for (const img of primaryImages) {
+      for (const f of extractImageFrameworks(img)) add(f);
+    }
+    return ordered
+      .map(val => ({
+        value: val,
+        count: primaryImages.filter(img => matchesFrameworkFilter(img, val)).length,
+      }))
+      .filter(opt => opt.count > 0)
+      .sort((a, b) => b.count - a.count || a.value.localeCompare(b.value));
+  }, [primaryImages]);
+
+  const modelOptions = useMemo(() => {
+    const ordered: string[] = [];
+    const seen = new Set<string>();
+    const add = (v: string) => {
+      const short = normalizeModelShortName(v);
+      if (!short) return;
+      const k = short.toLowerCase();
+      if (seen.has(k)) return;
+      seen.add(k);
+      ordered.push(short);
+    };
+    for (const img of primaryImages) {
+      if (img.model_target) add(String(img.model_target));
+      for (const lbl of normalizeLabels(img.tags)) {
+        if (lbl.category === 'model') add(lbl.text);
+      }
+    }
+    return ordered
+      .map(val => ({
+        value: val,
+        count: primaryImages.filter(img => matchesModelFilter(img, val)).length,
+      }))
+      .filter(opt => opt.count > 0)
+      .sort((a, b) => b.count - a.count || a.value.localeCompare(b.value));
+  }, [primaryImages]);
+
+  const topologyOptions = useMemo(() => {
+    const ordered: string[] = [];
+    const seen = new Set<string>();
+    const add = (v: string) => {
+      const clean = v.trim();
+      if (!clean) return;
+      const k = clean.toLowerCase();
+      if (seen.has(k)) return;
+      seen.add(k);
+      ordered.push(clean);
+    };
+    for (const img of primaryImages) {
+      for (const t of extractImageTopologies(img)) add(t);
+    }
+    return ordered
+      .map(val => ({
+        value: val,
+        count: primaryImages.filter(img => matchesTopologyFilter(img, val)).length,
+      }))
+      .filter(opt => opt.count > 0)
+      .sort((a, b) => b.count - a.count || a.value.localeCompare(b.value));
+  }, [primaryImages]);
+
+  const customTagOptions = useMemo(() => {
+    const map = new Map<string, { text: string; color: DockerLabelColor; count: number }>();
+    for (const img of primaryImages) {
+      const seenImg = new Set<string>();
+      for (const lbl of normalizeLabels(img.tags)) {
+        const k = lbl.text.toLowerCase();
+        if (seenImg.has(k)) continue;
+        seenImg.add(k);
+        const cur = map.get(k);
+        if (cur) cur.count += 1;
+        else map.set(k, { text: lbl.text, color: lbl.color, count: 1 });
+      }
+    }
+    return [...map.values()].sort((a, b) => b.count - a.count || a.text.localeCompare(b.text));
+  }, [primaryImages]);
+
+  const searchNorm = queryInput.trim().toLowerCase();
+  const hasActiveFilters = Boolean(
+    searchNorm || hardwareFilter || frameworkFilter || modelFilter || topologyFilter || tagFilter,
+  );
+
+  const filteredPrimaryImages = useMemo(() => {
+    return primaryImages.filter(img => {
+      if (!matchesHardwareFilter(img, hardwareFilter)) return false;
+      if (!matchesFrameworkFilter(img, frameworkFilter)) return false;
+      if (!matchesModelFilter(img, modelFilter)) return false;
+      if (!matchesTopologyFilter(img, topologyFilter)) return false;
+      if (!matchesCustomTagFilter(img, tagFilter)) return false;
+      if (searchNorm) {
+        const hay = [
+          img.repository,
+          img.tag,
+          img.description,
+          img.architecture,
+          img.hardware_target,
+          img.framework_stack,
+          img.model_target,
+          img.topology,
+          img.task_ref,
+          img.usage_notes,
+          img.created_by_name,
+          ...normalizeLabels(img.tags).map(t => t.text),
+          ...extractImageTopologies(img),
+        ].join(' ').toLowerCase();
+        if (!hay.includes(searchNorm)) return false;
+      }
+      return true;
+    });
+  }, [primaryImages, hardwareFilter, frameworkFilter, modelFilter, topologyFilter, tagFilter, searchNorm]);
+
+  const repoGroups = useMemo(() => groupDockerImagesByRepo(filteredPrimaryImages), [filteredPrimaryImages]);
   const multiVersionRepos = useMemo(
     () => repoGroups.filter(g => g.history.length > 0).map(g => g.key),
     [repoGroups],
   );
   const allHistoryExpanded = multiVersionRepos.length > 0 && multiVersionRepos.every(r => Boolean(expandedRepos[r]));
-  const stats: Row = data.stats || { total: 0, published: 0, pending: 0, repositories_count: 0 };
+  const historyHiddenCount = filteredPrimaryImages.length - repoGroups.length;
   const myAcc: Row | null = data.my_account || null;
   const registryHost = String(data.registry_host || 'dockerhub.leafs.dpdns.org:8899');
-  const defaultTemplate = String(data.default_description_template || '');
+  const defaultTemplate = String(data.default_description_template || '').trim() || FALLBACK_DESCRIPTION_SPEC_TEMPLATE;
+  const defaultUsageTemplate = String(data.default_usage_notes_template || '').trim() || FALLBACK_USAGE_NOTES_SPEC_TEMPLATE;
+
+  function clearAllFilters() {
+    setQueryInput('');
+    setHardwareFilter('');
+    setFrameworkFilter('');
+    setModelFilter('');
+    setTopologyFilter('');
+    setTagFilter('');
+  }
 
   function toggleRepoHistory(repo: string) {
     setExpandedRepos(prev => ({ ...prev, [repo]: !prev[repo] }));
@@ -316,10 +838,8 @@ export function DockerHubBoard({ me }: { me: Identity }) {
   async function refreshBoard(forceRemote = false) {
     if (forceRemote) {
       setRefreshTick(t => t + 1);
-      await cache.invalidateQueries({ queryKey: ['hub'], predicate: ({ queryKey }) => String(queryKey[1]).startsWith('/dockerhub/') });
-    } else {
-      await cache.invalidateQueries({ queryKey: ['hub'], predicate: ({ queryKey }) => String(queryKey[1]).startsWith('/dockerhub/') });
     }
+    await cache.invalidateQueries({ queryKey: ['hub'], predicate: ({ queryKey }) => String(queryKey[1]).startsWith('/dockerhub/') });
   }
 
   async function handlePull(img: Row) {
@@ -391,6 +911,35 @@ export function DockerHubBoard({ me }: { me: Identity }) {
     }
   }
 
+  async function handleToggleVisibility(img: Row, nextIsOther: boolean, applyRepo = true) {
+    const key = `vis:${img.repository}:${img.tag}`;
+    setBusyKey(key);
+    setActionErr(null);
+    try {
+      await api('/dockerhub/images/visibility', 'POST', {
+        repository: img.repository,
+        tag: img.tag,
+        is_other: nextIsOther,
+        apply_repo: applyRepo,
+      });
+      await refreshBoard(false);
+      setBanner({
+        kind: 'info',
+        copied: true,
+        title: nextIsOther
+          ? `已将 ${img.repository} 归入「其他镜像」并从主列表隐藏`
+          : `已将 ${img.repository} 移回推理框架主列表`,
+        detail: nextIsOther
+          ? '如需查看该镜像，可随时点击表格右下角「查看其他」。'
+          : '该镜像现已在主列表正常展示。',
+      });
+    } catch (e) {
+      setActionErr(e);
+    } finally {
+      setBusyKey('');
+    }
+  }
+
   async function handleSyncAllAccounts() {
     setBusyKey('sync-all');
     setActionErr(null);
@@ -433,49 +982,21 @@ export function DockerHubBoard({ me }: { me: Identity }) {
 
   return (
     <div className="dockerhub-board" data-testid="dockerhub-board">
-      {/* Top Toolbar: Search + Status Filter + Account Badge + Docker Submit CTA */}
-      <div className="dh-toolbar">
-        <form
-          className="filters"
-          onSubmit={e => {
-            e.preventDefault();
-            setSearch(queryInput.trim());
-          }}
-        >
-          <label className="search">
-            <Icon name="search" />
-            <input
-              aria-label="搜索镜像"
-              placeholder="搜索镜像名、Tag、描述、卡型、模型或提交人"
-              value={queryInput}
-              onChange={e => setQueryInput(e.target.value)}
-              maxLength={160}
-            />
-          </label>
-          <select
-            aria-label="镜像状态"
-            value={statusFilter}
-            onChange={e => setStatusFilter(e.target.value as 'all' | 'published' | 'pending')}
-          >
-            <option value="all">全部状态 ({stats.total ?? 0})</option>
-            <option value="published">已入库 ({stats.published ?? 0})</option>
-            <option value="pending">待提交 ({stats.pending ?? 0})</option>
-          </select>
-          <button className="button" type="submit">搜索</button>
+      {/* Row 1: Hub Switch Tabs (Left) + Relocated History/Registry/Account/Sync Controls (Right) */}
+      <div className="repo-hub-tabs-bar dh-top-strip" data-testid="repositories-hub-tabs">
+        {tabsSlot && <div className="dh-top-tabs-left">{tabsSlot}</div>}
+        <div className="row-actions dh-top-utility-bar" data-testid="dh-top-utility-bar">
           {multiVersionRepos.length > 0 && (
             <button
               type="button"
               className="button small"
               data-testid="dh-toggle-all-history"
               onClick={toggleAllHistory}
-              title={`当前共 ${repoGroups.length} 个镜像组、${images.length} 个版本；默认折叠历史版本`}
+              title={`当前共 ${repoGroups.length} 个推理镜像组、${filteredPrimaryImages.length} 个版本；默认折叠历史版本`}
             >
-              {allHistoryExpanded ? '收起全部历史' : `展开历史 (${images.length - repoGroups.length})`}
+              {allHistoryExpanded ? '收起全部历史' : `展开历史 (${historyHiddenCount})`}
             </button>
           )}
-        </form>
-
-        <div className="row-actions dh-toolbar-actions">
           <span className="tuning-pill mono" title="私有 DockerHub HTTPS 地址">
             🐳 {registryHost}
           </span>
@@ -514,6 +1035,116 @@ export function DockerHubBoard({ me }: { me: Identity }) {
               同步全员账号
             </button>
           )}
+        </div>
+      </div>
+
+      {/* Row 2: Search + Categorized Tag Filters (硬件生态 / 推理框架 / 模型 / 拓扑 / 标签) + Docker Submit CTA */}
+      <div className="dh-toolbar" data-testid="dh-filter-toolbar">
+        <form
+          className="filters dh-filter-form"
+          onSubmit={e => e.preventDefault()}
+        >
+          <label className="search dh-search-input">
+            <Icon name="search" />
+            <input
+              aria-label="搜索镜像"
+              placeholder="搜索镜像名、Tag、描述或标签"
+              value={queryInput}
+              onChange={e => setQueryInput(e.target.value)}
+              maxLength={160}
+            />
+          </label>
+
+          <select
+            aria-label="硬件生态筛选"
+            className={`dh-cat-select${hardwareFilter ? ' is-active' : ''}`}
+            data-testid="dh-filter-hardware"
+            value={hardwareFilter}
+            onChange={e => setHardwareFilter(e.target.value)}
+          >
+            <option value="">硬件生态</option>
+            {hardwareOptions.map(opt => (
+              <option key={opt.value} value={opt.value}>
+                {opt.value}{opt.count > 0 ? ` (${opt.count})` : ''}
+              </option>
+            ))}
+          </select>
+
+          <select
+            aria-label="推理框架筛选"
+            className={`dh-cat-select${frameworkFilter ? ' is-active' : ''}`}
+            data-testid="dh-filter-framework"
+            value={frameworkFilter}
+            onChange={e => setFrameworkFilter(e.target.value)}
+          >
+            <option value="">推理框架</option>
+            {frameworkOptions.map(opt => (
+              <option key={opt.value} value={opt.value}>
+                {opt.value}{opt.count > 0 ? ` (${opt.count})` : ''}
+              </option>
+            ))}
+          </select>
+
+          <select
+            aria-label="模型筛选"
+            className={`dh-cat-select dh-cat-select-model${modelFilter ? ' is-active' : ''}`}
+            data-testid="dh-filter-model"
+            value={modelFilter}
+            onChange={e => setModelFilter(e.target.value)}
+          >
+            <option value="">模型</option>
+            {modelOptions.map(opt => (
+              <option key={opt.value} value={opt.value}>
+                {opt.value} ({opt.count})
+              </option>
+            ))}
+          </select>
+
+          <select
+            aria-label="拓扑筛选"
+            className={`dh-cat-select${topologyFilter ? ' is-active' : ''}`}
+            data-testid="dh-filter-topology"
+            value={topologyFilter}
+            onChange={e => setTopologyFilter(e.target.value)}
+          >
+            <option value="">拓扑</option>
+            {topologyOptions.map(opt => (
+              <option key={opt.value} value={opt.value}>
+                {opt.value}{opt.count > 0 ? ` (${opt.count})` : ''}
+              </option>
+            ))}
+          </select>
+
+          {customTagOptions.length > 0 && (
+            <select
+              aria-label="自定义标签筛选"
+              className={`dh-cat-select${tagFilter ? ' is-active' : ''}`}
+              data-testid="dh-filter-tag"
+              value={tagFilter}
+              onChange={e => setTagFilter(e.target.value)}
+            >
+              <option value="">自定义标签</option>
+              {customTagOptions.map(opt => (
+                <option key={opt.text} value={opt.text}>
+                  {opt.text} ({opt.count})
+                </option>
+              ))}
+            </select>
+          )}
+
+          {hasActiveFilters && (
+            <button
+              type="button"
+              className="button small dh-filter-reset-btn"
+              data-testid="dh-filter-reset"
+              onClick={clearAllFilters}
+            >
+              清空筛选
+            </button>
+          )}
+        </form>
+
+        <div className="row-actions dh-toolbar-actions">
           {canWrite && (
             <button
               type="button"
@@ -601,8 +1232,10 @@ export function DockerHubBoard({ me }: { me: Identity }) {
             <Loading />
           ) : repoGroups.length === 0 ? (
             <Empty
-              title="暂无私有 DockerHub 镜像"
-              description="点击右上角「Docker 提交」登记镜像并一键复制登录推送命令，推送后刷新即自动入库。"
+              title={hasActiveFilters ? '当前筛选条件下无匹配镜像' : '暂无推理框架镜像'}
+              description={hasActiveFilters
+                ? '可以点击「清空筛选」恢复全部推理框架镜像列表。'
+                : '点击右上角「Docker 提交」登记镜像并一键复制登录推送命令，推送后刷新即自动入库。'}
             />
           ) : (
             <div className="table-scroll">
@@ -625,28 +1258,27 @@ export function DockerHubBoard({ me }: { me: Identity }) {
                 </thead>
                 <tbody>
                   {repoGroups.map(group => {
-                    const isHistoryOpen = Boolean(expandedRepos[group.key]) || (Boolean(search) && group.history.length > 0);
+                    const isHistoryOpen = Boolean(expandedRepos[group.key]) || (Boolean(searchNorm) && group.history.length > 0);
                     const renderImageRow = (img: Row, isHistory: boolean) => {
                       const rowKey = `${img.repository}:${img.tag}`;
                       const isPending = img.status === 'pending';
-                      const isExpanded = expandedKey === rowKey;
                       const canDelete = isPending && Boolean(img.id) && (isAdmin || img.created_by === me.member.id);
                       const descText = String(img.description || '').trim();
                       const usageText = String(img.usage_notes || '').trim();
-                      const descLines = descText
-                        ? descText.split('\n').map(s => s.trim()).filter(Boolean)
-                        : [];
-                      const firstBodyLine = descLines.find(l => !l.startsWith('#')) || descLines[0] || usageText.split('\n')[0] || '';
-                      const previewLine = firstBodyLine.replace(/^#+\s*/, '').replace(/^[-*]\s*/, '').trim();
-                      const hasRichMarkdown = /(?:^|\n)(?:#+\s|[-*+]\s|\d+\.\s|```|\|.+\|)|`[^`]+`|\*\*[^*]+\*\*/.test(descText);
-                      const isTruncated = previewLine.length > 90 || descLines.length > 1;
-                      const needsExpand = Boolean(usageText) || isTruncated || hasRichMarkdown;
+                      const previewText = buildUniformDescPreview(descText, usageText);
+                      const customTags = normalizeLabels(img.tags);
                       const metaFacts = [
                         img.size_bytes != null ? bytes(Number(img.size_bytes)) : null,
                         img.digest ? String(img.digest).replace(/^sha256:/, '').slice(0, 12) : null,
                         img.registry_created_at ? chineseDate(img.registry_created_at, true) : null,
                       ].filter(Boolean).join(' · ') || (isPending ? '等待终端或 Agent 执行推送命令' : '已同步自私有仓库');
-                      const hasAtomicChips = Boolean(img.architecture || img.hardware_target || img.task_ref);
+                      const explicitTopology = String(img.topology || '').trim();
+                      const customTagTextSet = new Set(customTags.map(t => t.text.toLowerCase()));
+                      const showHwChip = Boolean(img.hardware_target && !customTagTextSet.has(String(img.hardware_target).trim().toLowerCase()));
+                      const showTopoChip = Boolean(explicitTopology && !customTagTextSet.has(explicitTopology.toLowerCase()));
+                      const hasAtomicChips = Boolean(
+                        img.architecture || showHwChip || showTopoChip || img.task_ref || customTags.length > 0,
+                      );
                       const hasEnvLines = Boolean(img.model_target || img.framework_stack || img.source_image);
 
                       return (
@@ -705,8 +1337,24 @@ export function DockerHubBoard({ me }: { me: Identity }) {
                             {hasAtomicChips && (
                               <div className="dh-chip-row">
                                 {img.architecture && <span className="dh-chip is-neutral">{img.architecture}</span>}
-                                {img.hardware_target && <span className="dh-chip is-accent">{img.hardware_target}</span>}
+                                {showHwChip && <span className="dh-chip is-accent">{img.hardware_target}</span>}
+                                {showTopoChip && <span className="dh-chip is-topo">{explicitTopology}</span>}
                                 {img.task_ref && <span className="dh-chip is-info">{img.task_ref}</span>}
+                                {customTags.map(lbl => {
+                                  const isSelected = tagFilter.toLowerCase() === lbl.text.toLowerCase();
+                                  return (
+                                    <button
+                                      key={lbl.text}
+                                      type="button"
+                                      className={`dh-color-tag is-${lbl.color}${isSelected ? ' is-selected' : ''}`}
+                                      data-testid={`dh-tag-pill-${img.repository}-${img.tag}-${lbl.text}`}
+                                      title={isSelected ? '点击取消按此标签筛选' : `点击按标签「${lbl.text}」筛选`}
+                                      onClick={() => setTagFilter(cur => (cur.toLowerCase() === lbl.text.toLowerCase() ? '' : lbl.text))}
+                                    >
+                                      {lbl.text}
+                                    </button>
+                                  );
+                                })}
                               </div>
                             )}
                             {hasEnvLines && (
@@ -737,54 +1385,33 @@ export function DockerHubBoard({ me }: { me: Identity }) {
                           </td>
 
                           <td className="dh-cell-desc">
-                            {descText || usageText ? (
-                              <div>
-                                {!isExpanded || !needsExpand ? (
-                                  <div className="dh-desc-preview">
-                                    <span className="dh-desc-text">
-                                      {previewLine.slice(0, 90)}{isTruncated ? '…' : ''}
-                                    </span>
-                                    {needsExpand && (
-                                      <button
-                                        type="button"
-                                        className="dh-expand-link"
-                                        onClick={() => setExpandedKey(rowKey)}
-                                      >
-                                        展开说明 ▾
-                                      </button>
-                                    )}
-                                  </div>
-                                ) : (
-                                  <div className="dh-desc-expanded" data-testid={`dh-desc-expanded-${img.repository}-${img.tag}`}>
-                                    <div className="dh-desc-expanded-head">
-                                      <span>详细说明</span>
-                                      <button
-                                        type="button"
-                                        className="dh-expand-link is-collapse"
-                                        data-testid={`dh-collapse-${img.repository}-${img.tag}`}
-                                        onClick={() => setExpandedKey('')}
-                                      >
-                                        收起 ▴
-                                      </button>
-                                    </div>
-                                    <div className="dh-desc-expanded-body">
-                                      {descText && (
-                                        <div className="tuning-md">
-                                          <MarkdownDocument source={descText} />
-                                        </div>
-                                      )}
-                                      {usageText && (
-                                        <div className="tuning-md" style={descText ? { marginTop: 6, paddingTop: 6, borderTop: '1px dashed #e2dced' } : undefined}>
-                                          <div className="wb-qa-role-tag"><b>使用/启动备注：</b></div>
-                                          <MarkdownDocument source={usageText} />
-                                        </div>
-                                      )}
-                                    </div>
-                                  </div>
-                                )}
+                            {previewText ? (
+                              <div className="dh-desc-cell-box">
+                                <div
+                                  className="dh-desc-clamp dh-desc-clickable"
+                                  data-testid={`dh-desc-preview-${img.repository}-${img.tag}`}
+                                  onClick={() => setViewing(img)}
+                                  title="点击弹窗阅读完整 Markdown 说明"
+                                >
+                                  {previewText}
+                                </div>
+                                <div className="dh-desc-foot">
+                                  <button
+                                    type="button"
+                                    className="dh-expand-link"
+                                    data-testid={`dh-detail-${img.repository}-${img.tag}`}
+                                    onClick={() => setViewing(img)}
+                                  >
+                                    查看详情
+                                  </button>
+                                </div>
                               </div>
                             ) : (
-                              <span className="muted" style={{ fontSize: '.78rem' }}>暂无镜像描述，点击「编辑」可补充规范说明</span>
+                              <div className="dh-desc-cell-box">
+                                <div className="dh-desc-clamp is-empty">
+                                  暂无镜像描述，点击「编辑」可补充规范说明
+                                </div>
+                              </div>
                             )}
                           </td>
 
@@ -861,16 +1488,51 @@ export function DockerHubBoard({ me }: { me: Identity }) {
               </table>
             </div>
           )}
+
+          {/* Subtle bottom footer with unobtrusive "查看其他" text link */}
+          {!board.isPending && (
+            <div className="dh-table-footer" data-testid="dh-table-footer">
+              <span className="dh-footer-stat">
+                推理镜像 · {repoGroups.length} 组 / {filteredPrimaryImages.length} 个版本
+              </span>
+              <button
+                type="button"
+                className="dh-other-link"
+                data-testid="dh-view-other-btn"
+                onClick={() => setOtherModalOpen(true)}
+                title="查看已自动归类隐藏的软件/工具类镜像（如 codexweb 等）"
+              >
+                查看其他{otherRepoGroups.length > 0 ? ` (${otherRepoGroups.length})` : ''}
+              </button>
+            </div>
+          )}
         </Panel>
       </div>
+
+      {/* Modal 0: Other / Software Images Modal ("查看其他") */}
+      {otherModalOpen && (
+        <DockerOtherImagesModal
+          groups={otherRepoGroups}
+          totalCount={otherImages.length}
+          canWrite={canWrite}
+          busyKey={busyKey}
+          escapeDisabled={Boolean(viewing || editing)}
+          onClose={() => setOtherModalOpen(false)}
+          onPull={img => void handlePull(img)}
+          onView={img => setViewing(img)}
+          onEdit={img => setEditing(img)}
+          onRestoreToMain={img => void handleToggleVisibility(img, false, true)}
+        />
+      )}
 
       {/* Modal 1: Docker Submit Modal */}
       {submitOpen && (
         <DockerImageModal
           mode="submit"
-          existingImages={inheritPoolImages}
+          existingImages={allImages}
           registryHost={registryHost}
           defaultTemplate={defaultTemplate}
+          defaultUsageTemplate={defaultUsageTemplate}
           onClose={() => setSubmitOpen(false)}
           onSubmitted={async res => {
             const cmd = String(res.push_command || '');
@@ -892,17 +1554,40 @@ export function DockerHubBoard({ me }: { me: Identity }) {
         />
       )}
 
-      {/* Modal 2: Edit Image Configuration Modal */}
+      {/* Modal 2: Spacious Markdown Image Detail Reader Modal */}
+      {viewing && (
+        <DockerDetailModal
+          img={viewing}
+          registryHost={registryHost}
+          canWrite={canWrite}
+          pullBusy={busyKey === `pull:${viewing.repository}:${viewing.tag}`}
+          escapeDisabled={Boolean(editing)}
+          onClose={() => setViewing(null)}
+          onPull={() => void handlePull(viewing)}
+          onEdit={() => setEditing(viewing)}
+        />
+      )}
+
+      {/* Modal 3: Edit Image Configuration Modal */}
       {editing && (
         <DockerImageModal
           mode="edit"
           initial={editing}
+          existingImages={allImages}
           registryHost={registryHost}
           defaultTemplate={defaultTemplate}
+          defaultUsageTemplate={defaultUsageTemplate}
           onClose={() => setEditing(null)}
           onSaved={async res => {
             const updated = res.image || res;
+            const prevEditing = editing;
             setEditing(null);
+            setViewing(cur => {
+              if (!cur) return cur;
+              const matchesCur = (cur.repository === prevEditing.repository && cur.tag === prevEditing.tag)
+                || (cur.repository === updated.repository && cur.tag === updated.tag);
+              return matchesCur ? { ...cur, ...updated } : cur;
+            });
             setBanner({
               kind: 'info',
               copied: true,
@@ -913,12 +1598,444 @@ export function DockerHubBoard({ me }: { me: Identity }) {
                 ? '已零拷贝联动更新私有 DockerHub 服务器上的真实镜像名与 Tag（原旧 Tag 已移除，不影响共享同层摘要的其他版本），新地址立即可拉取。'
                 : res.renamed
                   ? '已更新待提交镜像的登记名称与 Tag，可点击「复制提交命令」获取最新推送命令。'
-                  : '镜像描述与硬件/框架适配配置已更新并向团队成员可见。',
+                  : '镜像描述、标签与硬件/框架适配配置已更新并向团队成员可见。',
             });
             await refreshBoard(Boolean(res.renamed));
           }}
         />
       )}
+    </div>
+  );
+}
+
+function DockerOtherImagesModal({
+  groups,
+  totalCount,
+  canWrite,
+  busyKey,
+  escapeDisabled = false,
+  onClose,
+  onPull,
+  onView,
+  onEdit,
+  onRestoreToMain,
+}: {
+  groups: RepoVersionGroup[];
+  totalCount: number;
+  canWrite: boolean;
+  busyKey: string;
+  escapeDisabled?: boolean;
+  onClose: () => void;
+  onPull: (img: Row) => void;
+  onView: (img: Row) => void;
+  onEdit: (img: Row) => void;
+  onRestoreToMain: (img: Row) => void;
+}) {
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    if (escapeDisabled) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose, escapeDisabled]);
+
+  return (
+    <div className="am-modal-backdrop dh-other-backdrop">
+      <div
+        className="am-compact-modal dh-other-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="其他镜像（软件与工具类）"
+        data-testid="dockerhub-other-modal"
+      >
+        <div className="am-modal-head dh-detail-head">
+          <div className="dh-detail-head-main">
+            <div className="dh-detail-title-row">
+              <strong className="dh-detail-title">其他镜像（软件 / 工具类）</strong>
+              <span className="dh-chip is-muted">{groups.length} 组 · {totalCount} 个版本</span>
+            </div>
+            <div style={{ fontSize: 12, color: '#6f6690' }}>
+              主列表默认仅展示推理框架镜像；此处展示扫描到的软件工具类或手工归入「其他」的镜像，可正常拉取、查看说明或一键移回主列表。
+            </div>
+          </div>
+          <button
+            type="button"
+            className="button icon-button"
+            aria-label="关闭其他镜像窗口"
+            data-testid="dockerhub-other-close-btn"
+            onClick={onClose}
+          >
+            <Icon name="close" />
+          </button>
+        </div>
+
+        <div className="am-modal-body dh-other-body">
+          {groups.length === 0 ? (
+            <Empty
+              title="暂无其他隐藏镜像"
+              description="编辑任意镜像并勾选「归入其他镜像」，或推送软件工具类镜像（如 codexweb）后将自动收纳于此。"
+            />
+          ) : (
+            <div className="table-scroll">
+              <table className="table dh-other-table" aria-label="其他镜像列表" data-testid="dockerhub-other-table">
+                <thead>
+                  <tr>
+                    <th style={{ width: '30%' }}>镜像与版本</th>
+                    <th style={{ width: '24%' }}>架构与标签</th>
+                    <th style={{ width: '24%' }}>说明</th>
+                    <th style={{ width: '22%' }}>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {groups.map(group => {
+                    const isOpen = Boolean(expanded[group.key]);
+                    const renderOtherRow = (img: Row, isHistory: boolean) => {
+                      const rowKey = `${img.repository}:${img.tag}`;
+                      const previewText = buildUniformDescPreview(String(img.description || ''), String(img.usage_notes || ''));
+                      const labels = normalizeLabels(img.tags);
+                      const metaFacts = [
+                        img.size_bytes != null ? bytes(Number(img.size_bytes)) : null,
+                        img.digest ? String(img.digest).replace(/^sha256:/, '').slice(0, 12) : null,
+                        img.registry_created_at ? chineseDate(img.registry_created_at, true) : null,
+                      ].filter(Boolean).join(' · ') || '私有仓库同步';
+                      return (
+                        <tr
+                          key={rowKey}
+                          className={isHistory ? 'dh-history-row' : 'dh-latest-row'}
+                          data-testid={`dh-other-row-${img.repository}-${img.tag}`}
+                        >
+                          <td className="dh-cell-image">
+                            <div className={isHistory ? 'dh-image-head is-history' : 'dh-image-head'}>
+                              {isHistory && <span className="dh-tree-glyph" aria-hidden="true">↳</span>}
+                              <div className="dh-image-title" title={String(img.image_ref || '')}>
+                                {!isHistory ? (
+                                  <>
+                                    <strong className="dh-repo-name">{img.repository}</strong>
+                                    <span className="dh-tag-colon">:</span>
+                                    <span className="dh-tag-name">{img.tag}</span>
+                                  </>
+                                ) : (
+                                  <span className="dh-tag-name is-history">{img.tag}</span>
+                                )}
+                              </div>
+                            </div>
+                            <div className={isHistory ? 'dh-image-badges is-history' : 'dh-image-badges'}>
+                              <span className={`dh-chip ${img.status === 'pending' ? 'is-warn' : 'is-ok'}`}>
+                                {img.status === 'pending' ? '待提交' : '已入库'}
+                              </span>
+                              {!isHistory && group.history.length > 0 && (
+                                <button
+                                  type="button"
+                                  className={`dh-history-toggle ${isOpen ? 'is-open' : ''}`}
+                                  data-testid={`dh-other-history-toggle-${group.key}`}
+                                  onClick={() => setExpanded(prev => ({ ...prev, [group.key]: !prev[group.key] }))}
+                                >
+                                  {isOpen ? `▾ 收起历史 (${group.history.length})` : `▸ 历史版本 (${group.history.length})`}
+                                </button>
+                              )}
+                            </div>
+                            <div className={isHistory ? 'dh-image-meta is-history' : 'dh-image-meta'}>{metaFacts}</div>
+                          </td>
+                          <td>
+                            <div className="dh-chip-row">
+                              {img.architecture && <span className="dh-chip is-neutral">{img.architecture}</span>}
+                              {img.hardware_target && <span className="dh-chip is-accent">{img.hardware_target}</span>}
+                              {labels.map(lbl => (
+                                <span key={lbl.text} className={`dh-color-tag is-${lbl.color}`}>{lbl.text}</span>
+                              ))}
+                              {!img.architecture && !img.hardware_target && labels.length === 0 && (
+                                <span className="muted" style={{ fontSize: '.78rem' }}>—</span>
+                              )}
+                            </div>
+                          </td>
+                          <td>
+                            {previewText ? (
+                              <div className="dh-desc-cell-box is-compact">
+                                <div className="dh-desc-clamp is-2line dh-desc-clickable" onClick={() => onView(img)}>
+                                  {previewText}
+                                </div>
+                                <div className="dh-desc-foot">
+                                  <button type="button" className="dh-expand-link" onClick={() => onView(img)}>查看详情</button>
+                                </div>
+                              </div>
+                            ) : (
+                              <span className="muted" style={{ fontSize: '.78rem' }}>暂无描述</span>
+                            )}
+                          </td>
+                          <td className="dh-cell-actions">
+                            <div className="row-actions">
+                              <button
+                                type="button"
+                                className="button small primary"
+                                disabled={Boolean(busyKey)}
+                                data-testid={`dh-other-pull-${img.repository}-${img.tag}`}
+                                onClick={() => onPull(img)}
+                              >
+                                {busyKey === `pull:${rowKey}` ? '复制中…' : '拉取'}
+                              </button>
+                              {canWrite && (
+                                <button
+                                  type="button"
+                                  className="button small"
+                                  disabled={Boolean(busyKey)}
+                                  data-testid={`dh-other-edit-${img.repository}-${img.tag}`}
+                                  onClick={() => onEdit(img)}
+                                >
+                                  编辑
+                                </button>
+                              )}
+                              {canWrite && !isHistory && (
+                                <button
+                                  type="button"
+                                  className="button small"
+                                  disabled={Boolean(busyKey)}
+                                  data-testid={`dh-other-restore-${img.repository}`}
+                                  onClick={() => onRestoreToMain(img)}
+                                  title="将该仓库移回推理框架主列表展示"
+                                >
+                                  移回主表
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    };
+
+                    return (
+                      <Fragment key={group.key}>
+                        {renderOtherRow(group.latest, false)}
+                        {isOpen && group.history.map(h => renderOtherRow(h, true))}
+                      </Fragment>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+
+        <div className="am-modal-foot dh-detail-foot">
+          <span className="dh-detail-char-stat muted">主列表聚焦推理框架镜像，工具软件类镜像收纳在此。</span>
+          <button type="button" className="button" onClick={onClose}>关闭</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function DockerDetailModal({
+  img,
+  registryHost,
+  canWrite,
+  pullBusy,
+  escapeDisabled = false,
+  onClose,
+  onPull,
+  onEdit,
+}: {
+  img: Row;
+  registryHost: string;
+  canWrite: boolean;
+  pullBusy: boolean;
+  escapeDisabled?: boolean;
+  onClose: () => void;
+  onPull: () => void;
+  onEdit: () => void;
+}) {
+  const [refCopied, setRefCopied] = useState(false);
+  const [mdCopied, setMdCopied] = useState(false);
+  const isPending = img.status === 'pending';
+  const descText = String(img.description || '').trim();
+  const usageText = String(img.usage_notes || '').trim();
+  const customTags = normalizeLabels(img.tags);
+  const imageRef = String(img.image_ref || `${registryHost}/${img.repository}:${img.tag}`);
+  const fullMarkdown = useMemo(() => buildImageDetailMarkdown(img, registryHost), [img, registryHost]);
+  const metaFacts = [
+    img.size_bytes != null ? bytes(Number(img.size_bytes)) : null,
+    img.digest ? String(img.digest).replace(/^sha256:/, '').slice(0, 12) : null,
+    img.registry_created_at ? `推送 ${chineseDate(img.registry_created_at, true)}` : null,
+    img.created_by_name ? `维护 ${img.created_by_name}` : null,
+    img.updated_at ? `更新 ${chineseDate(img.updated_at, true)}` : null,
+  ].filter(Boolean);
+
+  useEffect(() => {
+    if (escapeDisabled) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose, escapeDisabled]);
+
+  async function handleCopyRef() {
+    const ok = await copyTextReliable(imageRef);
+    if (ok) {
+      setRefCopied(true);
+      window.setTimeout(() => setRefCopied(false), 1800);
+    }
+  }
+
+  async function handleCopyMarkdown() {
+    const ok = await copyTextReliable(fullMarkdown);
+    if (ok) {
+      setMdCopied(true);
+      window.setTimeout(() => setMdCopied(false), 2000);
+    }
+  }
+
+  return (
+    <div className="am-modal-backdrop dh-detail-backdrop">
+      <div
+        className="am-compact-modal dh-detail-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label={`镜像详情 ${img.repository}:${img.tag}`}
+        data-testid="dockerhub-detail-modal"
+      >
+        <div className="am-modal-head dh-detail-head">
+          <div className="dh-detail-head-main">
+            <div className="dh-detail-title-row">
+              <strong className="dh-detail-title">
+                <span>{img.repository}</span>
+                <span className="dh-tag-colon">:</span>
+                <span className="dh-detail-tag">{img.tag}</span>
+              </strong>
+              <span className={`dh-chip ${isPending ? 'is-warn' : 'is-ok'}`}>
+                {isPending ? '待提交' : '已入库'}
+              </span>
+              {img.architecture && <span className="dh-chip is-neutral">{img.architecture}</span>}
+              {img.hardware_target && !customTags.some(t => t.text.toLowerCase() === String(img.hardware_target).trim().toLowerCase()) && (
+                <span className="dh-chip is-accent">{img.hardware_target}</span>
+              )}
+              {img.topology && !customTags.some(t => t.text.toLowerCase() === String(img.topology).trim().toLowerCase()) && (
+                <span className="dh-chip is-topo">{img.topology}</span>
+              )}
+              {img.task_ref && <span className="dh-chip is-info">{img.task_ref}</span>}
+              {customTags.map(lbl => (
+                <span key={lbl.text} className={`dh-color-tag is-${lbl.color}`}>{lbl.text}</span>
+              ))}
+            </div>
+            <div className="dh-detail-ref-row">
+              <code className="dh-detail-ref-code" title={imageRef}>{imageRef}</code>
+              <button
+                type="button"
+                className="dh-detail-copy-ref"
+                onClick={() => void handleCopyRef()}
+              >
+                {refCopied ? '已复制地址' : '复制地址'}
+              </button>
+            </div>
+          </div>
+          <button
+            type="button"
+            className="button icon-button"
+            aria-label="关闭详情窗口"
+            data-testid="dockerhub-detail-close-btn"
+            onClick={onClose}
+          >
+            <Icon name="close" />
+          </button>
+        </div>
+
+        {(img.model_target || img.framework_stack || img.source_image || metaFacts.length > 0) && (
+          <div className="dh-detail-meta-strip">
+            {img.model_target && (
+              <div className="dh-detail-meta-item">
+                <span className="dh-detail-meta-k">适用模型</span>
+                <span className="dh-detail-meta-v">{img.model_target}</span>
+              </div>
+            )}
+            {img.framework_stack && (
+              <div className="dh-detail-meta-item">
+                <span className="dh-detail-meta-k">框架 / 依赖</span>
+                <span className="dh-detail-meta-v">{img.framework_stack}</span>
+              </div>
+            )}
+            {img.source_image && (
+              <div className="dh-detail-meta-item">
+                <span className="dh-detail-meta-k">源镜像</span>
+                <span className="dh-detail-meta-v mono">{img.source_image}</span>
+              </div>
+            )}
+            {metaFacts.length > 0 && (
+              <div className="dh-detail-meta-facts">{metaFacts.join(' · ')}</div>
+            )}
+          </div>
+        )}
+
+        <div className="am-modal-body dh-detail-body" data-testid="dockerhub-detail-body">
+          <div className="dh-detail-body-bar">
+            <button
+              type="button"
+              className={`dh-detail-copy-md-btn${mdCopied ? ' is-copied' : ''}`}
+              data-testid="dockerhub-detail-copy-md-btn"
+              onClick={() => void handleCopyMarkdown()}
+              title="一键复制完整镜像说明为 Markdown 源码（含镜像名、地址、模型、框架依赖、标签、正文描述及使用备注）"
+            >
+              {mdCopied ? '✓ 已复制 Markdown' : '📋 复制'}
+            </button>
+          </div>
+
+          {descText ? (
+            <section className="dh-detail-section" data-testid="dockerhub-detail-desc">
+              <div className="dh-detail-doc tuning-md">
+                <MarkdownDocument source={descText} />
+              </div>
+            </section>
+          ) : null}
+
+          {usageText ? (
+            <section
+              className={`dh-detail-section dh-detail-usage${descText ? ' has-sep' : ''}`}
+              data-testid="dockerhub-detail-usage"
+            >
+              <div className="dh-detail-section-label">启动命令 / 挂载与使用备注</div>
+              <div className="dh-detail-doc tuning-md">
+                <MarkdownDocument source={usageText} />
+              </div>
+            </section>
+          ) : null}
+
+          {!descText && !usageText && (
+            <div className="tuning-summary-box muted">
+              暂无镜像描述与使用备注，点击下方「编辑」即可补充不限字数的 Markdown 说明文档。
+            </div>
+          )}
+        </div>
+
+        <div className="am-modal-foot dh-detail-foot">
+          <span className="dh-detail-char-stat muted">
+            {descText ? `描述 ${descText.length.toLocaleString()} 字` : '无描述'}
+            {usageText ? ` · 备注 ${usageText.length.toLocaleString()} 字` : ''}
+          </span>
+          <div className="row-actions">
+            <button
+              type="button"
+              className="button primary"
+              disabled={pullBusy}
+              data-testid="dockerhub-detail-pull-btn"
+              onClick={onPull}
+            >
+              {pullBusy ? '复制中…' : '拉取镜像'}
+            </button>
+            {canWrite && (
+              <button
+                type="button"
+                className="button"
+                data-testid="dockerhub-detail-edit-btn"
+                onClick={onEdit}
+              >
+                编辑
+              </button>
+            )}
+            <button type="button" className="button" onClick={onClose}>关闭</button>
+          </div>
+        </div>
+      </div>
     </div>
   );
 }
@@ -929,6 +2046,7 @@ function DockerImageModal({
   existingImages = [],
   registryHost,
   defaultTemplate,
+  defaultUsageTemplate,
   onClose,
   onSubmitted,
   onSaved,
@@ -938,6 +2056,7 @@ function DockerImageModal({
   existingImages?: Row[];
   registryHost: string;
   defaultTemplate: string;
+  defaultUsageTemplate: string;
   onClose: () => void;
   onSubmitted?: (res: Row) => Promise<void>;
   onSaved?: (img: Row) => Promise<void>;
@@ -953,19 +2072,108 @@ function DockerImageModal({
   const [hardwareTarget, setHardwareTarget] = useState(String(initial?.hardware_target || 'Ascend 910C'));
   const [frameworkStack, setFrameworkStack] = useState(String(initial?.framework_stack || ''));
   const [modelTarget, setModelTarget] = useState(String(initial?.model_target || ''));
+  const [topology, setTopology] = useState(String(initial?.topology || ''));
   const [taskRef, setTaskRef] = useState(String(initial?.task_ref || ''));
-  const [description, setDescription] = useState(
-    String(initial?.description || '').trim() || (isEdit ? '' : defaultTemplate),
-  );
+  const [tags, setTags] = useState<DockerLabel[]>(() => normalizeLabels(initial?.tags));
+  const [newTagText, setNewTagText] = useState('');
+  const [newTagColor, setNewTagColor] = useState<DockerLabelColor>('purple');
+  const [newTagCategory, setNewTagCategory] = useState<DockerLabelCategory>('custom');
+  const [isOther, setIsOther] = useState<boolean>(() => Boolean(initial?.is_other));
+  const [isOtherTouched, setIsOtherTouched] = useState<boolean>(isEdit);
+  const [description, setDescription] = useState(String(initial?.description || '').trim());
   const [usageNotes, setUsageNotes] = useState(String(initial?.usage_notes || ''));
+  const [tplCopied, setTplCopied] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<unknown>(null);
 
+  const descSpecPlaceholder = defaultTemplate || FALLBACK_DESCRIPTION_SPEC_TEMPLATE;
+  const usageSpecPlaceholder = defaultUsageTemplate || FALLBACK_USAGE_NOTES_SPEC_TEMPLATE;
+
+  async function handleCopyDualTemplate() {
+    const ok = await copyTextReliable(buildDualSpecTemplateForAgent(descSpecPlaceholder, usageSpecPlaceholder));
+    if (ok) {
+      setTplCopied(true);
+      window.setTimeout(() => setTplCopied(false), 2000);
+    }
+  }
+
   const [inheritMenu, setInheritMenu] = useState<null | 'repo' | 'tag'>(null);
   const [tagMenuShowAll, setTagMenuShowAll] = useState(false);
-  const [inheritedFrom, setInheritedFrom] = useState<null | { ref: string; nextTag: string }>(null);
+  const [inheritedFrom, setInheritedFrom] = useState<null | { ref: string; nextTag: string; tagNames: string[] }>(null);
   const repoPickerRef = useRef<HTMLDivElement | null>(null);
   const tagPickerRef = useRef<HTMLDivElement | null>(null);
+
+  const hardwareSuggestions = useMemo(() => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const img of existingImages) {
+      for (const h of extractImageHardwares(img)) {
+        const k = h.toLowerCase();
+        if (seen.has(k)) continue;
+        seen.add(k);
+        out.push(h);
+      }
+    }
+    return out;
+  }, [existingImages]);
+
+  const topologySuggestions = useMemo(() => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const img of existingImages) {
+      for (const t of extractImageTopologies(img)) {
+        const k = t.toLowerCase();
+        if (seen.has(k)) continue;
+        seen.add(k);
+        out.push(t);
+      }
+    }
+    return out;
+  }, [existingImages]);
+
+  const quickPresetLabels = useMemo(() => {
+    const out: DockerLabel[] = [];
+    const seen = new Set<string>();
+    const add = (lbl: DockerLabel) => {
+      const k = lbl.text.toLowerCase();
+      if (seen.has(k)) return;
+      seen.add(k);
+      out.push(lbl);
+    };
+    // Prioritize labels already used across team images, then append compact starter presets
+    for (const img of existingImages) {
+      for (const lbl of normalizeLabels(img.tags)) add(lbl);
+    }
+    for (const p of PRESET_COLOR_LABELS) add(p);
+    return out.slice(0, 18);
+  }, [existingImages]);
+
+  function addCustomTag(textRaw = newTagText, color: DockerLabelColor = newTagColor, category: DockerLabelCategory = newTagCategory) {
+    const clean = textRaw.trim().slice(0, 48);
+    if (!clean) return;
+    setTags(prev => {
+      if (prev.some(t => t.text.toLowerCase() === clean.toLowerCase())) {
+        return prev.map(t => (t.text.toLowerCase() === clean.toLowerCase() ? { text: clean, color, category } : t));
+      }
+      if (prev.length >= 24) return prev;
+      return [...prev, { text: clean, color, category }];
+    });
+    if (textRaw === newTagText) setNewTagText('');
+  }
+
+  function removeCustomTag(text: string) {
+    setTags(prev => prev.filter(t => t.text.toLowerCase() !== text.toLowerCase()));
+  }
+
+  function togglePresetTag(preset: DockerLabel) {
+    setTags(prev => {
+      if (prev.some(t => t.text.toLowerCase() === preset.text.toLowerCase())) {
+        return prev.filter(t => t.text.toLowerCase() !== preset.text.toLowerCase());
+      }
+      if (prev.length >= 24) return prev;
+      return [...prev, preset];
+    });
+  }
 
   const sortedExistingImages = useMemo(
     () => [...existingImages].sort(compareDockerImageVersions),
@@ -985,7 +2193,6 @@ function DockerImageModal({
     return m;
   }, [sortedExistingImages]);
 
-  // Unique repositories sorted by most recent version
   const repoInheritOptions = useMemo(() => {
     const byRepo = new Map<string, Row[]>();
     for (const img of sortedExistingImages) {
@@ -998,8 +2205,10 @@ function DockerImageModal({
     const out: { repository: string; latest: Row; count: number; nextTag: string }[] = [];
     for (const [repoName, items] of byRepo.entries()) {
       const sorted = [...items].sort(compareDockerImageVersions);
-      // Prefer latest non-alias tag with rich metadata as inheritance base
-      const bestBase = sorted.find(x => !PURE_ALIAS_TAG_RE.test(String(x.tag || '').trim())) || sorted[0];
+      const nonAlias = sorted.filter(x => !PURE_ALIAS_TAG_RE.test(String(x.tag || '').trim()));
+      const bestBase = nonAlias.find(x => normalizeLabels(x.tags ?? x.tags_json).length > 0 || String(x.description || '').trim())
+        || nonAlias[0]
+        || sorted[0];
       const existingTags = sorted.map(x => String(x.tag || '').trim()).filter(Boolean);
       out.push({
         repository: repoName,
@@ -1052,12 +2261,35 @@ function DockerImageModal({
     }
     setFrameworkStack(String(srcImg.framework_stack || ''));
     setModelTarget(String(srcImg.model_target || ''));
+    setTopology(String(srcImg.topology || ''));
+
+    // Inherit custom color labels directly from chosen version; if empty, inherit from latest tagged version in the same series
+    let inheritedLabels = normalizeLabels(srcImg.tags ?? srcImg.tags_json);
+    if (inheritedLabels.length === 0) {
+      const targetSeries = extractTagSeriesVariant(nextRepo, srcTag);
+      const siblingWithTags = sortedExistingImages.find(cand => {
+        if (String(cand.repository || '').trim().toLowerCase() !== nextRepo.toLowerCase()) return false;
+        if (extractTagSeriesVariant(nextRepo, String(cand.tag || '')) !== targetSeries) return false;
+        return normalizeLabels(cand.tags ?? cand.tags_json).length > 0;
+      });
+      if (siblingWithTags) {
+        inheritedLabels = normalizeLabels(siblingWithTags.tags ?? siblingWithTags.tags_json);
+      }
+    }
+    setTags(inheritedLabels);
+    setNewTagText('');
+    setIsOther(Boolean(srcImg.is_other));
+    setIsOtherTouched(true);
     const inheritedDesc = String(srcImg.description || '').trim();
     if (inheritedDesc) {
       setDescription(inheritedDesc);
     }
     setUsageNotes(String(srcImg.usage_notes || ''));
-    setInheritedFrom({ ref: `${nextRepo}:${srcTag}`, nextTag });
+    setInheritedFrom({
+      ref: `${nextRepo}:${srcTag}`,
+      nextTag,
+      tagNames: inheritedLabels.map(t => t.text),
+    });
     setInheritMenu(null);
     setErr(null);
   }
@@ -1071,7 +2303,11 @@ function DockerImageModal({
     setHardwareTarget('Ascend 910C');
     setFrameworkStack('');
     setModelTarget('');
-    setDescription(defaultTemplate);
+    setTopology('');
+    setTags([]);
+    setIsOther(false);
+    setIsOtherTouched(false);
+    setDescription('');
     setUsageNotes('');
     setInheritedFrom(null);
     setInheritMenu(null);
@@ -1108,6 +2344,11 @@ function DockerImageModal({
     setBusy(true);
     setErr(null);
     try {
+      // Auto-commit any pending text typed into the label input so it is never silently dropped on submit
+      const pendingTagText = newTagText.trim().slice(0, 48);
+      const finalTags = pendingTagText
+        ? normalizeLabels([...tags, { text: pendingTagText, color: newTagColor, category: newTagCategory }])
+        : tags;
       const payload = {
         repository: repository.trim(),
         tag: tag.trim(),
@@ -1116,9 +2357,12 @@ function DockerImageModal({
         hardware_target: hardwareTarget.trim(),
         framework_stack: frameworkStack.trim(),
         model_target: modelTarget.trim(),
+        topology: topology.trim(),
         task_ref: taskRef.trim(),
         description: description.trim(),
         usage_notes: usageNotes.trim(),
+        tags: finalTags,
+        is_other: isOther,
         ...(isEdit ? { original_repository: origRepo, original_tag: origTag } : {}),
         ...(isEdit && initial?.version ? { expected_version: Number(initial.version) } : {}),
       };
@@ -1141,9 +2385,9 @@ function DockerImageModal({
     : `${registryHost}/<镜像名>:<Tag>`;
 
   return (
-    <div className="am-modal-backdrop">
+    <div className="am-modal-backdrop dh-edit-backdrop">
       <div
-        className="am-compact-modal wide"
+        className="am-compact-modal wide dh-edit-modal"
         role="dialog"
         aria-modal="true"
         aria-label={isEdit ? '编辑 Docker 镜像配置' : 'Docker 提交'}
@@ -1170,7 +2414,13 @@ function DockerImageModal({
                     required
                     disabled={busy}
                     value={repository}
-                    onChange={e => setRepository(e.target.value)}
+                    onChange={e => {
+                      const val = e.target.value;
+                      setRepository(val);
+                      if (!isOtherTouched) {
+                        setIsOther(DEFAULT_OTHER_REPO_RE.test(val.trim().toLowerCase()));
+                      }
+                    }}
                     placeholder="规范：<框架-环境>，如 sglang-a3、sglang-fusion-a3、codexweb"
                     className={!isEdit ? 'has-inherit-btn' : undefined}
                   />
@@ -1180,7 +2430,7 @@ function DockerImageModal({
                       className={`dh-inherit-btn${inheritMenu === 'repo' ? ' active' : ''}`}
                       data-testid="dh-inherit-repo-btn"
                       disabled={busy || repoInheritOptions.length === 0}
-                      title={repoInheritOptions.length > 0 ? '从已有仓库继承名称、今日自动递增 Tag 及上一版全部配置与描述' : '当前仓库暂无可继承的已有镜像'}
+                      title={repoInheritOptions.length > 0 ? '从已有仓库继承名称、今日自动递增 Tag 及上一版全部配置、标签与描述' : '当前仓库暂无可继承的已有镜像'}
                       onClick={() => setInheritMenu(prev => (prev === 'repo' ? null : 'repo'))}
                     >
                       继承
@@ -1217,6 +2467,13 @@ function DockerImageModal({
                                   || String(opt.latest.description || '').replace(/\s+/g, ' ').slice(0, 72)}
                               </div>
                             )}
+                            {normalizeLabels(opt.latest.tags ?? opt.latest.tags_json).length > 0 && (
+                              <div className="dh-inherit-pop-tags">
+                                {normalizeLabels(opt.latest.tags ?? opt.latest.tags_json).slice(0, 5).map(lbl => (
+                                  <span key={lbl.text} className={`dh-color-tag is-${lbl.color}`}>{lbl.text}</span>
+                                ))}
+                              </div>
+                            )}
                           </button>
                         ))}
                       </div>
@@ -1241,7 +2498,7 @@ function DockerImageModal({
                       className={`dh-inherit-btn${inheritMenu === 'tag' ? ' active' : ''}`}
                       data-testid="dh-inherit-tag-btn"
                       disabled={busy || sortedExistingImages.length === 0}
-                      title={sortedExistingImages.length > 0 ? '套用已有版本并自动生成今日日期与下一个修订号，同时继承全部描述与配置' : '当前仓库暂无可继承的已有版本'}
+                      title={sortedExistingImages.length > 0 ? '套用已有版本并自动生成今日日期与下一个修订号，同时继承全部描述、标签与配置' : '当前仓库暂无可继承的已有版本'}
                       onClick={() => {
                         setTagMenuShowAll(false);
                         setInheritMenu(prev => (prev === 'tag' ? null : 'tag'));
@@ -1297,6 +2554,13 @@ function DockerImageModal({
                                   : String(opt.img.description || '').replace(/\s+/g, ' ').slice(0, 72)}
                               </div>
                             )}
+                            {normalizeLabels(opt.img.tags ?? opt.img.tags_json).length > 0 && (
+                              <div className="dh-inherit-pop-tags">
+                                {normalizeLabels(opt.img.tags ?? opt.img.tags_json).slice(0, 5).map(lbl => (
+                                  <span key={lbl.text} className={`dh-color-tag is-${lbl.color}`}>{lbl.text}</span>
+                                ))}
+                              </div>
+                            )}
                           </button>
                         ))}
                       </div>
@@ -1309,7 +2573,8 @@ function DockerImageModal({
             {!isEdit && inheritedFrom && (
               <div className="dh-inherit-banner" data-testid="dockerhub-inherit-notice">
                 <span>
-                  🧬 已继承自 <code className="mono">{inheritedFrom.ref}</code>：已自动生成今日修订 <b className="mono">{inheritedFrom.nextTag}</b>，并带入上一版本的全部配置与描述说明，可直接修改后提交。
+                  🧬 已继承自 <code className="mono">{inheritedFrom.ref}</code>：已自动生成今日修订 <b className="mono">{inheritedFrom.nextTag}</b>，并带入上一版本的全部配置与描述说明
+                  {inheritedFrom.tagNames.length > 0 ? `（含 ${inheritedFrom.tagNames.length} 个标签：${inheritedFrom.tagNames.join('、')}）` : ''}，可直接修改后提交。
                 </span>
                 <button type="button" className="dh-inherit-reset-btn" data-testid="dh-inherit-reset-btn" onClick={resetToBlankTemplate}>
                   重置为空白模板
@@ -1346,7 +2611,7 @@ function DockerImageModal({
               </Field>
             </div>
 
-            <div className="tuning-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))' }}>
+            <div className="tuning-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))' }}>
               <Field label="CPU 架构">
                 <select name="architecture" disabled={busy} value={architecture} onChange={e => setArchitecture(e.target.value)}>
                   <option value="arm64">arm64 (aarch64)</option>
@@ -1355,14 +2620,18 @@ function DockerImageModal({
                   <option value="">其他 / 自动识别</option>
                 </select>
               </Field>
-              <Field label="适配硬件 / 卡型">
+              <Field label="硬件生态 / 卡型">
                 <input
                   name="hardware_target"
+                  list="dh-hardware-datalist"
                   disabled={busy}
                   value={hardwareTarget}
                   onChange={e => setHardwareTarget(e.target.value)}
-                  placeholder="例如 Ascend 910C / 910B1 / GPU / CPU"
+                  placeholder="例如 Ascend 910C / 910B / 950 / MetaX C600U"
                 />
+                <datalist id="dh-hardware-datalist">
+                  {hardwareSuggestions.map(h => <option key={h} value={h} />)}
+                </datalist>
               </Field>
               <Field label="推理框架 / 依赖栈">
                 <input
@@ -1370,7 +2639,7 @@ function DockerImageModal({
                   disabled={busy}
                   value={frameworkStack}
                   onChange={e => setFrameworkStack(e.target.value)}
-                  placeholder="例如 DeepInfer · CANN 9.2.1"
+                  placeholder="例如 SGLang / vLLM / DeepInfer · CANN 9.2"
                 />
               </Field>
               <Field label="适用模型（选填）">
@@ -1379,33 +2648,190 @@ function DockerImageModal({
                   disabled={busy}
                   value={modelTarget}
                   onChange={e => setModelTarget(e.target.value)}
-                  placeholder="例如 DeepSeek-V4.1-Flash-W8A8"
+                  placeholder="例如 DeepSeek-V4.1-Flash-1017-W8A8"
                 />
+              </Field>
+              <Field label="部署拓扑（选填）">
+                <input
+                  name="topology"
+                  list="dh-topology-datalist"
+                  disabled={busy}
+                  value={topology}
+                  onChange={e => setTopology(e.target.value)}
+                  placeholder="如 混布 / PD分离 / 单机 / 多机"
+                />
+                <datalist id="dh-topology-datalist">
+                  {topologySuggestions.map(t => <option key={t} value={t} />)}
+                </datalist>
               </Field>
             </div>
 
-            <Field label="镜像描述（支持 Markdown，已内置规范填写模板，便于团队复现与检索）">
+            {/* Custom Color Label Builder */}
+            <div className="dh-label-editor" data-testid="dh-label-editor">
+              <div className="dh-label-editor-head">
+                <span className="dh-label-editor-title">自定义彩色标签（支持选色 + 自定义文字，用于展示与分类筛选）</span>
+                <span className="muted" style={{ fontSize: 11.5 }}>{tags.length} / 24</span>
+              </div>
+
+              {tags.length > 0 && (
+                <div className="dh-label-selected" data-testid="dh-label-selected-list">
+                  {tags.map(lbl => (
+                    <span
+                      key={lbl.text}
+                      className={`dh-color-tag is-${lbl.color} is-removable`}
+                      data-testid={`dh-editor-tag-${lbl.text}`}
+                    >
+                      <span>{lbl.text}</span>
+                      <button
+                        type="button"
+                        className="dh-color-tag-x"
+                        disabled={busy}
+                        aria-label={`移除标签 ${lbl.text}`}
+                        onClick={() => removeCustomTag(lbl.text)}
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              <div className="dh-label-composer">
+                <div className="dh-color-swatches" role="radiogroup" aria-label="标签颜色">
+                  {LABEL_COLOR_PALETTE.map(sw => (
+                    <button
+                      key={sw.key}
+                      type="button"
+                      className={`dh-color-swatch${newTagColor === sw.key ? ' is-active' : ''}`}
+                      style={{ backgroundColor: sw.dot }}
+                      title={`颜色：${sw.name}`}
+                      aria-label={`选择${sw.name}色标签`}
+                      aria-checked={newTagColor === sw.key}
+                      role="radio"
+                      data-testid={`dh-color-swatch-${sw.key}`}
+                      disabled={busy}
+                      onClick={() => setNewTagColor(sw.key)}
+                    />
+                  ))}
+                </div>
+                <select
+                  aria-label="标签分类"
+                  className="dh-label-cat-select"
+                  data-testid="dh-label-category"
+                  disabled={busy}
+                  value={newTagCategory}
+                  onChange={e => setNewTagCategory(e.target.value as DockerLabelCategory)}
+                >
+                  {LABEL_CATEGORY_META.map(c => (
+                    <option key={c.key} value={c.key}>{c.label}</option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  className="dh-label-text-input"
+                  data-testid="dh-label-text-input"
+                  disabled={busy}
+                  value={newTagText}
+                  maxLength={48}
+                  placeholder="输入自定义标签文字，如 PD分离、MetaX C600U、FP8、生产推荐…"
+                  onChange={e => setNewTagText(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      addCustomTag();
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="button small"
+                  data-testid="dh-label-add-btn"
+                  disabled={busy || !newTagText.trim()}
+                  onClick={() => addCustomTag()}
+                >
+                  + 添加标签
+                </button>
+              </div>
+
+              <div className="dh-label-presets">
+                <span className="dh-label-presets-k">常用快选：</span>
+                {quickPresetLabels.map(p => {
+                  const active = tags.some(t => t.text.toLowerCase() === p.text.toLowerCase());
+                  return (
+                    <button
+                      key={p.text}
+                      type="button"
+                      className={`dh-color-tag is-${p.color} is-preset${active ? ' is-selected' : ''}`}
+                      data-testid={`dh-preset-tag-${p.text}`}
+                      disabled={busy}
+                      onClick={() => togglePresetTag(p)}
+                    >
+                      {active ? `✓ ${p.text}` : `+ ${p.text}`}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <label className="dh-other-toggle-row">
+              <input
+                type="checkbox"
+                checked={isOther}
+                disabled={busy}
+                data-testid="dh-is-other-checkbox"
+                onChange={e => {
+                  setIsOther(e.target.checked);
+                  setIsOtherTouched(true);
+                }}
+              />
+              <span>归入「其他镜像」（软件 / 工具类镜像如 codexweb，默认在推理镜像主表隐藏，点击「查看其他」弹窗查看）</span>
+            </label>
+
+            <div className="dh-textarea-field">
+              <div className="dh-field-head-row">
+                <label className="dh-field-label" htmlFor="dh-desc-textarea">
+                  镜像描述（支持 Markdown · 不限字数{description.length ? `，当前 ${description.length.toLocaleString()} 字` : ''}）
+                </label>
+                <button
+                  type="button"
+                  className={`dh-copy-template-btn${tplCopied ? ' is-copied' : ''}`}
+                  data-testid="dh-copy-template-btn"
+                  disabled={busy}
+                  onClick={() => void handleCopyDualTemplate()}
+                  title="一键复制「镜像描述」与「启动命令 / 挂载与使用备注」两份完整填写规范模板，可直接发给 Agent 总结生成"
+                >
+                  {tplCopied ? '✓ 已复制模板' : '📋 复制模板'}
+                </button>
+              </div>
               <textarea
+                id="dh-desc-textarea"
                 name="description"
-                rows={10}
+                className="dh-spec-textarea"
+                rows={13}
                 disabled={busy}
                 value={description}
                 onChange={e => setDescription(e.target.value)}
-                placeholder="填写镜像用途、核心补丁、基础环境与启动复现方式…"
-                style={{ fontFamily: 'var(--mono, monospace)', fontSize: '.79rem', lineHeight: 1.5 }}
+                placeholder={descSpecPlaceholder}
               />
-            </Field>
+            </div>
 
-            <Field label="启动命令 / 挂载与使用备注（选填）">
+            <div className="dh-textarea-field">
+              <div className="dh-field-head-row">
+                <label className="dh-field-label" htmlFor="dh-usage-textarea">
+                  启动命令 / 挂载与使用备注（选填 · 支持 Markdown · 不限字数{usageNotes.length ? `，当前 ${usageNotes.length.toLocaleString()} 字` : ''}）
+                </label>
+              </div>
               <textarea
+                id="dh-usage-textarea"
                 name="usage_notes"
-                rows={2}
+                className="dh-spec-textarea"
+                rows={9}
                 disabled={busy}
                 value={usageNotes}
                 onChange={e => setUsageNotes(e.target.value)}
-                placeholder="例如：启动需挂载 /public-flash/models 与 /usr/local/Ascend/driver"
+                placeholder={usageSpecPlaceholder}
               />
-            </Field>
+            </div>
 
             {!isEdit && (
               <div className="tuning-summary-box" style={{ fontSize: '.78rem' }}>

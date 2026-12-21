@@ -816,17 +816,19 @@ export function buildDefaultOrchestrationRules({ taskNumber = null, title = '', 
     '1. 【纯托管全自主 A2A，严禁向人工弹窗或干等确认】',
     '   - AM 派发的所有主控与子任务（无论派给本人还是委派同事）均为无人盯屏的纯托管会话，严禁在 CodexWeb 中停下向人弹窗确认或等待人类点击审批。',
     '   - 遇到异常、依赖缺失、权限/网络受限、切机或策略分歧时，子任务一律通过 `tuning_ask` 上报主控 `lead` 自主裁决；除非全候选池所有机器均处于真实高算力计算（或目标本身无法执行），主控不得轻易 `force_pause` 停摆。',
-    '2. 【候选算力池自由切机 + 0-Die 恶意占卡判定 + 禁止容器参数误判】',
+    '2. 【候选算力池自由切机 + 0-Die 恶意占卡判定 + 禁止自设不存在的集群准入门槛】',
     '   - 选入候选算力池的机器均已授权自由切机、择优调度，不因缺少 `avoidance` 状态文件、历史遗留池锁或单台探测异常而死等单机或请求人工例外放行。',
+    '   - **严禁自设不存在的集群级苛刻门槛**：实机可用性以现场 `npu-smi info` 与容器设备映射实测为准，**严禁**以「缺少 `server` 级集群独占授权、缺少 35 分钟外部回收守护、`npu_pool_host.py` 仅登记单设备策略或台账策略屏蔽单卡」为由拒跑真实空闲整机或中止长任务！',
     '   - 区分真实计算 vs 恶意占卡：通过 `npu-smi info` 核查 AICore 利用率、HBM 负载与活跃进程——若某节点仅有 0 号 Die（或极个别 Die）被无计算空转/`warm`/`sleep` 进程占坑、其余 14–15 Die 完全空闲，或容器仅运行 `sleep/tail` 无真实算力负载，均属恶意占卡/空占，可直接忽略旧 `avoidance`/池锁投入使用；仅当目标卡存在他人真实高算力推理/训练计算时严格避让、绝不干扰他人真实任务。',
     '   - 禁止把容器挂载报错误判为硬件/驱动不可用：遇到 `uda_occupy_dev_by_ns Conflict open udevid`、`device_count=0`、`aclInit 507899` 等报错时，严禁直接拉黑机器，必须核对宿主机正确容器设备映射方式（如显式 `--device /dev/davinci* --device /dev/davinci_manager --device /dev/hisi_hdc --device /dev/devmm_svm` 对比 `--runtime ascend`、驱动挂载与 IPC/PID namespace），适配验证通过后正常使用。',
+    '   - 长任务全池暂无空机时的正确做法：如所有备选机确均在运行他人真实高算力作业，上报逐机实测占用快照后保持主干分支存活待命并请求协调，严禁短时间盲扫后自砍主干分支导致任务永久停摆。',
     '3. 【算力机规范数据落盘（严禁文件乱放）】',
     `   - 主控与所有子任务在远端算力机产生的一切中间文件、测试数据、编译产物、镜像导出、复现脚本、Profile 与日志，必须统一落盘至：\`${storageRoot}/\`。`,
     `   - 按子任务隔离建子目录（如 \`${storageRoot}/lead/\`、\`${storageRoot}/fw-main/\`、\`${storageRoot}/fw-main-s1/\`、\`${storageRoot}/fw-main-s2/\`），内部分类存放 \`logs/\`、\`artifacts/\`、\`build/\`、\`repro/\`、\`images/\`；严禁散落写入 \`/tmp\`、\`/root\`、宿主机公共目录或其他任务目录，确保随时可找回与独立复现。`,
     '4. 【主控零代码编排 + 少卡/零卡优先动态分裂 + 防互踩及时剪枝】',
     '   - 主控 `lead` 聚焦方案拆解、派发、仲裁、分裂、验收与汇总，严禁亲自下场抢子任务实机实验与编码活。',
     '   - 择优开跑与优先分裂少卡/零卡任务：需要并行提速时，优先把不占卡任务（源码分析、离线审计、编译打包、日志复算、方案设计）或仅需 4-Die / 8-Die 的轻量任务（算子单测、子图验证、micro-bench）分裂到半空机或空闲卡位并发执行，把稀缺完整 16-Die 整机留给整模服务压测。',
-    '   - 每个分裂子任务必须定义正交独占范围（`scope_contract`）与明确终止条件（`termination_criteria`），禁止重复干活与互抢同卡；达成条件、被其他分支替代或持续无进展时主控及时调用 `tuning_terminate_branch` 剪枝省 Token。',
+    '   - 每个分裂子任务必须定义正交独占范围（`scope_contract`）与明确终止条件（`termination_criteria`），禁止重复干活与互抢同卡；达成条件、被其他分支替代或持续无进展时主控及时调用 `tuning_terminate_branch` 剪枝多余分裂分片省 Token。**严禁剪枝终止最后一个主干执行分支**（剪枝仅针对多余并行分片或已被替代的冗余分支，不可把主干砍光导致工作流停摆）。',
     '   - 子任务容器若受网络/私有仓/镜像拉取限制，立即调用 `tuning_ask(kind="resource_fetch"|"network_blocked", to_branch="lead")` 请主控代取回传，绝不空转卡死。',
     '5. 【规范 7 段 Markdown 汇报格式、主控必报检查点与可复现收尾】',
     '   - 严禁编造或跨口径混比指标。主控 `lead` 每完成阶段调度汇总/关键裁决、以及各子任务每完成一轮诊断/实测/优化，**必须调用 `tuning_report_milestone` 上报进展**（系统自动同步至「整体进展汇报」与原生 `团队任务 > TASK-N > 进展` 阶段检查点，严禁静默运行不报进展）。',
@@ -4603,6 +4605,56 @@ function hydrateBranch(branch, taskNumber) {
   };
 }
 
+export function computeWorkflowLiveness(workflow, branches = [], pendingDispatchesCount = 0) {
+  const wfStatus = String(workflow?.status || 'running');
+  const brs = Array.isArray(branches) ? branches : [];
+  const workers = brs.filter(b => b.role !== 'master' && b.track !== 'lead');
+  const executableWorkers = workers.filter(b => ['running', 'idle', 'waiting_answer', 'queued'].includes(b.status));
+  const runningBranches = brs.filter(b => b.status === 'running');
+  const waitingBranches = brs.filter(b => b.status === 'waiting_answer');
+  const quarantinedBranches = brs.filter(b => b.status === 'quarantined' || Number(b.quarantined_leases_count || 0) > 0);
+  const cancelledPrimaryTrunks = workers
+    .filter(b => !b.parent_branch_key && b.status === 'cancelled')
+    .map(b => ({
+      branch_key: b.branch_key,
+      title: b.title || b.branch_key,
+      reason: String(b.runtime_context_json?.termination_reason || b.last_summary || '').slice(0, 260),
+    }));
+  const pendingCnt = Math.max(0, Number(pendingDispatchesCount || 0));
+  const lastActivityMs = Math.max(
+    Date.parse(String(workflow?.updated_at || '')) || 0,
+    ...brs.map(b => Math.max(
+      Date.parse(String(b.updated_at || '')) || 0,
+      Date.parse(String(b.runtime_context_json?.live_sync_at || '')) || 0,
+    )),
+  );
+  const lastActivityAt = lastActivityMs > 0 ? new Date(lastActivityMs).toISOString() : null;
+
+  let state = wfStatus;
+  if (wfStatus === 'running') {
+    if (quarantinedBranches.length > 0) {
+      state = 'quarantined';
+    } else if (workers.length > 0 && executableWorkers.length === 0 && runningBranches.length === 0 && pendingCnt === 0) {
+      state = 'stalled_no_workers';
+    } else if (runningBranches.length > 0 || pendingCnt > 0) {
+      state = 'active_running';
+    } else if (waitingBranches.length > 0) {
+      state = 'waiting_answer';
+    } else {
+      state = 'idle_no_sessions';
+    }
+  }
+  return {
+    state,
+    running_sessions: runningBranches.length,
+    pending_dispatches: pendingCnt,
+    executable_workers: executableWorkers.length,
+    total_workers: workers.length,
+    cancelled_primary_trunks: cancelledPrimaryTrunks,
+    last_activity_at: lastActivityAt,
+  };
+}
+
 export async function listWorkflows(actor) {
   await ensureTuningSchema();
   const visibleWfIds = await listVisibleWorkflowIdsForActor(db, actor);
@@ -4662,7 +4714,8 @@ export async function listWorkflows(actor) {
                                  THEN COALESCE((result_json->>'tokens_delta')::bigint, 0) ELSE 0 END), 0)::bigint AS exec_unapplied_retry_tokens,
                 COALESCE(SUM(CASE WHEN status IN ('superseded','failed')
                                  THEN COALESCE((result_json->>'tokens_delta')::bigint, 0) ELSE 0 END), 0)::bigint AS retry_tokens,
-                COUNT(*) FILTER (WHERE COALESCE((result_json->>'usage_unconfirmed')::boolean, false))::int AS disp_unconfirmed
+                COUNT(*) FILTER (WHERE COALESCE((result_json->>'usage_unconfirmed')::boolean, false))::int AS disp_unconfirmed,
+                COUNT(*) FILTER (WHERE status IN ('pending','claimed'))::int AS pending_dispatches
          FROM tuning_dispatches
          WHERE workflow_id = ANY($1::uuid[])
          GROUP BY workflow_id`,
@@ -4743,8 +4796,10 @@ export async function listWorkflows(actor) {
         billable_net_tokens: billableNet,
         cache_hit_ratio: cacheRatio,
       };
+      const wfLiveness = computeWorkflowLiveness(w, wfBranches, Number(dt.pending_dispatches || 0));
       return {
         ...w,
+        liveness: wfLiveness,
         guardrail_state: mergedGuardrail,
         token_ledger: {
           total_tokens: execTok + ovTok,
@@ -5253,8 +5308,11 @@ export async function getWorkflowDetail(actor, workflowId) {
     const tokenLedger = await computeWorkflowTokenLedger(cx, workflowId);
     const isWorkflowOwnerViewer = String(actor.id) === String(workflow.created_by || '');
     const wfRulesResolved = resolveWorkflowRules(workflow, workflow.task_number);
+    const pendingDispatchCnt = dispatches.filter(d => ['pending', 'claimed'].includes(d.status)).length;
+    const wfLiveness = computeWorkflowLiveness(workflow, hydratedBranches, pendingDispatchCnt);
     const workflowWithLedger = {
       ...workflow,
+      liveness: wfLiveness,
       permissions: workflow._permissions,
       codexweb_origin: isWorkflowOwnerViewer ? workflow.codexweb_origin : null,
       effective_orchestration_rules: wfRulesResolved.rules,
@@ -5623,8 +5681,8 @@ async function runOwnerAmBootstrap(actor, targetAgentId, workflow, branches) {
     if (!isAmCategoryPath(b.project_path)) continue;
     const effAgentId = b.target_agent_id || targetAgentId || 'managed-default';
     const effOwnerId = b.target_agent_owner_id || actor?.id || workflow.created_by;
-    const key = `${effAgentId}::${effOwnerId}::${b.project_path}`;
     const taskSub = b.runtime_context_json?.task_subdir || sanitizeTaskSubdirName(workflow.task_number, workflow.title);
+    const key = `${effAgentId}::${effOwnerId}::${b.project_path}::${taskSub}`;
     const cur = grouped.get(key) || {
       agentId: effAgentId,
       ownerId: effOwnerId,
@@ -6319,6 +6377,7 @@ export async function executeControlAction(actor, workflowId, rawInput) {
           prevEffName,
           nextEffId: prevEffId,
           nextEffName: prevEffName,
+          nextEffKind: b.target_agent_kind || workflow.target_agent_kind || 'managed',
           publicOrigin: prevOrigin,
           updatedGrant: null,
         };
@@ -6339,6 +6398,7 @@ export async function executeControlAction(actor, workflowId, rawInput) {
             prevEffName,
             nextEffId: prevEffId,
             nextEffName: prevEffName,
+            nextEffKind: b.target_agent_kind || workflow.target_agent_kind || 'managed',
             publicOrigin: prevOrigin,
             updatedGrant: null,
           };
@@ -6379,6 +6439,7 @@ export async function executeControlAction(actor, workflowId, rawInput) {
           prevEffName,
           nextEffId: String(nextAg.id),
           nextEffName: nextAg.name,
+          nextEffKind: nextAg.kind || 'external',
           publicOrigin: nextOrigin,
           updatedGrant,
         };
@@ -6397,6 +6458,7 @@ export async function executeControlAction(actor, workflowId, rawInput) {
           prevEffName,
           nextEffId,
           nextEffName,
+          nextEffKind: workflow.target_agent_kind || 'managed',
           publicOrigin: prevOrigin,
           updatedGrant: null,
         };
@@ -6424,9 +6486,51 @@ export async function executeControlAction(actor, workflowId, rawInput) {
         prevEffName,
         nextEffId: String(nextAg.id),
         nextEffName: nextAg.name,
+        nextEffKind: nextAg.kind || 'external',
         publicOrigin: nextOrigin,
         updatedGrant: null,
       };
+    };
+
+    const syncWorkflowMasterAgentTx = async (b, agRes) => {
+      const isMaster = b.role === 'master' || b.track === 'lead' || b.branch_key === 'lead';
+      if (!isMaster || !agRes?.changed) return false;
+      const oldWfId = String(workflow.target_agent_id || 'managed-default');
+      if (String(agRes.nextEffId) === oldWfId) return false;
+      // Preserve live sessions on sibling branches that previously inherited the old workflow default
+      await cx.query(
+        `UPDATE tuning_branches
+         SET target_agent_id=$2, target_agent_name=$3, target_agent_kind=$4, target_agent_owner_id=$5, updated_at=now()
+         WHERE workflow_id=$1 AND id<>$6
+           AND target_agent_id IS NULL
+           AND delegation_status <> 'accepted'
+           AND status NOT IN ('completed', 'cancelled')
+           AND session_id IS NOT NULL AND session_id NOT LIKE 'agy_pending_%'`,
+        [
+          workflowId,
+          workflow.target_agent_id || null,
+          workflow.target_agent_name || null,
+          workflow.target_agent_kind || null,
+          workflow.created_by || null,
+          b.id,
+        ],
+      );
+      await cx.query(
+        `UPDATE tuning_workflows
+         SET target_agent_id=$2, target_agent_name=$3, target_agent_kind=$4, codexweb_origin=$5, updated_at=now()
+         WHERE id=$1`,
+        [workflowId, agRes.nextEffId, agRes.nextEffName, agRes.nextEffKind || 'external', agRes.publicOrigin],
+      );
+      workflow.target_agent_id = agRes.nextEffId;
+      workflow.target_agent_name = agRes.nextEffName;
+      workflow.target_agent_kind = agRes.nextEffKind || 'external';
+      workflow.codexweb_origin = agRes.publicOrigin;
+      // Lead now IS the workflow default, so store NULL on lead branch row
+      agRes.dbAgentId = null;
+      agRes.dbAgentName = null;
+      agRes.dbAgentKind = null;
+      agRes.dbAgentOwnerId = null;
+      return true;
     };
 
     if (action === 'force_pause') {
@@ -8893,6 +8997,7 @@ export async function executeControlAction(actor, workflowId, rawInput) {
           ? `已完成无感切流 ${fromHarness.toUpperCase()} → ${toHarness.toUpperCase()}${targetModelTag}${agentSwitchTag}（${policyBadge} · 仍有 ${openWaitsCnt} 个跨分支问题待回复，保持 waiting_answer 并在收齐答复后自动唤醒）：${reason}`
           : `已完成无感切流 ${fromHarness.toUpperCase()} → ${toHarness.toUpperCase()}${targetModelTag}${agentSwitchTag}（${policyBadge} · ${preserveLease ? '保留原容器与卡位' : '已释卡'} · 断点：${capsule.skill_step_cursor.active_step?.title || '续跑'}）：${reason}`;
       const hoRt = withFreshSummaryMeta(runtimeContext, { text: hoSummary, source: 'control:handoff_harness', workflow, branch: b, id: `ho_${capsule.handoff_id}` });
+      await syncWorkflowMasterAgentTx(b, agHo);
       const b2 = await one(
         `UPDATE tuning_branches
          SET harness=$2, llm_provider=$11, llm_model=$12, reasoning_effort=$13,
@@ -9625,6 +9730,7 @@ export async function executeControlAction(actor, workflowId, rawInput) {
         nextBackupEntries = normBk.entries;
         newlyAddedBackups = normBk.newlyAdded;
       }
+      await syncWorkflowMasterAgentTx(b, agCfg);
       const b2 = await one(
         `UPDATE tuning_branches
          SET title=$2, harness=$3, llm_provider=$17, llm_model=$18, reasoning_effort=$19,
@@ -11295,12 +11401,25 @@ export async function executeControlAction(actor, workflowId, rawInput) {
         }
       }
       if (!activePool.length) {
+        // Inherit parent branch's explicit CodexWeb instance -> else lead branch's instance -> else workflow default!
+        const leadBrForSplit = allBranches.find(x => x.role === 'master' || x.track === 'lead' || x.branch_key === 'lead');
+        const effParentAgId = parent.target_agent_id || leadBrForSplit?.target_agent_id || workflow.target_agent_id;
+        const effParentAgName = parent.target_agent_id
+          ? (parent.target_agent_name || workflow.target_agent_name)
+          : (leadBrForSplit?.target_agent_id ? (leadBrForSplit.target_agent_name || workflow.target_agent_name) : workflow.target_agent_name);
+        const effParentAgKind = parent.target_agent_id
+          ? (parent.target_agent_kind || 'external')
+          : (leadBrForSplit?.target_agent_id ? (leadBrForSplit.target_agent_kind || 'external') : (workflow.target_agent_kind || 'managed'));
+        const effParentAgOwnerId = parent.target_agent_id
+          ? (parent.target_agent_owner_id || workflow.created_by)
+          : (leadBrForSplit?.target_agent_id ? (leadBrForSplit.target_agent_owner_id || workflow.created_by) : workflow.created_by);
         activePool.push({
           member_id: workflow.created_by,
           is_owner: true,
-          agent_id: workflow.target_agent_id,
-          agent_name: workflow.target_agent_name,
-          agent_kind: workflow.target_agent_kind || 'managed',
+          agent_id: effParentAgId,
+          agent_name: effParentAgName,
+          agent_kind: effParentAgKind,
+          agent_owner_id: effParentAgOwnerId,
           auth_mode: 'owner_default',
           auth_verified: true,
           harness: parent.harness || 'dsh',
@@ -11445,10 +11564,12 @@ export async function executeControlAction(actor, workflowId, rawInput) {
             picked.is_owner ? null : picked.member_id,
             picked.is_owner ? 'none' : 'accepted',
             picked.is_owner ? '{}' : JSON.stringify({ mode: 'assign', from_member_id: actor.id, to_member_id: picked.member_id, accepted_at: new Date().toISOString(), auto_round_robin: true, parent_branch_key: parent.branch_key }),
-            picked.agent_id || null,
-            picked.agent_name || null,
-            picked.agent_kind || null,
-            picked.is_owner ? null : picked.member_id,
+            picked.is_owner && String(picked.agent_id || '') === String(workflow.target_agent_id || '') ? null : (picked.agent_id || null),
+            picked.is_owner && String(picked.agent_id || '') === String(workflow.target_agent_id || '') ? null : (picked.agent_name || null),
+            picked.is_owner && String(picked.agent_id || '') === String(workflow.target_agent_id || '') ? null : (picked.agent_kind || null),
+            picked.is_owner
+              ? (String(picked.agent_id || '') === String(workflow.target_agent_id || '') ? null : (picked.agent_owner_id || workflow.created_by))
+              : picked.member_id,
             branchGrantId,
             sh.scope_contract,
             sh.termination_criteria,
@@ -11521,14 +11642,18 @@ export async function executeControlAction(actor, workflowId, rawInput) {
         bypassCooldown: true,
         customNote: `主控刚将 ${parent.branch_key} 动态分裂为 ${createdShards.length} 个并行子任务，请重点审查分工是否正交无重复劳动、终止条件是否可验证、是否避免同机抢卡与互踩。`,
       });
+      const ownerSplitShards = createdShards.filter(s => !s.codexweb_grant_id);
       return {
         workflow,
         parent_branch: parent,
         shards: createdShards,
         dispatches: createdDispatches,
         pool_distribution: activePool.map(p => ({ member_id: p.member_id, agent_name: p.agent_name, active_shards: loadMap.get(p.member_id) || 0 })),
+        ...(ownerSplitShards.length ? {
+          __postOwnerBootstrap: { targetAgentId: workflow.target_agent_id, workflow, branches: ownerSplitShards },
+        } : {}),
         ...(createdShards.length && Array.isArray(workflow.candidate_resources_json) && workflow.candidate_resources_json.length ? {
-          __postComputeProvisions: createdShards.map(s => ({ workflowId: workflow.id, branchKey: s.branch_key })),
+          __postComputeProvisions: createdShards.map(s => ({ workflowId: workflow.id, branchKey: s.branch_key, force: true })),
         } : {}),
         ...(splitOvPushes.length ? { __postA2APushes: splitOvPushes } : {}),
       };
@@ -11551,6 +11676,25 @@ export async function executeControlAction(actor, workflowId, rawInput) {
       const outcome = ['converged', 'pruned_redundant', 'pruned_no_progress', 'aborted'].includes(String(rawInput.outcome || ''))
         ? String(rawInput.outcome)
         : 'converged';
+      // Long-task anti-stall guard: NEVER allow pruning/aborting the workflow's LAST remaining primary trunk worker branch!
+      const otherExecWorkers = await many(
+        `SELECT branch_key FROM tuning_branches
+         WHERE workflow_id=$1 AND id<>$2 AND role <> 'master' AND track <> 'lead'
+           AND status IN ('running', 'idle', 'waiting_answer', 'queued')`,
+        [workflowId, b.id],
+        cx,
+      );
+      const isLastPrimaryTrunk = !b.parent_branch_key && otherExecWorkers.length === 0;
+      const allowManualForceTrunk = actor.source === 'web' && rawInput.force_terminate_last_trunk === true;
+      if (isLastPrimaryTrunk && outcome !== 'converged' && !allowManualForceTrunk) {
+        ensure(
+          false,
+          'LAST_PRIMARY_BRANCH_PROTECTED',
+          `「${b.branch_key}」是当前工作流唯一剩余的主干执行分支，禁止剪枝或中止（剪枝仅用于回收多余的并行分裂子分片或已被替代的冗余分支）；若因算力暂时无空机阻塞，请保持主干就绪待命并上报阻塞快照，严禁砍光主干导致长任务停摆`,
+          409,
+          { branch_key: b.branch_key, is_last_primary_trunk: true },
+        );
+      }
       const reason = String(rawInput.reason || '').trim() || '主控裁决终止该子任务';
       const nextStatus = outcome === 'converged' ? 'completed' : 'cancelled';
       const outcomeLabels = {
