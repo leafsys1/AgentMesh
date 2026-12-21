@@ -1,4 +1,4 @@
-/* 总览：左侧整列计算资源占用，右上 PR/Issue，右下今日检查点与验收成果等分。 */
+/* 总览：左侧整列计算资源占用，右上 PR/Issue，右下 Docker仓库与今日检查点等分。 */
 .overview{display:flex;flex-direction:column;gap:10px;flex:1 1 auto;min-height:0}
 .overview-grid{display:grid;flex:1;min-height:0;gap:10px;
   grid-template-columns:minmax(0,1fr) minmax(0,1.08fr);
@@ -6,7 +6,7 @@
   grid-template-areas:"resources feed" "resources side"}
 .area-feed{grid-area:feed}
 .area-resources{grid-area:resources}
-/* 右下角两块上下等分：今日检查点在上，验收成果在下 */
+/* 右下角两块上下等分：Docker仓库在上，今日检查点在下 */
 .overview-side{grid-area:side;display:grid;grid-template-columns:minmax(0,1fr);
   grid-template-rows:minmax(0,1fr) minmax(0,1fr);gap:10px;min-height:0}
 .overview-panel{display:flex;flex-direction:column;min-height:0;background:#fff;border:1px solid var(--stroke);
@@ -67,7 +67,7 @@
 .mini-card:last-child{border-bottom:0}
 .mini-line{display:grid;grid-template-columns:auto auto minmax(0,1fr) auto auto;gap:7px;
   align-items:baseline;font-size:.8rem;line-height:1.35;min-width:0}
-.mini-line.result{grid-template-columns:minmax(0,1fr) auto auto}
+.mini-line.result,.mini-line.docker{grid-template-columns:minmax(0,1fr) auto auto}
 .mini-name{color:#2e2944;font-weight:640;white-space:nowrap}
 .mini-task{color:#6a6280;white-space:nowrap;font-variant-numeric:tabular-nums}
 .mini-title{color:#2e2944;font-weight:600;min-width:0}

@@ -1090,6 +1090,7 @@ export async function fetchCodexWebCatalog(actor, agentId, opts = {}) {
   const modelsOnly = Boolean(opts?.modelsOnly);
   const workflowId = String(opts?.workflowId || '').trim();
   const branchKey = String(opts?.branchKey || '').trim();
+  const overseerId = String(opts?.overseerId || '').trim();
   let target;
   let delegatedCapabilityOnly = false;
   let fallbackToWorkflowInstance = false;
@@ -1098,8 +1099,42 @@ export async function fetchCodexWebCatalog(actor, agentId, opts = {}) {
   try {
     target = await resolveCodexWebTarget(actor, agentId);
   } catch (resolveErr) {
-    // Privacy-safe capability read for delegated colleague branches (models & efforts ONLY; zero private URLs/projects/skills!)
-    if (modelsOnly && workflowId && branchKey) {
+    // Privacy-safe capability read for delegated colleague branches or independent overseers (models & efforts ONLY; zero private URLs/projects/skills!)
+    if (modelsOnly && workflowId && overseerId) {
+      const ovRow = await one(
+        `SELECT o.id, o.overseer_member_id, o.codexweb_grant_id, o.agent_id,
+                w.created_by AS wf_created_by,
+                g.id AS g_id, g.status AS g_status, g.grantor_member_id, g.agent_id AS g_agent_id,
+                g.agent_name, g.agent_kind, g.auth_mode
+         FROM tuning_overseers o
+         JOIN tuning_workflows w ON w.id = o.workflow_id
+         LEFT JOIN tuning_codexweb_grants g ON g.id = o.codexweb_grant_id AND g.status = 'active'
+         WHERE o.workflow_id = $1 AND o.id = $2`,
+        [workflowId, overseerId],
+      ).catch(() => null);
+      const canReadOvCaps = Boolean(
+        ovRow && (
+          ['owner', 'admin'].includes(String(actor?.role || ''))
+          || String(ovRow.wf_created_by || '') === String(actor?.id || '')
+          || String(ovRow.overseer_member_id || '') === String(actor?.id || '')
+        ),
+      );
+      if (canReadOvCaps && ovRow.g_id && (!agentId || String(ovRow.g_agent_id) === String(agentId))) {
+        target = await resolveAuthorizedCodexWebTarget({
+          id: ovRow.g_id,
+          status: 'active',
+          grantor_member_id: ovRow.grantor_member_id,
+          agent_id: ovRow.g_agent_id,
+          agent_name: ovRow.agent_name,
+          agent_kind: ovRow.agent_kind,
+          auth_mode: ovRow.auth_mode,
+        });
+        delegatedCapabilityOnly = true;
+        delegatedOwnerId = ovRow.grantor_member_id || ovRow.overseer_member_id || null;
+      } else {
+        throw resolveErr;
+      }
+    } else if (modelsOnly && workflowId && branchKey) {
       const row = await one(
         `SELECT b.codexweb_grant_id, b.target_agent_id, b.assignee_member_id, w.target_agent_id AS wf_agent_id,
                 w.created_by AS wf_created_by,

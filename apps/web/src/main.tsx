@@ -26,12 +26,12 @@ const sections=[
   {title:'组织管理',links:[['/access','MCP 接入','access'],['/logs/mcp','日志查看','logs'],['/members','成员与设置','people'],['/audit','操作审计','audit']]},
 ];
 function TaskActivityPage({me,view}:{me:Identity;view:string|null}){
-  const selected=view==='artifacts'||view==='memory'||view==='results'?view:'checkpoints';
+  const selected=view==='checkpoints'||view==='artifacts'||view==='memory'?view:'results';
   const tabs=<nav className="segmented reading-tabs reading-route-tabs" aria-label="任务检查点视图">
-    <Link to="/task-logs" aria-current={selected==='checkpoints'?'page':undefined}>检查点</Link>
+    <Link to={resultsTabPath} aria-current={selected==='results'?'page':undefined}>验收成果</Link>
+    <Link to="/task-logs?view=checkpoints" aria-current={selected==='checkpoints'?'page':undefined}>检查点</Link>
     <Link to="/task-logs?view=artifacts" aria-current={selected==='artifacts'?'page':undefined}>产物</Link>
     <Link to="/task-logs?view=memory" aria-current={selected==='memory'?'page':undefined}>项目记忆</Link>
-    <Link to={resultsTabPath} aria-current={selected==='results'?'page':undefined}>验收成果</Link>
   </nav>;
   if(selected==='results')return <ResultsPage me={me} tabs={tabs}/>;
   if(selected==='artifacts')return <ArtifactsPage tabs={tabs}/>;

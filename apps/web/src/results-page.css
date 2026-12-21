@@ -53,6 +53,8 @@
 .result-detail-heading > div:first-child { min-width: 0; flex: 1 1 240px; overflow-wrap: anywhere; }
 .result-detail-heading p { margin-top: 4px; color: var(--muted, #656178); }
 .result-detail > .panel { margin-bottom: 12px; }
+.result-detail-embedded { min-width: 0; }
+.result-detail-embedded > .panel:last-of-type { margin-bottom: 0; }
 .result-summary { white-space: pre-wrap; overflow-wrap: anywhere; }
 .result-environment, .result-form-grid {
   display: grid;

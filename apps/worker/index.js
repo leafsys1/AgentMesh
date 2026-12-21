@@ -158,8 +158,14 @@ async function deliveryReconcile(job) {
 }
 
 async function mail(job) {
-  const notice=await one(`SELECT n.id,n.member_id,n.task_id,n.kind,n.payload,m.name,m.role,m.email FROM notifications n
-    JOIN members m ON m.id=n.member_id AND m.active WHERE n.id=$1`,[job.payload.notice_id]);
+  const notice=await one(`SELECT n.id,n.member_id,n.task_id,n.kind,n.dedupe,n.payload,m.name,m.role,m.email,
+      t.title AS task_title,t.number AS task_number,
+      LEFT(q.body, 500) AS question_body,q.id AS question_id
+    FROM notifications n
+    JOIN members m ON m.id=n.member_id AND m.active
+    LEFT JOIN tasks t ON t.id=n.task_id
+    LEFT JOIN questions q ON (n.dedupe='question:'||q.id::text OR n.dedupe='answer:'||q.id::text)
+    WHERE n.id=$1`,[job.payload.notice_id]);
   if(!notice) return {state:'skipped'};
   const repo=notice.payload?.repository;
   if(!notice.task_id&&!repo) return {state:'skipped'};
@@ -175,13 +181,46 @@ async function mail(job) {
   // A previous worker may have sent the email immediately before it exited.
   if(job.attempts>1) return {state:'delivery_unknown',error:'SMTP_OUTCOME_UNKNOWN'};
   const transport=nodemailer.createTransport(smtpUrl,{connectionTimeout:10000,socketTimeout:15000});
-  const base=process.env.HUB_WEB_URL||'';
-  const subject=repo?(notice.payload?.kind==='pull'?'仓库有新的 PR 评论':'仓库有新的 Issue 评论'):'团队工作台有待处理事项';
-  const text=repo?[notice.payload?.repository+' #'+notice.payload?.number+' '+notice.payload?.title,
-    '评论人：'+(notice.payload?.author||'未知'),
-    (notice.payload?.excerpt||'').slice(0,400),
-    '查看：'+base+'/repositories?repository='+encodeURIComponent(repo)].join('\n')
-    :'请登录团队工作台查看通知。\n'+base+'/tasks/'+notice.task_id;
+  const base=(process.env.HUB_WEB_URL||'').replace(/\/+$/,'');
+  const taskTag=notice.task_number?`TASK-${notice.task_number} ${notice.task_title||''}`.trim():(notice.task_title||'团队任务');
+  let subject='团队工作台有待处理事项';
+  let text='请登录团队工作台查看通知。\n'+base+'/tasks/'+notice.task_id;
+  if(repo) {
+    subject=notice.payload?.kind==='pull'?'仓库有新的 PR 评论':'仓库有新的 Issue 评论';
+    text=[notice.payload?.repository+' #'+notice.payload?.number+' '+notice.payload?.title,
+      '评论人：'+(notice.payload?.author||'未知'),
+      (notice.payload?.excerpt||'').slice(0,400),
+      '查看：'+base+'/repositories?repository='+encodeURIComponent(repo)].join('\n');
+  } else if(notice.kind==='question') {
+    const qBody=String(notice.payload?.excerpt||notice.question_body||'').trim();
+    const qUrl=notice.payload?.url||`/tasks/${notice.task_id}?tab=collaboration${notice.question_id?'#q-'+notice.question_id:''}`;
+    subject=`[AgentMesh] 待回答问题 · ${taskTag}`;
+    text=[`任务：${taskTag}`,
+      qBody?`问题内容：\n${qBody}`:'（请进入任务「协作」页签查看具体问题并回复）',
+      `直达回答入口：${base}${qUrl}`].join('\n\n');
+  } else if(notice.kind==='answer') {
+    const aBody=String(notice.payload?.excerpt||'').trim();
+    const aUrl=notice.payload?.url||`/tasks/${notice.task_id}?tab=collaboration${notice.question_id?'#q-'+notice.question_id:''}`;
+    subject=`[AgentMesh] 问题已获答复 · ${taskTag}`;
+    text=[`任务：${taskTag}`,
+      aBody?`答复摘要：\n${aBody}`:'请进入任务「协作」页签查看回复。',
+      `查看详情：${base}${aUrl}`].join('\n\n');
+  } else if(String(notice.kind||'').startsWith('tuning_')) {
+    const msg=String(notice.payload?.message||notice.payload?.summary||'').trim();
+    const tUrl=notice.payload?.url||(notice.payload?.workflow_id?`/tuning/${notice.payload.workflow_id}`:`/tasks/${notice.task_id}`);
+    const kindTitle=notice.kind==='tuning_human_escalation'?'待人工确认/裁决'
+      :notice.kind==='tuning_delegation_invite'?'子任务委派邀请'
+      :notice.kind==='tuning_oversight_invite'?'独立监管邀请'
+      :notice.kind==='tuning_oversight_finding'?'监管批判/阻断'
+      :'A2A 协作任务提醒';
+    subject=`[AgentMesh] ${kindTitle} · ${taskTag}`;
+    text=[`任务：${taskTag}`,
+      msg?`详情：\n${msg}`:'请进入 A2A 协作任务工作台查看详情。',
+      `直达工作台：${base}${tUrl}`].join('\n\n');
+  } else if(notice.task_id) {
+    subject=`[AgentMesh] 任务提醒 · ${taskTag}`;
+    text=[`任务：${taskTag}`,'请登录团队工作台查看详情：'+base+'/tasks/'+notice.task_id].join('\n\n');
+  }
   try {
     await transport.sendMail({from:smtpFrom,to:notice.email,subject,text,
       messageId:'<'+notice.id+'@team-agent-hub>'});

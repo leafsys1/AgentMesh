@@ -782,27 +782,34 @@ export function CloseoutModal({
                   </select>
                   <button
                     type="button"
-                    className="button small primary"
+                    className={`button small ${closeoutState?.status === 'in_progress' && !isInvalidated && lastReceipt ? '' : 'primary'}`}
                     disabled={busy}
                     data-testid="closeout-dispatch-agent-btn"
+                    title={closeoutState?.status === 'in_progress' && !isInvalidated && lastReceipt
+                      ? `已派发至 ${lastReceipt.branch_key || ownerKey}（若会话忙碌会自动排队，重新派发会自动去重覆盖旧排队指令）`
+                      : '派发智能体自动完成复现包打包、独立冷启复现与 1–2 轮稳态测试'}
                     onClick={() => void runAction(
                       'start_closeout',
                       `已派发 ${ownerKey} (${selectedOwnerHarness.toUpperCase()}) 自动执行收尾打包、独立复现与稳态复测`,
                       { dispatch_agent: true, retry: true, request_id: `ui_${Date.now().toString(36)}` },
                     )}
                   >
-                    🚀 派发智能体自动执行收尾
+                    {closeoutState?.status === 'in_progress' && !isInvalidated && lastReceipt
+                      ? '🔄 重新派发收尾指令'
+                      : '🚀 派发智能体自动执行收尾'}
                   </button>
                 </div>
               )}
             </div>
             {lastReceipt && (
-              <div className="muted" style={{ marginTop: 4, fontSize: '.74rem' }} data-testid="closeout-dispatch-receipt">
+              <div className="muted" style={{ marginTop: 4, fontSize: '.74rem', lineHeight: 1.45 }} data-testid="closeout-dispatch-receipt">
                 <b>最近自动收尾派发回执：</b>
-                {lastReceipt.branch_key} ({String(lastReceipt.harness || '').toUpperCase()} · 第 {lastReceipt.attempt || 1} 次) ·
-                {lastReceipt.model_turn_executed
-                  ? ` 已自动执行（消耗 ${lastReceipt.tokens_delta || 0} tok）`
-                  : ' 已下发至目标会话'}
+                {lastReceipt.branch_key} ({String(lastReceipt.harness || '').toUpperCase()} · 第 {lastReceipt.attempt || 1} 次) ·{' '}
+                {lastReceipt.summary
+                  ? String(lastReceipt.summary)
+                  : lastReceipt.model_turn_executed
+                    ? `已自动执行（消耗 ${lastReceipt.tokens_delta || 0} tok）`
+                    : '已下发至目标会话'}
               </div>
             )}
           </div>

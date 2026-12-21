@@ -3,11 +3,12 @@ import { projectRoles } from './access.js';
 import { overviewFeed } from './github-feed.js';
 import { resultCards } from './results.js';
 import { resourceHealthRows } from './resource-probe.js';
+import { overviewDockerHubSummary } from './dockerhub.js';
 
-// 总览只读：仓库动态、按卡占用、今日检查点、成果摘要四块一次取回，页面一屏渲染。
+// 总览只读：仓库动态、按卡占用、Docker仓库、今日检查点四块一次取回，页面一屏渲染。
 export async function overview(cx, actor, { feedLimit = 24 } = {}) {
   const shanghaiDay = `(date_trunc('day', now() AT TIME ZONE 'Asia/Shanghai') AT TIME ZONE 'Asia/Shanghai')`;
-  const [feed, checkpoints, checkpointTotal, results, resources] = await Promise.all([
+  const [feed, checkpoints, checkpointTotal, results, resources, dockerhub] = await Promise.all([
     overviewFeed(cx, actor, feedLimit),
     // 今日检查点按人按任务汇总成一条：最新一条的摘要直接显示，完整内容放进悬停浮层。
     many(`SELECT g.member_id,g.member_name,g.task_id,g.task_number,g.task_title,g.checkpoints,g.last_at,
@@ -32,6 +33,13 @@ export async function overview(cx, actor, { feedLimit = 24 } = {}) {
     many(`SELECT r.id,r.label,r.node,r.port,r.health_state,r.health_message,r.health_checked_at,r.lease_expires_at,
         CASE WHEN r.lease_expires_at<=now() THEN 'reclaimed' ELSE 'available' END AS lease_status
       FROM resources r ORDER BY r.label`, [], cx),
+    overviewDockerHubSummary(cx, { limit: 16 }).catch(() => ({
+      registry_host: '',
+      total_repos: 0,
+      total_versions: 0,
+      other_count: 0,
+      items: [],
+    })),
   ]);
   const cards = await resourceHealthRows(cx, resources);
   return {
@@ -41,5 +49,6 @@ export async function overview(cx, actor, { feedLimit = 24 } = {}) {
     checkpoints: { total: checkpointTotal[0]?.total ?? 0, rows: checkpoints,
       day: new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' }) },
     results,
+    dockerhub,
   };
 }

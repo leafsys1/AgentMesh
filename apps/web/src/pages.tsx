@@ -960,11 +960,21 @@ export function NotificationsPage(){
             {item.payload.repository} {item.payload.kind==='pull'?'PR':'Issue'} #{item.payload.number} 有新评论</strong></Link>
           <p className="muted">{item.payload.author}：{(item.payload.excerpt||'').slice(0,160)}</p>
           <small className="sub">{chineseDate(item.created_at)} · {pretty(item.mail_state)}</small>
-        </div>:item.kind?.startsWith('tuning_')&&item.payload?.url?<div>
+        </div>:item.kind?.startsWith('tuning_')&&(item.payload?.url||item.payload?.workflow_id)?<div>
           <Badge value={item.kind}/>
-          <Link to={String(item.payload.url)}><strong>{item.title}</strong></Link>
-          {item.payload.message&&<p className="muted" style={{margin:'4px 0 2px'}}>{String(item.payload.message)}</p>}
-          <small className="sub">{chineseDate(item.created_at,true)} · <Link to={String(item.payload.url)} data-testid={`notice-cta-${item.kind}`}>前往调优工作台处理 →</Link></small>
+          <Link to={String(item.payload.url||('/tuning/'+item.payload.workflow_id))}><strong>{item.title}</strong></Link>
+          {(item.payload.message||item.payload.summary)&&<p className="muted" style={{margin:'4px 0 2px'}}>{String(item.payload.message||item.payload.summary)}</p>}
+          <small className="sub">{chineseDate(item.created_at,true)} · <Link to={String(item.payload.url||('/tuning/'+item.payload.workflow_id))} data-testid={`notice-cta-${item.kind}`}>前往 A2A 协作工作台处理 →</Link></small>
+        </div>:(item.kind==='question'||item.kind==='answer')?<div>
+          <Badge value={item.kind}/>
+          <Link to={String(item.payload?.url||(`/tasks/${item.task_id}?tab=collaboration${item.question_id?'#q-'+item.question_id:''}`))}><strong>{item.title}</strong></Link>
+          {(item.payload?.excerpt||item.question_body)&&<p className="muted" style={{margin:'4px 0 2px',whiteSpace:'pre-line'}} data-testid={`notice-question-excerpt-${item.id}`}>{String(item.payload?.excerpt||item.question_body).slice(0,220)}</p>}
+          <small className="sub">
+            {chineseDate(item.created_at,true)} · {pretty(item.mail_state)} ·{' '}
+            <Link to={String(item.payload?.url||(`/tasks/${item.task_id}?tab=collaboration${item.question_id?'#q-'+item.question_id:''}`))} data-testid={`notice-question-cta-${item.id}`}>
+              {item.kind==='question'?(item.question_answer?'已答复 · 查看记录 →':'前往「协作」页签回答 →'):'查看问题答复 →'}
+            </Link>
+          </small>
         </div>:<div><Badge value={item.kind}/><Link to={'/tasks/'+item.task_id}><strong>{item.title}</strong></Link>
           <small className="sub">{chineseDate(item.created_at)} · {pretty(item.mail_state)}</small></div>}
         {!item.read_at&&<button className="button small" onClick={()=>void mark(item.id)}>标为已读</button>}

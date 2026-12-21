@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import fs from 'node:fs';
 import { z } from 'zod';
 import { db, json, many, one, transaction } from '../database/index.js';
 import { ensure, hidden } from './errors.js';
@@ -813,31 +814,35 @@ export function computeRemoteStorageRoot(taskNumber, title = '', leadMemberId = 
 export function buildDefaultOrchestrationRules({ taskNumber = null, title = '', leadMemberId = 'lead', remoteStorageRoot = '' } = {}) {
   const storageRoot = String(remoteStorageRoot || '').trim() || computeRemoteStorageRoot(taskNumber, title, leadMemberId);
   return [
-    '1. 【纯托管全自主 A2A，严禁向人工弹窗或干等确认】',
-    '   - AM 派发的所有主控与子任务（无论派给本人还是委派同事）均为无人盯屏的纯托管会话，严禁在 CodexWeb 中停下向人弹窗确认或等待人类点击审批。',
-    '   - 遇到异常、依赖缺失、权限/网络受限、切机或策略分歧时，子任务一律通过 `tuning_ask` 上报主控 `lead` 自主裁决；除非全候选池所有机器均处于真实高算力计算（或目标本身无法执行），主控不得轻易 `force_pause` 停摆。',
-    '2. 【候选算力池自由切机 + 0-Die 恶意占卡判定 + 禁止自设不存在的集群准入门槛】',
-    '   - 选入候选算力池的机器均已授权自由切机、择优调度，不因缺少 `avoidance` 状态文件、历史遗留池锁或单台探测异常而死等单机或请求人工例外放行。',
-    '   - **严禁自设不存在的集群级苛刻门槛**：实机可用性以现场 `npu-smi info` 与容器设备映射实测为准，**严禁**以「缺少 `server` 级集群独占授权、缺少 35 分钟外部回收守护、`npu_pool_host.py` 仅登记单设备策略或台账策略屏蔽单卡」为由拒跑真实空闲整机或中止长任务！',
-    '   - 区分真实计算 vs 恶意占卡：通过 `npu-smi info` 核查 AICore 利用率、HBM 负载与活跃进程——若某节点仅有 0 号 Die（或极个别 Die）被无计算空转/`warm`/`sleep` 进程占坑、其余 14–15 Die 完全空闲，或容器仅运行 `sleep/tail` 无真实算力负载，均属恶意占卡/空占，可直接忽略旧 `avoidance`/池锁投入使用；仅当目标卡存在他人真实高算力推理/训练计算时严格避让、绝不干扰他人真实任务。',
-    '   - 禁止把容器挂载报错误判为硬件/驱动不可用：遇到 `uda_occupy_dev_by_ns Conflict open udevid`、`device_count=0`、`aclInit 507899` 等报错时，严禁直接拉黑机器，必须核对宿主机正确容器设备映射方式（如显式 `--device /dev/davinci* --device /dev/davinci_manager --device /dev/hisi_hdc --device /dev/devmm_svm` 对比 `--runtime ascend`、驱动挂载与 IPC/PID namespace），适配验证通过后正常使用。',
-    '   - 长任务全池暂无空机时的正确做法：如所有备选机确均在运行他人真实高算力作业，上报逐机实测占用快照后保持主干分支存活待命并请求协调，严禁短时间盲扫后自砍主干分支导致任务永久停摆。',
-    '3. 【算力机规范数据落盘（严禁文件乱放）】',
-    `   - 主控与所有子任务在远端算力机产生的一切中间文件、测试数据、编译产物、镜像导出、复现脚本、Profile 与日志，必须统一落盘至：\`${storageRoot}/\`。`,
-    `   - 按子任务隔离建子目录（如 \`${storageRoot}/lead/\`、\`${storageRoot}/fw-main/\`、\`${storageRoot}/fw-main-s1/\`、\`${storageRoot}/fw-main-s2/\`），内部分类存放 \`logs/\`、\`artifacts/\`、\`build/\`、\`repro/\`、\`images/\`；严禁散落写入 \`/tmp\`、\`/root\`、宿主机公共目录或其他任务目录，确保随时可找回与独立复现。`,
-    '4. 【主控零代码编排 + 少卡/零卡优先动态分裂 + 防互踩及时剪枝】',
-    '   - 主控 `lead` 聚焦方案拆解、派发、仲裁、分裂、验收与汇总，严禁亲自下场抢子任务实机实验与编码活。',
-    '   - 择优开跑与优先分裂少卡/零卡任务：需要并行提速时，优先把不占卡任务（源码分析、离线审计、编译打包、日志复算、方案设计）或仅需 4-Die / 8-Die 的轻量任务（算子单测、子图验证、micro-bench）分裂到半空机或空闲卡位并发执行，把稀缺完整 16-Die 整机留给整模服务压测。',
-    '   - 每个分裂子任务必须定义正交独占范围（`scope_contract`）与明确终止条件（`termination_criteria`），禁止重复干活与互抢同卡；达成条件、被其他分支替代或持续无进展时主控及时调用 `tuning_terminate_branch` 剪枝多余分裂分片省 Token。**严禁剪枝终止最后一个主干执行分支**（剪枝仅针对多余并行分片或已被替代的冗余分支，不可把主干砍光导致工作流停摆）。',
+    '1. 【最高原则：目标驱动的自主工程修复能力（拒绝死板规则与遇障即停）】',
+    '   - **唯一刚性红线（仅 4 条）**：(1) 严禁干扰他人正在运行真实高算力计算的卡/容器；(2) 严禁泄露明文凭据或密钥；(3) 产物规范落盘至本任务专属隔离目录、不污染公共环境；(4) 严禁伪造或跨口径混比测量数据。',
+    '   - **红线之外，规则是工程护栏而非死板的「行/不行」二元流程图！** AM 派发的所有主控与子任务均为纯托管自主工程智能体，遇到任何未预见的环境、容器、权限、依赖、编译、网络、框架、算子、精度、配置或脚本故障时，**必须像资深系统工程师一样主动定位根因并亲手修复或创造性绕行**，绝不允许以「规则里没写」「第一种办法失败」为由停滞卡死或机械复读报错！',
+    '   - **通用四步自主排障自愈闭环（适用于任何未知问题，绝不仅限于单一场景）**：',
+    '     (a) **一手取证**：读完整 stderr、内核/系统日志、依赖版本与现场配置，绝不靠猜测或旧记忆下断言；',
+    '     (b) **正常样本 Diff**：凡同机或同池存在能正常工作的容器、进程、环境或基线，先 `inspect`/对比差异，用最小对照实验锁定决定性变量；',
+    '     (c) **主动修复与多路径绕行**：改配置、调容器参数、打源码补丁、建隔离依赖、换镜像/工具链、拆不占卡/少卡子任务先推进离线分析与编译打包，绝不把整条协作链堵死在单点；',
+    '     (d) **强制换假设（禁止机械复读）**：同一假设或同一套命令失败 ≥ 2 次后，**严禁**原样换机器或换参数复读——必须推翻当前假设、切换**本质不同**的维度排查，或由主控派洁净上下文分片独立破局。',
+    '   - **人工确认仅作最后底线（非逃避出口）**：工程/技术/环境/容器/依赖/代码类故障一律自主修复，严禁试一两次不行就甩给人工，也严禁在 CodexWeb 对话里口头干等人工。仅当穷尽 ≥ 2 种本质不同修复/绕行方案后，确属物理无可用机、外部私有账号权限或需求目标拍板等绝对无法自主越过的外部边界时，主控才调用 `tuning_ask(from_branch="lead", to_branch="human", kind="escalation", attempted_fixes=[...], question="...")` 附齐已试方案与原始证据挂起等待负责人确认（同时系统设有 3 轮渐进式破局唤醒后的防空转熔断安全网，绝不会无限空烧 Token）。',
+    '2. 【算力池自主择优调度与环境自愈（实测为准，不自设门槛）】',
+    '   - 候选算力池全部机器均已授权自由切机、择优调度，实机可用性以现场 `npu-smi` / 设备实测为准，**严禁自设不存在的集群级苛刻门槛**（如以缺少集群独占授权、缺少外部回收守护、旧池锁或台账策略为由拒跑真实空闲机）。',
+    '   - 区分真实计算 vs 恶意占卡/空占：仅他人正在运行真实高算力推理/训练的卡位严格避让；若某节点仅有 0 号 Die（或极个别 Die）被无计算空转/`warm`/`sleep` 进程占位、其余卡空闲，可直接投入使用。',
+    '   - 容器/设备/驱动报错自主修复示范（举一反三，覆盖 910C/910B/CUDA/Hygon/MetaX 等各类环境）：遇到设备不可见、权限或命名空间冲突（例如昇腾 910C 常见的 `uda_occupy_dev_by_ns` / `507899` / `device_count=0`，通常因缺少 `--privileged` + `--cgroupns=host` + 显式 `/dev/davinci*` 与驱动只读挂载导致与宿主 `access_ns` 冲突），应立即对照同机正常容器 `docker inspect` 找出差异、补齐关键参数并做最小验证自愈；遇到其他未知报错一律按第 1 条四步闭环自主排查修复，严禁未做根因修复就直接拉黑机器。',
+    '3. 【算力机规范数据落盘（隔离可追溯）】',
+    `   - 主控与所有子任务在远端算力机产生的一切中间文件、测试数据、编译产物、镜像导出、复现脚本、Profile 与日志，统一落盘至：\`${storageRoot}/\`。`,
+    `   - 按子任务隔离建子目录（如 \`${storageRoot}/lead/\`、\`${storageRoot}/fw-main/\`、\`${storageRoot}/fw-main-s1/\`），内部分类存放 \`logs/\`、\`artifacts/\`、\`build/\`、\`repro/\`、\`images/\`；严禁散落写入 \`/tmp\`、\`/root\`、宿主机公共目录或其他任务目录。`,
+    '4. 【主控积极破局编排 + 少卡/零卡优先动态分裂 + 防互踩及时剪枝】',
+    '   - 主控 `lead` 是**积极的技术总监与破局统筹者**（不亲自抢子任务实机编码/跑卡活，也**绝不做被动传话筒**）：当子任务报错或连续无进展时，主控必须**主动质疑其前提假设**、要求对照一手日志与正常样本、指令切换到本质不同的修复方向，必要时通过 `tuning_split_branch` 派发全新洁净上下文分片独立攻关破局。',
+    '   - 择优开跑与优先分裂少卡/零卡任务：需要并行提速或整机暂忙时，优先把不占卡任务（源码分析、离线审计、编译打包、日志复算、方案与补丁设计）或仅需 4-Die / 8-Die 的轻量任务（算子单测、子图验证、micro-bench）分裂并发推进，把稀缺完整整机留给整模服务压测。',
+    '   - 每个分裂子任务必须定义正交独占范围（`scope_contract`）与明确终止条件（`termination_criteria`），禁止重复干活与互抢同卡；达成条件、被替代或无收益时主控调用 `tuning_terminate_branch` 及时剪枝省 Token。**严禁剪枝终止最后一个主干执行分支**。',
     '   - 子任务容器若受网络/私有仓/镜像拉取限制，立即调用 `tuning_ask(kind="resource_fetch"|"network_blocked", to_branch="lead")` 请主控代取回传，绝不空转卡死。',
-    '5. 【规范 7 段 Markdown 汇报格式、主控必报检查点与可复现收尾】',
-    '   - 严禁编造或跨口径混比指标。主控 `lead` 每完成阶段调度汇总/关键裁决、以及各子任务每完成一轮诊断/实测/优化，**必须调用 `tuning_report_milestone` 上报进展**（系统自动同步至「整体进展汇报」与原生 `团队任务 > TASK-N > 进展` 阶段检查点，严禁静默运行不报进展）。',
-    '   - 汇报正文必须采用规范 Markdown 结构，清晰呈现以下 7 项核心信息：',
+    '5. 【规范 7 段 Markdown 汇报格式、主控必报检查点与全自主收尾】',
+    '   - 严禁编造或跨口径混比指标。主控 `lead` 每完成阶段调度汇总/关键裁决、以及各子任务每完成一轮诊断/实测/优化，**必须调用 `tuning_report_milestone` 上报进展**（自动同步至「整体进展汇报」与原生 `团队任务 > TASK-N > 进展`）。',
+    '   - 汇报正文采用规范 Markdown 结构，清晰呈现以下 7 项核心信息：',
     '     1. `### 📊 最新测量数据与进展`（用 Markdown 表格按口径/并发/档位列出 TTFT / TPOT / 吞吐 / 精度等实测值）',
     '     2. `### 📈 相比上一轮的变化与提升`（相对基线与上一轮的量化差值与百分比，无提升或回退亦须如实标注）',
     '     3. `### 🎯 距离总目标差距`（逐项列出已达标项与剩余缺口）',
     '     4. `### 🖥️ 当前算力机位与落盘路径`（明确当前所落算力机节点、占用卡位/容器及 `' + storageRoot + '/<branch_key>/` 落盘位置）',
-    '     5. `### 🔍 根因定位与关键发现`（核心瓶颈剖析、报错根因、已排除假设与架构发现）',
+    '     5. `### 🔍 根因定位与关键发现`（核心瓶颈剖析、报错根因、已排除假设与自愈修复记录）',
     '     6. `### 📦 证据与复现材料清单`（列出日志、审计 JSON、代码补丁/commit、启动与压测脚本、镜像及校验和路径）',
     '     7. `### ➡️ 下一步计划与风险/阻塞`（下一步分工动作、预期收益与当前风险/阻塞）',
     '   - 达标后在统一落盘目录下由主控与执行分支自动完成独立复现包、完整性核验与 1–2 轮收益稳定性复测，并通过 MCP `tuning_closeout_complete` 自动回填收尾交付件（严禁等待人工手工填表）；提交后系统自动唤起独立监管 Agent 开展 A2A 对抗验收核查，最终仅需人工审阅成果数据、文档与复现结论并一键验收。',
@@ -882,8 +887,444 @@ export async function getDefaultOrchestrationRulesPreview(actor, { title = '', t
   };
 }
 
+export const DEFAULT_DUAL_AUDIT_PROMPT = [
+  '请作为严格、独立的对抗审计与验收专家，核查开发方本轮交付：',
+  '1. 核对真实源码、实验原件、数值口径与独立复算，主动寻找逻辑漏洞、过拟合/作弊、边界遗漏、精度退化或未验证断言；',
+  '2. 如发现任何阻断问题或待修复缺陷，请逐条列出证据与明确修改要求；',
+  '3. 仅当全部核心指标与边界验证均无异议、可直接放行时，在回复末尾单独一行输出：[AUDIT_PASS]',
+  '4. 若遇到必须由人工拍板或缺少外部权限/资源的硬阻塞，在回复末尾单独一行输出：[AUDIT_BLOCKED]',
+].join('\n');
+
+export const DEFAULT_DUAL_FIX_PROMPT = [
+  '请根据审计方反馈的每一条问题逐项核实、修复代码或补齐真实实验证据；',
+  '完成后请给出清晰的逐条整改对照与最新验证结果。',
+].join('\n');
+
+const DUAL_MAX_RELAY_CHARS = 60_000;
+
+export function dualTextHash(text) {
+  const clean = String(text || '').trim();
+  if (!clean) return '';
+  return createHash('sha256').update(clean).digest('hex');
+}
+
+export function hasDualMarkerSignal(text, marker) {
+  const cleanMarker = String(marker || '').trim();
+  if (!cleanMarker || !text) return false;
+  const escaped = cleanMarker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const lineRe = new RegExp(`^\\s*(?:[-*>#]+\\s*)*(?:[*_\`]{1,3})?${escaped}(?:[*_\`]{1,3})?\\s*$`, 'im');
+  return lineRe.test(String(text));
+}
+
+export function detectDualAuditVerdict(text, passMarker = '[AUDIT_PASS]', blockedMarker = '[AUDIT_BLOCKED]') {
+  if (hasDualMarkerSignal(text, blockedMarker)) return 'blocked';
+  if (hasDualMarkerSignal(text, passMarker)) return 'passed';
+  return 'needs_fix';
+}
+
+function clipDualRelayText(text, maxChars = DUAL_MAX_RELAY_CHARS) {
+  const clean = String(text || '').trim();
+  if (clean.length <= maxChars) return clean;
+  return `${clean.slice(0, maxChars)}\n\n…（输出过长，已保留前 ${maxChars} 字符，完整记录请查看工作区文件或原会话）`;
+}
+
+function makeDualSnippet(text) {
+  return String(text || '').replace(/\s+/g, ' ').trim().slice(0, 220);
+}
+
+export function buildDualDevKickoffPrompt(workflow, dualLoop) {
+  const goalPrompt = String(workflow.objective_json?.goal_prompt || '').trim();
+  const cands = Array.isArray(workflow.candidate_resources_json) ? workflow.candidate_resources_json : [];
+  const auditWho = dualLoop?.audit_mode === 'colleague' && dualLoop?.audit_member_id
+    ? `同事 @${dualLoop.audit_member_id} 的独立对抗审计方`
+    : '另一核独立对抗审计方';
+  return [
+    `【双核自动对抗开发 · 第 1/${dualLoop?.max_rounds || 5} 轮 · 开发方启动】`,
+    `任务：TASK-${workflow.task_number} · ${workflow.title}`,
+    `工作模式：极简双核交替闭环（你负责开发交付，每轮完成后系统将自动把你的交付成果转交给${auditWho}进行严格独立审计；若发现问题将自动打回给你逐项整改，直至全部通过）。`,
+    '',
+    '### 任务目标与指令',
+    goalPrompt || workflow.title,
+    ...(cands.length ? [
+      '',
+      `### 已授权共享算力池（已自动下发 .am-compute/am-ssh.mjs）`,
+      cands.map(c => `- ${c.label} (${c.node})`).join('\n'),
+    ] : []),
+    '',
+    '### 本轮交付要求',
+    '1. 自主分析问题、完成代码/配置实现与真实验证；',
+    '2. 在回复末尾清晰给出：改动文件/方案说明、实测验证命令与完整输出、关键指标/对照数据及证据路径，以便审计方直接独立复核。',
+  ].join('\n');
+}
+
+export function buildDualAuditHandoffMessage(workflow, dualLoop, devBranch, devOutput) {
+  const devLabel = `${String(devBranch?.harness || 'agy').toUpperCase()}${devBranch?.llm_model ? ` (${devBranch.llm_model})` : ''}`;
+  const goalPrompt = String(workflow.objective_json?.goal_prompt || '').trim();
+  const passMarker = dualLoop?.pass_marker || '[AUDIT_PASS]';
+  const blockedMarker = dualLoop?.blocked_marker || '[AUDIT_BLOCKED]';
+  return [
+    `【双核自动对抗审计 · 第 ${dualLoop.round}/${dualLoop.max_rounds} 轮 · 来自开发方 ${devLabel} (@${workflow.created_by})】`,
+    `任务：TASK-${workflow.task_number} · ${workflow.title}`,
+    ...(goalPrompt ? ['', '### 原始任务目标', goalPrompt.slice(0, 4000)] : []),
+    '',
+    dualLoop.audit_prompt || DEFAULT_DUAL_AUDIT_PROMPT,
+    '',
+    `（自动闭环判定协议：若全部验收通过请单独一行输出 ${passMarker}；若遇硬阻塞需人工决策请单独一行输出 ${blockedMarker}；否则直接列出须整改的问题清单，系统将自动发回开发方修改。）`,
+    '',
+    '---',
+    '### 开发方本轮交付输出',
+    '',
+    clipDualRelayText(devOutput),
+  ].join('\n');
+}
+
+export function buildDualFixHandoffMessage(workflow, dualLoop, nextRound, auditBranch, auditOutput) {
+  const auditOwner = auditBranch?.assignee_member_id ? ` · @${auditBranch.assignee_member_id}` : '';
+  const auditLabel = `${String(auditBranch?.harness || 'codex').toUpperCase()}${auditBranch?.llm_model ? ` (${auditBranch.llm_model})` : ''}${auditOwner}`;
+  return [
+    `【双核自动对抗整改 · 第 ${nextRound}/${dualLoop.max_rounds} 轮 · 来自审计方 ${auditLabel}】`,
+    `任务：TASK-${workflow.task_number} · ${workflow.title}`,
+    '',
+    dualLoop.fix_prompt || DEFAULT_DUAL_FIX_PROMPT,
+    '',
+    '---',
+    '### 审计方本轮对抗测试与审计意见',
+    '',
+    clipDualRelayText(auditOutput),
+  ].join('\n');
+}
+
+export async function relayDualAuditTurnTx(cx, workflowId, actorId, {
+  direction,
+  sourceText,
+  forceSend = false,
+  triggerSource = 'auto',
+} = {}) {
+  const wf = await one(
+    `SELECT w.*, t.number AS task_number FROM tuning_workflows w JOIN tasks t ON t.id = w.task_id WHERE w.id=$1 FOR UPDATE OF w`,
+    [workflowId],
+    cx,
+  );
+  if (!wf || wf.objective_json?.workflow_mode !== 'dual_audit') {
+    return { skipped: 'not_dual_audit' };
+  }
+  const obj = wf.objective_json && typeof wf.objective_json === 'object' ? { ...wf.objective_json } : {};
+  const loop = obj.dual_loop && typeof obj.dual_loop === 'object' ? { ...obj.dual_loop } : null;
+  if (!loop) return { skipped: 'no_dual_loop' };
+  if (!forceSend && !loop.enabled) return { skipped: 'loop_disabled' };
+
+  const branches = await many(
+    `SELECT * FROM tuning_branches WHERE workflow_id=$1 ORDER BY id FOR UPDATE`,
+    [workflowId],
+    cx,
+  );
+  const devBr = branches.find(b => b.branch_key === 'dev');
+  const auditBr = branches.find(b => b.branch_key === 'audit');
+  if (!devBr || !auditBr) return { skipped: 'missing_dual_branches' };
+
+  const cleanText = String(sourceText || '').trim();
+  const hash = dualTextHash(cleanText);
+  if (!cleanText || !hash) return { skipped: 'empty_output' };
+
+  const nowIso = new Date().toISOString();
+  const prevHistory = Array.isArray(loop.history) ? [...loop.history] : [];
+  const effectiveActor = actorId || wf.created_by;
+
+  if (direction === 'dev_to_audit') {
+    if (!forceSend && hash === String(loop.last_dev_hash || '')) {
+      return { skipped: 'duplicate_dev_hash' };
+    }
+    if (!forceSend && loop.state !== 'waiting_dev' && loop.state !== 'waiting_accept') {
+      return { skipped: `unexpected_state:${loop.state}` };
+    }
+    // If colleague auditor hasn't accepted invitation yet, park cleanly in waiting_accept and auto-relay upon acceptance!
+    if (auditBr.delegation_status === 'pending_acceptance') {
+      const nextLoop = {
+        ...loop,
+        enabled: true,
+        state: 'waiting_accept',
+        last_dev_hash: hash,
+        pending_dev_output: clipDualRelayText(cleanText),
+        last_error: null,
+        last_summary: `第 ${loop.round}/${loop.max_rounds} 轮开发已完成，等待受邀同事 @${auditBr.delegation_json?.to_member_id || loop.audit_member_id || '同事'} 接收审计邀请后自动转交`,
+      };
+      obj.dual_loop = nextLoop;
+      await cx.query(`UPDATE tuning_workflows SET objective_json=$2, updated_at=now() WHERE id=$1`, [wf.id, JSON.stringify(obj)]);
+      await cx.query(`UPDATE tuning_branches SET status='idle', updated_at=now() WHERE id=$1`, [devBr.id]);
+      const inviteeId = String(auditBr.delegation_json?.to_member_id || loop.audit_member_id || '').trim();
+      if (inviteeId) {
+        await notify(cx, wf.task_id, inviteeId, 'tuning_delegation_invite', `tuning:dual_ready:${wf.id}:r${loop.round}`, {
+          workflow_id: wf.id,
+          task_number: wf.task_number,
+          branch_key: 'audit',
+          from_member_id: wf.created_by,
+          message: `双核对抗审计任务 TASK-${wf.task_number}（${wf.title}）第 ${loop.round} 轮开发已完成交付，等待您接收审计邀请并开启独立对抗审查`,
+          url: `/tuning/${wf.id}`,
+        });
+      }
+      await emitTuningEvent(cx, wf, effectiveActor, 'dev', 'dual_audit_waiting_accept', nextLoop.last_summary, { round: loop.round, invitee: inviteeId || null });
+      return { ok: true, state: 'waiting_accept', loop: nextLoop };
+    }
+
+    const msg = buildDualAuditHandoffMessage(wf, loop, devBr, cleanText);
+    const disp = await enqueueDispatch(cx, wf, wf.task_number, auditBr, 'dsh_turn', {
+      dual_audit_relay: true,
+      dual_round: loop.round,
+      dual_direction: 'dev_to_audit',
+      dsh_prompt: msg,
+      prompt: msg,
+      run_label: `双核对抗审计 · 第 ${loop.round}/${loop.max_rounds} 轮`,
+      dedupe_suffix: `dual-d2a-r${loop.round}-${hash.slice(0, 10)}${forceSend ? `-${Date.now().toString(36)}` : ''}`,
+    });
+    let grantForPush = null;
+    if (auditBr.codexweb_grant_id) {
+      grantForPush = await one(`SELECT * FROM tuning_codexweb_grants WHERE id=$1 AND status='active'`, [auditBr.codexweb_grant_id], cx);
+    }
+    const nextHistory = [
+      ...prevHistory,
+      {
+        round: loop.round,
+        from: 'dev',
+        to: 'audit',
+        at: nowIso,
+        trigger: triggerSource,
+        snippet: makeDualSnippet(cleanText),
+        full_text: clipDualRelayText(cleanText, 24000),
+      },
+    ].slice(-40);
+    const nextLoop = {
+      ...loop,
+      enabled: true,
+      state: 'waiting_audit',
+      last_dev_hash: hash,
+      last_relay_at: nowIso,
+      last_error: null,
+      last_summary: `第 ${loop.round}/${loop.max_rounds} 轮 · 已自动将开发交付转交审计方，等待独立对抗审计结论`,
+      history: nextHistory,
+    };
+    delete nextLoop.pending_dev_output;
+    obj.dual_loop = nextLoop;
+    await cx.query(`UPDATE tuning_workflows SET status='running', objective_json=$2, updated_at=now() WHERE id=$1`, [wf.id, JSON.stringify(obj)]);
+    await cx.query(`UPDATE tuning_branches SET status='idle', updated_at=now() WHERE id=$1`, [devBr.id]);
+    await cx.query(`UPDATE tuning_branches SET status='running', last_summary=$2, updated_at=now() WHERE id=$1`, [auditBr.id, `第 ${loop.round} 轮对抗审计已下发，等待审计方回复`]);
+    await emitTuningEvent(cx, wf, effectiveActor, 'audit', 'dual_audit_relayed', nextLoop.last_summary, { round: loop.round, direction: 'dev_to_audit', dispatch_id: disp?.id || null });
+    return {
+      ok: true,
+      state: 'waiting_audit',
+      loop: nextLoop,
+      dispatch: disp,
+      ...(disp && grantForPush ? { pushItem: { grant: grantForPush, dispatch: disp } } : {}),
+    };
+  }
+
+  if (direction === 'audit_to_dev') {
+    if (!forceSend && hash === String(loop.last_audit_hash || '')) {
+      return { skipped: 'duplicate_audit_hash' };
+    }
+    if (!forceSend && loop.state !== 'waiting_audit') {
+      return { skipped: `unexpected_state:${loop.state}` };
+    }
+    const verdict = detectDualAuditVerdict(cleanText, loop.pass_marker || '[AUDIT_PASS]', loop.blocked_marker || '[AUDIT_BLOCKED]');
+
+    if (verdict === 'passed' && !forceSend) {
+      const nextHistory = [
+        ...prevHistory,
+        {
+          round: loop.round,
+          from: 'audit',
+          to: 'done',
+          verdict: 'passed',
+          at: nowIso,
+          trigger: triggerSource,
+          snippet: makeDualSnippet(cleanText),
+          full_text: clipDualRelayText(cleanText, 24000),
+        },
+      ].slice(-40);
+      const nextLoop = {
+        ...loop,
+        enabled: false,
+        state: 'passed',
+        last_audit_hash: hash,
+        last_relay_at: nowIso,
+        last_error: null,
+        last_summary: `第 ${loop.round}/${loop.max_rounds} 轮 · 审计通过（${loop.pass_marker || '[AUDIT_PASS]'}），双核自动闭环完成`,
+        history: nextHistory,
+      };
+      obj.dual_loop = nextLoop;
+      await cx.query(`UPDATE tuning_workflows SET status='waiting_review', stage='independent_review', objective_json=$2, updated_at=now() WHERE id=$1`, [wf.id, JSON.stringify(obj)]);
+      await cx.query(`UPDATE tuning_branches SET status='completed', updated_at=now() WHERE id IN ($1, $2)`, [devBr.id, auditBr.id]);
+      await emitTuningEvent(cx, wf, effectiveActor, 'audit', 'dual_audit_passed', nextLoop.last_summary, { round: loop.round, verdict: 'passed' });
+      await notify(cx, wf.task_id, wf.created_by, 'tuning_delivery_ready', `tuning:dual_pass:${wf.id}:r${loop.round}`, {
+        workflow_id: wf.id,
+        task_number: wf.task_number,
+        message: `✅ 双核对抗审计 TASK-${wf.task_number}（${wf.title}）在第 ${loop.round} 轮已通过独立审计 (${loop.pass_marker || '[AUDIT_PASS]'})，可前往工作台查看最终报告并一键结项`,
+        url: `/tuning/${wf.id}`,
+      });
+      return { ok: true, state: 'passed', verdict: 'passed', loop: nextLoop };
+    }
+
+    if (verdict === 'blocked' && !forceSend) {
+      const nextHistory = [
+        ...prevHistory,
+        {
+          round: loop.round,
+          from: 'audit',
+          to: 'blocked',
+          verdict: 'blocked',
+          at: nowIso,
+          trigger: triggerSource,
+          snippet: makeDualSnippet(cleanText),
+          full_text: clipDualRelayText(cleanText, 24000),
+        },
+      ].slice(-40);
+      const nextLoop = {
+        ...loop,
+        enabled: false,
+        state: 'blocked',
+        last_audit_hash: hash,
+        last_relay_at: nowIso,
+        last_error: null,
+        last_summary: `第 ${loop.round}/${loop.max_rounds} 轮 · 审计标记硬阻塞（${loop.blocked_marker || '[AUDIT_BLOCKED]'}），请人工拍板`,
+        history: nextHistory,
+      };
+      obj.dual_loop = nextLoop;
+      await cx.query(`UPDATE tuning_workflows SET objective_json=$2, updated_at=now() WHERE id=$1`, [wf.id, JSON.stringify(obj)]);
+      await cx.query(`UPDATE tuning_branches SET status='idle', updated_at=now() WHERE id IN ($1, $2)`, [devBr.id, auditBr.id]);
+      await emitTuningEvent(cx, wf, effectiveActor, 'audit', 'dual_audit_blocked', nextLoop.last_summary, { round: loop.round, verdict: 'blocked' });
+      await notify(cx, wf.task_id, wf.created_by, 'tuning_human_escalation', `tuning:dual_blk:${wf.id}:r${loop.round}`, {
+        workflow_id: wf.id,
+        task_number: wf.task_number,
+        summary: nextLoop.last_summary,
+        message: `🚫 双核对抗审计 TASK-${wf.task_number} 第 ${loop.round} 轮被审计方标记硬阻塞，请人工拍板后恢复继续`,
+        url: `/tuning/${wf.id}`,
+      });
+      return { ok: true, state: 'blocked', verdict: 'blocked', loop: nextLoop };
+    }
+
+    if (loop.round >= loop.max_rounds && !forceSend) {
+      const nextHistory = [
+        ...prevHistory,
+        {
+          round: loop.round,
+          from: 'audit',
+          to: 'max_rounds',
+          verdict: 'needs_fix',
+          at: nowIso,
+          trigger: triggerSource,
+          snippet: makeDualSnippet(cleanText),
+          full_text: clipDualRelayText(cleanText, 24000),
+        },
+      ].slice(-40);
+      const nextLoop = {
+        ...loop,
+        enabled: false,
+        state: 'max_rounds',
+        last_audit_hash: hash,
+        last_relay_at: nowIso,
+        last_error: null,
+        last_summary: `已达最大交替轮次（${loop.round}/${loop.max_rounds}），可一键增加轮次后继续`,
+        history: nextHistory,
+      };
+      obj.dual_loop = nextLoop;
+      await cx.query(`UPDATE tuning_workflows SET objective_json=$2, updated_at=now() WHERE id=$1`, [wf.id, JSON.stringify(obj)]);
+      await cx.query(`UPDATE tuning_branches SET status='idle', updated_at=now() WHERE id IN ($1, $2)`, [devBr.id, auditBr.id]);
+      await emitTuningEvent(cx, wf, effectiveActor, 'audit', 'dual_audit_max_rounds', nextLoop.last_summary, { round: loop.round, max_rounds: loop.max_rounds });
+      return { ok: true, state: 'max_rounds', verdict: 'needs_fix', loop: nextLoop };
+    }
+
+    const nextRound = Number(loop.round || 1) + 1;
+    const nextMax = Math.max(Number(loop.max_rounds || 5), nextRound);
+    const msg = buildDualFixHandoffMessage(wf, { ...loop, max_rounds: nextMax }, nextRound, auditBr, cleanText);
+    const disp = await enqueueDispatch(cx, wf, wf.task_number, devBr, 'dsh_turn', {
+      dual_audit_relay: true,
+      dual_round: nextRound,
+      dual_direction: 'audit_to_dev',
+      dsh_prompt: msg,
+      prompt: msg,
+      run_label: `双核对抗整改 · 第 ${nextRound}/${nextMax} 轮`,
+      dedupe_suffix: `dual-a2d-r${nextRound}-${hash.slice(0, 10)}${forceSend ? `-${Date.now().toString(36)}` : ''}`,
+    });
+    const nextHistory = [
+      ...prevHistory,
+      {
+        round: loop.round,
+        from: 'audit',
+        to: 'dev',
+        verdict: 'needs_fix',
+        at: nowIso,
+        trigger: triggerSource,
+        snippet: makeDualSnippet(cleanText),
+        full_text: clipDualRelayText(cleanText, 24000),
+      },
+    ].slice(-40);
+    const nextLoop = {
+      ...loop,
+      enabled: true,
+      round: nextRound,
+      max_rounds: nextMax,
+      state: 'waiting_dev',
+      last_audit_hash: hash,
+      last_relay_at: nowIso,
+      last_error: null,
+      last_summary: `第 ${nextRound}/${nextMax} 轮 · 已将审计问题发回开发方整改`,
+      history: nextHistory,
+    };
+    obj.dual_loop = nextLoop;
+    await cx.query(`UPDATE tuning_workflows SET status='running', objective_json=$2, updated_at=now() WHERE id=$1`, [wf.id, JSON.stringify(obj)]);
+    await cx.query(`UPDATE tuning_branches SET status='idle', updated_at=now() WHERE id=$1`, [auditBr.id]);
+    await cx.query(`UPDATE tuning_branches SET status='running', last_summary=$2, updated_at=now() WHERE id=$1`, [devBr.id, `第 ${nextRound} 轮按审计意见整改中`]);
+    await emitTuningEvent(cx, wf, effectiveActor, 'dev', 'dual_audit_relayed', nextLoop.last_summary, { round: nextRound, direction: 'audit_to_dev', dispatch_id: disp?.id || null });
+    return { ok: true, state: 'waiting_dev', verdict: 'needs_fix', loop: nextLoop, dispatch: disp };
+  }
+
+  return { skipped: 'invalid_direction' };
+}
+
+export async function runDualAuditTickForWorkflow(workflowId) {
+  await ensureTuningSchema();
+  const txRes = await transaction(async cx => {
+    const wf = await one(`SELECT * FROM tuning_workflows WHERE id=$1`, [workflowId], cx);
+    if (!wf || wf.status !== 'running' || wf.objective_json?.workflow_mode !== 'dual_audit') {
+      return null;
+    }
+    const loop = wf.objective_json?.dual_loop;
+    if (!loop || !loop.enabled) return null;
+    if (loop.state !== 'waiting_dev' && loop.state !== 'waiting_audit') return null;
+
+    const targetKey = loop.state === 'waiting_dev' ? 'dev' : 'audit';
+    const br = await one(`SELECT * FROM tuning_branches WHERE workflow_id=$1 AND branch_key=$2`, [workflowId, targetKey], cx);
+    if (!br || br.status !== 'idle') return null;
+    const pendingDisp = await one(
+      `SELECT id FROM tuning_dispatches WHERE workflow_id=$1 AND branch_key=$2 AND status IN ('pending','claimed') LIMIT 1`,
+      [workflowId, targetKey],
+      cx,
+    );
+    if (pendingDisp) return null;
+    const replyText = String(br.runtime_context_json?.last_full_reply || '').trim();
+    if (!replyText) return null;
+    // Ignore synthetic session-bind / handoff placeholder stubs (never mistake an unexecuted session bind for a real model reply!)
+    if (/^\[?(?:DSH|AGY|Codex)\]?\s*(?:交接包已就绪|会话已就绪|已绑定会话)|未执行模型轮次|等待首次打开/i.test(replyText)) {
+      return null;
+    }
+    const direction = targetKey === 'dev' ? 'dev_to_audit' : 'audit_to_dev';
+    return relayDualAuditTurnTx(cx, workflowId, wf.created_by, {
+      direction,
+      sourceText: replyText,
+      forceSend: false,
+      triggerSource: 'auto_tick',
+    });
+  });
+  if (txRes?.pushItem) {
+    const actor = { id: 'system', name: 'system', role: 'admin' };
+    await drainA2ADispatchPushes(actor, [txRes.pushItem]).catch(() => {});
+  }
+  return txRes;
+}
+
 export const objectiveSchema = z.object({
   goal_prompt: z.string().trim().max(100000).optional().default(''),
+  workflow_mode: z.enum(['free_collab', 'dual_audit']).optional(),
+  dual_loop: z.record(z.string(), z.unknown()).optional(),
   ttft_ms: z.number().finite().positive().max(1_000_000).nullable().optional(),
   tpot_ms: z.number().finite().positive().max(1_000_000).nullable().optional(),
   throughput_tps: z.number().finite().positive().max(10_000_000).nullable().optional(),
@@ -893,6 +1334,9 @@ export const objectiveSchema = z.object({
   orchestration_rules_version: z.number().int().positive().optional(),
   orchestration_rules_updated_at: z.string().max(80).optional(),
   remote_storage_root: z.string().trim().max(300).optional(),
+  auto_kickoff: z.boolean().optional(),
+  delivery_kind: z.enum(['auto', 'inference_service', 'file_artifact']).optional(),
+  require_image: z.boolean().optional(),
 }).strict();
 
 export const metricSchema = z.object({
@@ -1035,9 +1479,36 @@ export const candidateResourceSchema = z.object({
   cards: z.array(z.string().max(32)).max(128).default([]),
 }).strict();
 
+export const dualAuditConfigSchema = z.object({
+  max_rounds: z.number().int().min(1).max(200).default(5),
+  audit_prompt: z.string().trim().max(16000).optional().default(''),
+  fix_prompt: z.string().trim().max(16000).optional().default(''),
+  pass_marker: z.string().trim().min(2).max(64).optional().default('[AUDIT_PASS]'),
+  blocked_marker: z.string().trim().min(2).max(64).optional().default('[AUDIT_BLOCKED]'),
+  dev_harness: z.enum(['dsh', 'codex', 'agy']).default('agy'),
+  dev_agent_id: z.string().trim().max(80).optional().default(''),
+  dev_llm_provider: z.string().trim().max(80).optional().default(''),
+  dev_llm_model: z.string().trim().max(120).optional().default(''),
+  dev_reasoning_effort: z.string().trim().max(40).optional().default(''),
+  dev_project_path: z.string().trim().max(260).optional().default('projects/AM-双核开发'),
+  dev_skills: z.array(z.string().trim().min(1).max(120)).max(20).optional().default([]),
+  audit_mode: z.enum(['colleague', 'self']).default('colleague'),
+  audit_member_id: z.string().trim().max(80).optional().default(''),
+  audit_note: z.string().trim().max(600).optional().default(''),
+  audit_harness: z.enum(['dsh', 'codex', 'agy']).default('codex'),
+  audit_agent_id: z.string().trim().max(80).optional().default(''),
+  audit_llm_provider: z.string().trim().max(80).optional().default(''),
+  audit_llm_model: z.string().trim().max(120).optional().default(''),
+  audit_reasoning_effort: z.string().trim().max(40).optional().default(''),
+  audit_project_path: z.string().trim().max(260).optional().default('projects/AM-独立监管审计'),
+  audit_skills: z.array(z.string().trim().min(1).max(120)).max(20).optional().default([]),
+}).strict();
+
 export const createWorkflowSchema = z.object({
   project_id: z.uuid(),
   title: z.string().trim().min(2).max(160),
+  workflow_mode: z.enum(['free_collab', 'dual_audit']).optional().default('free_collab'),
+  dual_config: dualAuditConfigSchema.optional(),
   model_name: z.string().trim().max(120).optional().transform(v => (v && v.trim()) ? v.trim() : '自动探测（由目标描述与实机环境决定）'),
   framework_name: z.string().trim().max(120).optional().transform(v => (v && v.trim()) ? v.trim() : '自动识别（由主控登录目标机探测）'),
   hardware_profile: z.string().trim().min(1).max(600).default('动态共享算力池（按需借用、完成释放）'),
@@ -1301,7 +1772,7 @@ function isExploratoryConfig(cfg) {
 }
 
 // K02: Inspect live or stale (heartbeat-expired) external measurement job on a branch
-function inspectExternalJobState(branch, nowMs = Date.now()) {
+export function inspectExternalJobState(branch, nowMs = Date.now()) {
   const ej = branch?.runtime_context_json?.external_job;
   if (!ej || typeof ej !== 'object' || !ej.job_id) {
     return { present: false, active: false, stale: false, terminal: false, status: null, job_id: null };
@@ -1529,7 +2000,266 @@ function sanitizeStabilityRuns(rawRuns, objective, candidateMetrics) {
   };
 }
 
-function validateCloseoutCompleteness(closeout, objective) {
+// AR13 & AR10: Distinguish inference-service delivery (needs Docker image_ref) from generic/file-artifact delivery
+export function resolveDeliveryKind(workflow, objective) {
+  const obj = (objective && typeof objective === 'object') ? objective : (workflow?.objective_json || {});
+  if (obj.require_image === true) return 'inference_service';
+  if (obj.delivery_kind === 'inference_service' || obj.delivery_kind === 'file_artifact') {
+    const goalTxt = `${obj.goal_prompt || ''}\n${obj.custom_notes || ''}`;
+    if (obj.delivery_kind === 'file_artifact' && /(?:docker\s*镜像|必须提供镜像|交付镜像|image_ref)/i.test(goalTxt)) {
+      return 'inference_service';
+    }
+    return obj.delivery_kind;
+  }
+  const hasNumericKpi = obj.ttft_ms != null || obj.tpot_ms != null || obj.throughput_tps != null;
+  const hasComputePool = Array.isArray(workflow?.candidate_resources_json) && workflow.candidate_resources_json.length > 0;
+  const combined = [
+    obj.goal_prompt || '',
+    obj.custom_notes || '',
+    workflow?.hardware_profile || '',
+    workflow?.model_name || '',
+    workflow?.framework_name || '',
+  ].join('\n');
+  const explicitOffline = /(?:禁止联网|禁止登录|不得联网|不得登录|不登录机器|离线工作区|本地目录|只读当前目录)/i.test(combined);
+  if (explicitOffline && !hasNumericKpi && !hasComputePool && !/(?:docker\s*镜像|推理镜像|镜像包)/i.test(combined)) {
+    return 'file_artifact';
+  }
+  if (hasNumericKpi || hasComputePool || /(?:910[bc]|npu|gpu|vllm|sglang|deepinfer|triton|ascend|推理框架|推理服务|docker\s*镜像|镜像包|吞吐|ttft|tpot)/i.test(combined)) {
+    return 'inference_service';
+  }
+  return 'file_artifact';
+}
+
+// AR08: Detect contradiction between self-reported accuracy_ok=true and raw failure log/config/summary
+export function detectEvidenceContradiction({ summary = '', accuracyNote = '', config = {}, evidenceRef = '' } = {}) {
+  const cfg = (config && typeof config === 'object') ? config : {};
+  for (const k of ['exit_code', 'returncode', 'rc']) {
+    if (cfg[k] !== undefined && cfg[k] !== null && Number.isFinite(Number(cfg[k])) && Number(cfg[k]) !== 0) {
+      return `config.${k}=${cfg[k]} 非 0（原始执行失败），与 accuracy_ok=true 矛盾`;
+    }
+  }
+  if (cfg.passed === false || cfg.ok === false || cfg.verified === false) {
+    return 'config 标注 passed/ok/verified=false，与 accuracy_ok=true 矛盾';
+  }
+  if (typeof cfg.status === 'string' && /^(?:fail|failed|error|crashed|broken)$/i.test(cfg.status.trim())) {
+    return `config.status=${cfg.status}，与 accuracy_ok=true 矛盾`;
+  }
+  const text = `${String(summary || '')}\n${String(accuracyNote || '')}`;
+  const hasFixNegation = /(?:已修复|修复通过|回归通过|不再报错|已解决.*(?:报错|失败)|fixed|all\s+tests?\s+passed|regression\s+passed)/i.test(text);
+  const explicitFailureRe = /(?:报错退出|失败退出|字段未修复|尚未修复|未修复|测试失败|回归失败|校验失败|断言失败|未通过验证|exit\s*(?:code)?\s*[=:]?\s*[1-9]\d*|returncode\s*[=:]?\s*[1-9]\d*|Traceback\s*\(most recent call last\)|KeyError\s*:)/i;
+  if (explicitFailureRe.test(text) && !hasFixNegation) {
+    return '上报摘要/备注明确记录执行报错或尚未修复，与 accuracy_ok=true 矛盾';
+  }
+  const ref = String(evidenceRef || '').trim();
+  if (ref && !ref.includes('..') && (ref.startsWith('/') || ref.endsWith('.json')) && ref.length < 400) {
+    try {
+      if (fs.existsSync(ref)) {
+        const st = fs.statSync(ref);
+        if (st.isFile() && st.size > 0 && st.size <= 262144) {
+          const raw = fs.readFileSync(ref, 'utf8');
+          if (ref.endsWith('.json') || raw.trim().startsWith('{')) {
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === 'object') {
+              for (const k of ['exit_code', 'returncode', 'rc']) {
+                if (parsed[k] !== undefined && parsed[k] !== null && Number.isFinite(Number(parsed[k])) && Number(parsed[k]) !== 0) {
+                  return `证据文件 ${ref} 记录 ${k}=${parsed[k]}（非零退出码），与 accuracy_ok=true 矛盾`;
+                }
+              }
+              if (parsed.ok === false || parsed.passed === false || parsed.verified === false) {
+                return `证据文件 ${ref} 记录 ok/passed/verified=false，与 accuracy_ok=true 矛盾`;
+              }
+              if (typeof parsed.status === 'string' && /^(?:fail|failed|error|crashed|broken)$/i.test(parsed.status.trim())) {
+                return `证据文件 ${ref} 记录 status=${parsed.status}，与 accuracy_ok=true 矛盾`;
+              }
+            }
+          }
+        }
+      }
+    } catch { /* ignore unreadable/non-json external path */ }
+  }
+  return null;
+}
+
+// AR06: Reject duplicate/boilerplate/passive self-healing claims when escalating engineering blockers to human
+function validateEngineeringSelfHealingAttempts(attempts) {
+  const list = Array.isArray(attempts) ? attempts : [];
+  const passiveOnlyRe = /^(?:查看日志|看日志|检查日志|稍后处理|等待别人|等人工|再看看|重试|重试一次|重新运行|暂未处理|无法解决|处理失败|报错了|需要人工|check\s*logs?|wait|retry|later|todo|tbd|none|n\/a)[\s。，.!?！？]*$/i;
+  const concreteActionOrEvidenceRe = /(?:错误|报错|返回|退出|exit|rc=|code|http|50[0-9]|40[0-9]|diff|对照|修改|补丁|patch|参数|配置|镜像|容器|权限|脚本|日志|文件|路径|测试|命令|--[a-z0-9-]+|\.[a-z0-9]{2,5}|\/[a-z0-9._-]+|:[0-9]+)/i;
+  const seenNorm = new Set();
+  const valid = [];
+  for (const raw of list) {
+    const clean = String(raw || '').trim();
+    if (clean.length < 12) continue;
+    if (passiveOnlyRe.test(clean)) continue;
+    if (!concreteActionOrEvidenceRe.test(clean)) continue;
+    const norm = clean.toLowerCase().replace(/[\s，。、；：,.!！?？"'`()（）\[\]【】_-]+/g, '');
+    if (norm.length < 8 || seenNorm.has(norm)) continue;
+    seenNorm.add(norm);
+    valid.push(clean);
+  }
+  return valid;
+}
+
+// AR03: Authoritative distinct verified progress count (eligible non-duplicate experiments + distinct non-duplicate engineering milestones)
+export async function computeWorkflowProgressCountTx(cx, workflowId, objectiveVersion) {
+  const expRow = await one(
+    `SELECT COUNT(DISTINCT md5(
+       COALESCE(branch_key, '') || '|' ||
+       COALESCE(evidence_ref, '') || '|' ||
+       COALESCE(ttft_ms::text, '') || '|' ||
+       COALESCE(tpot_ms::text, '') || '|' ||
+       COALESCE(throughput_tps::text, '') || '|' ||
+       COALESCE(accuracy_ok::text, '') || '|' ||
+       COALESCE(accuracy_note, '')
+     ))::int AS cnt
+     FROM tuning_experiments
+     WHERE workflow_id=$1 AND objective_version=$2 AND stale_for_objective=false`,
+    [workflowId, Number(objectiveVersion || 1)],
+    cx,
+  );
+  const msRow = await one(
+    `SELECT COUNT(DISTINCT COALESCE(
+       NULLIF(detail_json->>'progress_fingerprint', ''),
+       md5(COALESCE(branch_key, '') || '|' || COALESCE(detail_json->>'evidence_ref', '') || '|' || COALESCE(LEFT(detail_json->>'summary', 200), ''))
+     ))::int AS cnt
+     FROM tuning_events
+     WHERE workflow_id=$1
+       AND kind='milestone'
+       AND COALESCE((detail_json->>'objective_version')::int, $2) = $2
+       AND COALESCE((detail_json->>'has_real_progress')::boolean, false) = true
+       AND COALESCE((detail_json->>'ineligible_source')::boolean, false) = false`,
+    [workflowId, Number(objectiveVersion || 1)],
+    cx,
+  );
+  const eligibleExps = Number(expRow?.cnt || 0);
+  const engineeringMilestones = Number(msRow?.cnt || 0);
+  return {
+    eligible_experiments: eligibleExps,
+    engineering_milestones: engineeringMilestones,
+    total_progress: eligibleExps + engineeringMilestones,
+  };
+}
+
+// AR04: Unified branch termination/cancellation guard (protects sole executable primary trunk across terminate_branch & cancel_trial)
+async function assertCanTerminateOrCancelBranchTx(cx, workflow, b, { outcome = 'unspecified', reason = '', actor = null, forceManual = false } = {}) {
+  const allOtherWorkers = await many(
+    `SELECT b2.*
+     FROM tuning_branches b2
+     WHERE b2.workflow_id=$1 AND b2.id<>$2 AND b2.role <> 'master' AND b2.track <> 'lead'
+       AND b2.status IN ('running', 'idle', 'waiting_answer')`,
+    [workflow.id, b.id],
+    cx,
+  );
+  const openWaitsTargetingB = await many(
+    `SELECT from_branch FROM tuning_waits WHERE workflow_id=$1 AND to_branch=$2 AND status='open'`,
+    [workflow.id, b.branch_key],
+    cx,
+  );
+  const waitingOnB = new Set(openWaitsTargetingB.map(w => String(w.from_branch)));
+  const realExecutableSuccessors = allOtherWorkers.filter(w => {
+    if (w.track === 'track_formal' && !w.design_ready) return false;
+    if (w.runtime_context_json?.never_started === true) return false;
+    if (w.status === 'waiting_answer' && waitingOnB.has(String(w.branch_key))) return false;
+    return true;
+  });
+  const isSoleExecutableTrunk = !b.parent_branch_key && realExecutableSuccessors.length === 0;
+  if (!isSoleExecutableTrunk || forceManual) return { isSoleExecutableTrunk, realExecutableSuccessors };
+
+  if (outcome === 'converged') {
+    const goalEval = evaluateGoalMet(workflow.objective_json, workflow.current_best_json, workflow.objective_version);
+    const hasBranchVerifiedExp = Boolean(await one(
+      `SELECT id FROM tuning_experiments
+       WHERE workflow_id=$1 AND branch_key=$2 AND objective_version=$3
+         AND stale_for_objective=false AND accuracy_ok=true
+       LIMIT 1`,
+      [workflow.id, b.branch_key, Number(workflow.objective_version || 1)],
+      cx,
+    ));
+    const hasBranchVerifiedMs = Boolean(await one(
+      `SELECT id FROM tuning_events
+       WHERE workflow_id=$1 AND branch_key=$2 AND kind='milestone'
+         AND COALESCE((detail_json->>'objective_version')::int, $3) = $3
+         AND COALESCE((detail_json->>'has_real_progress')::boolean, false) = true
+         AND COALESCE(detail_json->>'evidence_ref', '') <> ''
+       LIMIT 1`,
+      [workflow.id, b.branch_key, Number(workflow.objective_version || 1)],
+      cx,
+    ));
+    const reasonIndicatesFailure = /(?:报错|失败|未修复|无法修复|没修|卡死|阻塞|error|failed|broken|aborted)/i.test(String(reason || ''));
+    ensure(
+      (goalEval.met || hasBranchVerifiedExp || hasBranchVerifiedMs) && !reasonIndicatesFailure,
+      'CONVERGENCE_EVIDENCE_REQUIRED',
+      `「${b.branch_key}」是当前工作流唯一可执行主干，且尚未登记可验证通过成果（或终止理由表明仍存在未修复错误），禁止直接标记为 converged 完成！请先继续修复并提交可验证证据，或先建立可接手的替代分支后再终止。`,
+      409,
+      { branch_key: b.branch_key, is_last_primary_trunk: true },
+    );
+    return { isSoleExecutableTrunk, realExecutableSuccessors };
+  }
+
+  ensure(
+    false,
+    'LAST_PRIMARY_BRANCH_PROTECTED',
+    `「${b.branch_key}」是当前工作流唯一剩余的可执行主干分支（其余分支均未准入、已停止或正依赖本分支答复），禁止无接手人地终止或取消！请先建立具备执行资格的替代分支，或由负责人通过工作台人工强停/显式确认。`,
+    409,
+    { branch_key: b.branch_key, is_last_primary_trunk: true, outcome },
+  );
+  return { isSoleExecutableTrunk, realExecutableSuccessors };
+}
+
+// AR09: Whenever dispatches are superseded, ensure no session-less 'running' branch stays stuck displaying fake execution!
+export async function reconcileSupersededRunningBranchesTx(cx, supersededRows = []) {
+  if (!Array.isArray(supersededRows) || !supersededRows.length) return [];
+  const seen = new Set();
+  const reconciled = [];
+  for (const row of supersededRows) {
+    const key = `${row.workflow_id}:${row.branch_key}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const br = await one(
+      `SELECT * FROM tuning_branches WHERE workflow_id=$1 AND branch_key=$2 FOR UPDATE`,
+      [row.workflow_id, row.branch_key],
+      cx,
+    );
+    if (!br || br.status !== 'running') continue;
+    const hasRealSession = Boolean(br.session_id && !String(br.session_id).startsWith('agy_pending_'));
+    if (hasRealSession) continue;
+    const activeDisp = await one(
+      `SELECT id FROM tuning_dispatches WHERE workflow_id=$1 AND branch_key=$2 AND status IN ('pending','claimed') LIMIT 1`,
+      [row.workflow_id, row.branch_key],
+      cx,
+    );
+    if (activeDisp) continue;
+    const isUnreadyShard = Boolean(br.parent_branch_key) && (
+      (br.track === 'track_formal' && !br.design_ready)
+      || br.runtime_context_json?.never_started === true
+    );
+    const nextStatus = isUnreadyShard ? 'cancelled' : 'idle';
+    const reasonText = isUnreadyShard
+      ? `分片 ${br.branch_key} 首轮派单因父任务/分支未准入已作废（无真实会话），已自动撤销运行态并归还分片名额`
+      : `分支 ${br.branch_key} 派单已作废且尚未创建真实会话，已自动从执行中回退为待命态`;
+    const nextRt = {
+      ...(br.runtime_context_json || {}),
+      dispatch_state: 'superseded_cleaned',
+      ...(isUnreadyShard ? { cancel_reason: 'dispatch_superseded_no_session', cancelled_at: new Date().toISOString() } : {}),
+    };
+    await cx.query(
+      `UPDATE tuning_branches SET status=$2, last_summary=$3, runtime_context_json=$4, updated_at=now() WHERE id=$1`,
+      [br.id, nextStatus, reasonText, JSON.stringify(nextRt)],
+    );
+    const wf = await one(`SELECT id, task_id, created_by FROM tuning_workflows WHERE id=$1`, [row.workflow_id], cx);
+    if (wf) {
+      await cx.query(
+        `INSERT INTO tuning_events(workflow_id, branch_key, kind, actor_id, title, detail_json)
+         VALUES($1, $2, 'dispatch_superseded_reconciled', $3, $4, $5)`,
+        [row.workflow_id, row.branch_key, wf.created_by || null, reasonText, JSON.stringify({ branch_key: br.branch_key, next_status: nextStatus, superseded_dispatch_id: row.id || null })],
+      );
+    }
+    reconciled.push({ workflow_id: row.workflow_id, branch_key: br.branch_key, next_status: nextStatus });
+  }
+  return reconciled;
+}
+
+function validateCloseoutCompleteness(closeout, objective, workflow = null) {
   const pkgMissing = [];
   const reproMissing = [];
   const stabMissing = [];
@@ -1538,10 +2268,17 @@ function validateCloseoutCompleteness(closeout, objective) {
   const stab = closeout?.stability_check || {};
   const runs = Array.isArray(stab.runs) ? stab.runs : [];
   const pkgDigest = String(pkg.package_digest || computePackageDigest(pkg));
+  const deliveryKind = resolveDeliveryKind(workflow, objective);
 
-  if (String(pkg.image_ref || '').trim().length < 3) pkgMissing.push('缺少调优后框架镜像或离线镜像包路径 (image_ref)');
-  if (String(pkg.source_ref || '').trim().length < 3) pkgMissing.push('缺少调优后源码版本/commit/补丁引用 (source_ref)');
-  if (String(pkg.launch_cmd_ref || '').trim().length < 3) pkgMissing.push('缺少复现启动配置与压测脚本入口 (launch_cmd_ref)');
+  if (deliveryKind === 'inference_service' && String(pkg.image_ref || '').trim().length < 3) {
+    pkgMissing.push('缺少调优后框架镜像或离线镜像包路径 (image_ref)');
+  }
+  if (String(pkg.source_ref || '').trim().length < 3) {
+    pkgMissing.push(deliveryKind === 'file_artifact' ? '缺少修复后的脚本/产物文件或源码版本引用 (source_ref)' : '缺少调优后源码版本/commit/补丁引用 (source_ref)');
+  }
+  if (String(pkg.launch_cmd_ref || '').trim().length < 3) {
+    pkgMissing.push(deliveryKind === 'file_artifact' ? '缺少可重放的本地验证命令或脚本入口 (launch_cmd_ref)' : '缺少复现启动配置与压测脚本入口 (launch_cmd_ref)');
+  }
   if (!isValidChecksumRef(pkg.checksum_sha256)) {
     pkgMissing.push('校验和格式无效（带 sha256: 前缀或裸摘要须为 64 位十六进制，或填写规范的 SHA256SUMS 文件路径）');
   }
@@ -1645,7 +2382,7 @@ function evaluateCloseoutState(workflow, goalEval, liveCandidate, { useFrozenSna
   const stab = co.stability_check || {};
   const versionMatches = co.objective_version != null && Number(co.objective_version) === curVer;
   // M10: Single source of truth for step progress — reuse validateCloseoutCompleteness!
-  const validation = validateCloseoutCompleteness(co, workflow?.objective_json);
+  const validation = validateCloseoutCompleteness(co, workflow?.objective_json, workflow);
   const pkgDone = validation.pkg_ok;
   const reproDone = validation.repro_ok;
   const stabDone = validation.stab_ok;
@@ -2731,6 +3468,7 @@ function buildOverlayBrief(workflow, taskNumber, branch, extra = {}, allBranches
       '4. 主控必须立刻仲裁的 4 类条件：(a) 子任务间文件/卡位/结论冲突；(b) 子任务发出 `resource_fetch` / `network_blocked` 求助需代取中转；(c) 独立监管开出 `blocker` 或未闭环 `warning`；(d) 某分支连续 K 轮无收益或命中终止条件。',
       '5. 若目标子任务仍处于「待同事接收」，请先完成方案拆解并等待同事接收（同事接收后系统自动唤醒主控），严禁主控自己下场抢活！',
       `6. 【主控必报阶段检查点】：每完成一轮多分支汇总、关键指标对比、重大裁决或方案收敛，主控必须调用 \`tuning_report_milestone(workflow_id="${workflow.id}", branch_key="lead", run_label="<阶段名>", summary="<按 7 段规范 Markdown 汇总：最新测量数据表格/相比上一轮提升/距离目标差距/各分支算力机位与落盘路径/根因与发现/证据与复现清单/下一步计划>")\`，系统将自动同步至「整体进展汇报」与原生 \`团队任务 > TASK-${taskNumber} > 进展\`！`,
+      `7. 【积极破局与自主修复责任（拒绝死板「行/不行」二元停滞）】：你是积极的技术总监，不是被动传话筒！子任务报任何环境、容器、依赖、编译、代码、精度或性能故障时，**严禁被动接受「不行」或把同一失败命令换台机原样复读**——必须质疑其前提假设、要求对照一手日志与同机正常样本做最小 Diff、给出**本质不同**的修复/绕行方向，或用 \`tuning_split_branch\` 派洁净上下文分片/不占卡离线任务并行破局！工程问题必须由团队自主修通；仅在穷尽 ≥ 2 种本质不同自愈方案后仍确属物理/外部账号权限/需求拍板边界时，才调用 \`tuning_ask(workflow_id="${workflow.id}", from_branch="lead", to_branch="human", kind="escalation", attempted_fixes=["方案1及实测报错","方案2及实测报错"], question="<事实+根因+可选决策>")\` 升级请求人工确认，严禁未落动作静默回 idle！`,
       '--- 当前子任务执行器清单 ---',
       ...workerBranches.map(wb => {
         const wSkills = Array.isArray(wb.skills_json) && wb.skills_json.length ? wb.skills_json.join(', ') : (wb.skill_ref || '未指定');
@@ -2752,8 +3490,9 @@ function buildOverlayBrief(workflow, taskNumber, branch, extra = {}, allBranches
         return `- branch_key="${wb.branch_key}" | ${wb.title} | 角色=${wb.role} | Harness=${String(wb.harness || 'dsh').toUpperCase()} | 状态=${wb.status} | ${splitDesc} | ${ownerDesc}${scopeBit}${termBit} | Skills=[${wSkills}]`;
       }),
     ] : branch.role !== 'master' ? [
-      '=== 【子任务执行器 A2A 协作、隔离防冲突与代取求助规范】 ===',
-      `- 你是主控 lead 编排下的独立执行子任务（workflow_id="${workflow.id}", branch_key="${branch.branch_key}"${branch.parent_branch_key ? `, 父任务="${branch.parent_branch_key}"` : ''}）。`,
+      '=== 【子任务执行器：完全自主工程排障修复 + A2A 隔离防冲突规范】 ===',
+      `- 你是主控 lead 编排下的独立资深工程执行体（workflow_id="${workflow.id}", branch_key="${branch.branch_key}"${branch.parent_branch_key ? `, 父任务="${branch.parent_branch_key}"` : ''}）。`,
+      `- ★ 自主修复第一原则（拒绝死板僵化）：默认规则是安全护栏而非死板流程图！凡在不干扰他人真实高算力计算、不泄密、规范落盘、不造假 4 条红线之内，遇到任何未预见的容器、环境、驱动、依赖、编译、网络、框架、算子、精度或脚本问题，必须自主按「一手取证 → 对照同机正常样本 Diff → 修改参数/补丁/环境/策略实测验证 → 同假设失败 2 次必须推翻换全新维度」主动修通或创造性绕行，严禁机械复读同一失败命令或遇障躺平！`,
       ...(branch.scope_contract ? [`- ★ 独占任务范围（严禁越界抢其他分支的活或改他人文件）：${branch.scope_contract}`] : []),
       ...(branch.termination_criteria ? [`- ★ 明确终止条件（满足即停并汇报，绝不盲目空转烧 Token）：${branch.termination_criteria}`] : []),
       `- ★ 文件与算力防互踩：所有实验产物严格写在独立目录 \`${sessionProj}\` 与独立远端目录（建议 Git 分支 \`am/task-${taskNumber}/${branch.branch_key}\`）；切勿碰同机其他分支已占用的 NPU 卡位。`,
@@ -2764,12 +3503,16 @@ function buildOverlayBrief(workflow, taskNumber, branch, extra = {}, allBranches
     ...(hasNumericObj
       ? [`量化验收目标 (v${workflow.objective_version}): TTFT<=${obj.ttft_ms ?? '-'}ms, TPOT<=${obj.tpot_ms ?? '-'}ms, TPS>=${obj.throughput_tps ?? '-'}, 精度=${obj.accuracy_gate || 'Golden无回退'}`]
       : (goalPrompt ? [`验收说明 (v${workflow.objective_version}): ${obj.accuracy_gate || '按自然语言任务目标与实测/交付证据核验'}`] : [`目标 (v${workflow.objective_version}): TTFT<=${obj.ttft_ms ?? '-'}ms, TPOT<=${obj.tpot_ms ?? '-'}ms, TPS>=${obj.throughput_tps ?? '-'}, 精度=${obj.accuracy_gate || 'Golden无回退'}`])),
-    ...(workflow.model_name && !String(workflow.model_name).startsWith('自动探测')
-      ? [`指定模型/框架栈: ${workflow.model_name} / ${workflow.framework_name}`]
-      : isPureCoordinator
-        ? ['环境与技术栈: 未固定写死，请通过 `tuning_dispatch_branch` 委派子任务执行器登录目标机器自动探测硬件架构、权重路径与推理栈并回报主控']
-        : ['环境与技术栈: 未固定写死，请直接登录目标机器自动探测硬件架构、权重路径、现有推理框架/工具链后自主制定最优方案']),
-    `候选共享算力池: ${cands.length ? cands.map(c => `${c.label}(${c.node})`).join(' → ') : workflow.hardware_profile}（动态按需借用、完成立即释放；遇他人抢卡自动切换池内备机）`,
+    ...(resolveDeliveryKind(workflow, obj) === 'file_artifact'
+      ? ['执行环境边界: 本地离线/通用文件任务（无远端算力池），严格在允许的本地目录内完成读写、修复与可复验验证，禁止擅自联网或登录外部机器']
+      : workflow.model_name && !String(workflow.model_name).startsWith('自动探测')
+        ? [`指定模型/框架栈: ${workflow.model_name} / ${workflow.framework_name}`]
+        : isPureCoordinator
+          ? ['环境与技术栈: 未固定写死，请通过 `tuning_dispatch_branch` 委派子任务执行器登录目标机器自动探测硬件架构、权重路径与推理栈并回报主控']
+          : ['环境与技术栈: 未固定写死，请直接登录目标机器自动探测硬件架构、权重路径、现有推理框架/工具链后自主制定最优方案']),
+    ...(resolveDeliveryKind(workflow, obj) === 'file_artifact'
+      ? []
+      : [`候选共享算力池: ${cands.length ? cands.map(c => `${c.label}(${c.node})`).join(' → ') : workflow.hardware_profile}（动态按需借用、完成立即释放；遇他人抢卡自动切换池内备机）`]),
     ...(cands.length ? [
       `★ 受保护算力登录工具（已从 AgentMesh 资源池自动下发至当前工作目录 \`${COMPUTE_ENV_DIR_NAME}/\`，免向人工索要密码或堡垒机凭据；已 .gitignore 隔离且 stdout/stderr 自动脱敏，严禁读取/打印 \`${COMPUTE_ENV_DIR_NAME}/pool.json\` 明文！）：`,
       `  - 查看本任务已授权候选机清单：\`node ${COMPUTE_ENV_DIR_NAME}/am-ssh.mjs --list\``,
@@ -2884,6 +3627,25 @@ async function enqueueDispatch(cx, workflow, taskNumber, branch, action, extra =
     && branch.runtime_context_json.lead_sync_notes.length
   ) {
     enrichedExtra = { ...enrichedExtra, lead_sync_notes: branch.runtime_context_json.lead_sync_notes.slice(-4) };
+  }
+  // AR12: Automatically carry pending orchestration rules delta to any branch that has not yet applied the latest stored rules version!
+  if (
+    !['pause_branch', 'cancel_trial', 'stop_workflow'].includes(action)
+    && !enrichedExtra.oversight_mode
+    && !enrichedExtra.non_interrupting_rule_update
+  ) {
+    const wfRulesCur = resolveWorkflowRules(workflow, taskNumber);
+    const appliedRulesVer = Number(branch.runtime_context_json?.rules_version_applied || 0);
+    if (wfRulesCur.version > 1 && wfRulesCur.version > appliedRulesVer) {
+      enrichedExtra = {
+        ...enrichedExtra,
+        pending_rules_update: {
+          version: wfRulesCur.version,
+          storage_root: wfRulesCur.storage_root,
+          rules: wfRulesCur.rules,
+        },
+      };
+    }
   }
   const siblingBranches = await many(
     `SELECT branch_key, parent_branch_key, title, role, track, harness, status, assignee_member_id, delegation_status, delegation_json, target_agent_name, skills_json, skill_ref, allow_split, max_splits, scope_contract, termination_criteria, backup_delegates_json
@@ -3172,10 +3934,11 @@ async function enqueueOversightReviewTx(cx, workflow, ov, grant, {
   const ovProjectPath = ovWs.project_path;
   const ovSessionProjectPath = prevState0.session_project_path || ovWs.session_project_path;
   const ovTaskSubdir = prevState0.task_subdir || ovWs.task_subdir;
+  const handoffSwitchNote = prevState0.pending_handoff_note ? String(prevState0.pending_handoff_note) : '';
   const digestNote = Array.isArray(prevState0.pending_digest) && prevState0.pending_digest.length
     ? `期间合并记录的常规进展摘要：${prevState0.pending_digest.slice(-5).join('；')}`
     : '';
-  const mergedCustomNote = [customNote, digestNote].filter(Boolean).join('\n');
+  const mergedCustomNote = [handoffSwitchNote, customNote, digestNote].filter(Boolean).join('\n');
   const effectiveBootstrapPrompt = bootstrapPrompt
     || (prevState0.bootstrap?.fallback_needed && !prevState0.bootstrap?.prompt_delivered
       ? String(prevState0.bootstrap.agent_bootstrap_prompt || '')
@@ -3238,6 +4001,9 @@ async function enqueueOversightReviewTx(cx, workflow, ov, grant, {
     role: 'overseer',
     track: 'oversight',
     harness: ov.harness || 'dsh',
+    llm_provider: String(prevState0.llm_provider || ''),
+    llm_model: String(prevState0.llm_model || ''),
+    reasoning_effort: String(prevState0.reasoning_effort || ''),
     project_path: ovProjectPath,
     session_project_path: ovSessionProjectPath,
     task_subdir: ovTaskSubdir,
@@ -3282,8 +4048,11 @@ async function enqueueOversightReviewTx(cx, workflow, ov, grant, {
     cx,
   );
 
-  // Update auto_state_json tracking (seen triggers, cooldown timestamp, clear drained digest, bootstrap mark)
+  // Update auto_state_json tracking (seen triggers, cooldown timestamp, clear drained digest & delivered switch handoff, bootstrap mark)
   const prevState = { ...prevState0 };
+  if (prevState.pending_handoff_note) {
+    delete prevState.pending_handoff_note;
+  }
   if (autoTriggered) {
     const prevSeen = Array.isArray(prevState.seen_triggers) ? prevState.seen_triggers : [];
     const nextSeen = triggerKey ? [...new Set([...prevSeen, triggerKey])].slice(-60) : prevSeen;
@@ -4306,9 +5075,11 @@ async function assertControlActionPermissionTx(cx, actor, workflow, action, rawI
     const waitRow = await one(`SELECT to_branch FROM tuning_waits WHERE id=$1 AND workflow_id=$2`, [String(rawInput?.wait_id || ''), workflow.id], cx);
     if (waitRow) {
       ensure(
-        ownsBranch(waitRow.to_branch),
+        waitRow.to_branch !== 'human' && ownsBranch(waitRow.to_branch),
         'FORBIDDEN',
-        `仅目标分支 ${waitRow.to_branch} 的归属成员或任务创建人可答复该等待事项`,
+        waitRow.to_branch === 'human'
+          ? '该阻塞已升级待任务负责人 (Lead) 或管理员人工确认裁决，当前成员无权代为答复'
+          : `仅目标分支 ${waitRow.to_branch} 的归属成员或任务创建人可答复该等待事项`,
         403,
       );
     }
@@ -4357,7 +5128,7 @@ async function assertControlActionPermissionTx(cx, actor, workflow, action, rawI
     return;
   }
 
-  if (action === 'submit_oversight_finding' || action === 'trigger_oversight_review' || action === 'configure_overseer' || action === 'override_closeout_oversight') {
+  if (action === 'submit_oversight_finding' || action === 'trigger_oversight_review' || action === 'configure_overseer' || action === 'switch_overseer_runtime' || action === 'override_closeout_oversight') {
     ensure(
       ownsActiveOverseer(overseerId),
       'FORBIDDEN',
@@ -4383,6 +5154,18 @@ async function assertControlActionPermissionTx(cx, actor, workflow, action, rawI
         403,
       );
     }
+    return;
+  }
+
+  if (action === 'dual_control') {
+    const sub = String(rawInput?.sub_action || '').trim();
+    const isAcceptedAudit = ownsBranch('audit');
+    ensure(
+      isAcceptedAudit && (sub === 'relay_now' || (sub === 'nudge' && String(rawInput?.target || '') === 'audit')),
+      'FORBIDDEN',
+      '仅管理员、任务创建人（开发方）可执行该双核闭环控制；受邀审计同事可执行审计侧立即交接或向审计侧补充指令',
+      403,
+    );
     return;
   }
 
@@ -4609,7 +5392,11 @@ export function computeWorkflowLiveness(workflow, branches = [], pendingDispatch
   const wfStatus = String(workflow?.status || 'running');
   const brs = Array.isArray(branches) ? branches : [];
   const workers = brs.filter(b => b.role !== 'master' && b.track !== 'lead');
-  const executableWorkers = workers.filter(b => ['running', 'idle', 'waiting_answer', 'queued'].includes(b.status));
+  const executableWorkers = workers.filter(b => (
+    ['running', 'idle', 'waiting_answer'].includes(b.status)
+    && !(b.track === 'track_formal' && !b.design_ready)
+    && b.runtime_context_json?.never_started !== true
+  ));
   const runningBranches = brs.filter(b => b.status === 'running');
   const waitingBranches = brs.filter(b => b.status === 'waiting_answer');
   const quarantinedBranches = brs.filter(b => b.status === 'quarantined' || Number(b.quarantined_leases_count || 0) > 0);
@@ -4618,6 +5405,15 @@ export function computeWorkflowLiveness(workflow, branches = [], pendingDispatch
     .map(b => ({
       branch_key: b.branch_key,
       title: b.title || b.branch_key,
+      status: b.status,
+      reason: String(b.runtime_context_json?.termination_reason || b.last_summary || '').slice(0, 260),
+    }));
+  const recoverablePrimaryTrunks = workers
+    .filter(b => !b.parent_branch_key && ['cancelled', 'completed'].includes(b.status))
+    .map(b => ({
+      branch_key: b.branch_key,
+      title: b.title || b.branch_key,
+      status: b.status,
       reason: String(b.runtime_context_json?.termination_reason || b.last_summary || '').slice(0, 260),
     }));
   const pendingCnt = Math.max(0, Number(pendingDispatchesCount || 0));
@@ -4651,6 +5447,7 @@ export function computeWorkflowLiveness(workflow, branches = [], pendingDispatch
     executable_workers: executableWorkers.length,
     total_workers: workers.length,
     cancelled_primary_trunks: cancelledPrimaryTrunks,
+    recoverable_primary_trunks: recoverablePrimaryTrunks,
     last_activity_at: lastActivityAt,
   };
 }
@@ -5932,8 +6729,36 @@ export async function createWorkflow(actor, rawInput) {
           leadMemberId: actor.id,
           remoteStorageRoot: resolvedStorageRoot,
         });
+    const isDualAudit = input.workflow_mode === 'dual_audit' || input.objective?.workflow_mode === 'dual_audit';
+    const dc = isDualAudit ? dualAuditConfigSchema.parse(input.dual_config || {}) : null;
+    if (isDualAudit && dc.audit_mode === 'colleague') {
+      ensure(String(dc.audit_member_id || '').trim().length > 0, 'AUDIT_COLLEAGUE_REQUIRED', '双核对抗审计邀请同事模式必须选择一位同事成员账号担任审计方', 400);
+      ensure(String(dc.audit_member_id).trim() !== String(actor.id), 'CANNOT_DELEGATE_TO_SELF', '邀请同事担任审计方不能选择自己；如需同账号双核互审请切换为「自己双核互审」模式', 400);
+    }
+    const initDualLoop = isDualAudit ? {
+      enabled: input.objective?.auto_kickoff !== false,
+      state: input.objective?.auto_kickoff === false ? 'paused' : 'waiting_dev',
+      round: 1,
+      max_rounds: dc.max_rounds,
+      audit_mode: dc.audit_mode,
+      audit_member_id: dc.audit_mode === 'colleague' ? String(dc.audit_member_id).trim() : actor.id,
+      audit_prompt: String(dc.audit_prompt || '').trim() || DEFAULT_DUAL_AUDIT_PROMPT,
+      fix_prompt: String(dc.fix_prompt || '').trim() || DEFAULT_DUAL_FIX_PROMPT,
+      pass_marker: String(dc.pass_marker || '').trim() || '[AUDIT_PASS]',
+      blocked_marker: String(dc.blocked_marker || '').trim() || '[AUDIT_BLOCKED]',
+      last_dev_hash: '',
+      last_audit_hash: '',
+      last_relay_at: null,
+      last_summary: input.objective?.auto_kickoff === false
+        ? `已创建双核对抗审计（当前暂停）· 最大 ${dc.max_rounds} 轮`
+        : `第 1/${dc.max_rounds} 轮 · 开发方启动中，完成后自动转交${dc.audit_mode === 'colleague' ? `同事 @${dc.audit_member_id}` : '审计核'}对抗审计`,
+      last_error: null,
+      history: [],
+    } : null;
     const finalObjectiveJson = {
       ...input.objective,
+      workflow_mode: isDualAudit ? 'dual_audit' : 'free_collab',
+      ...(initDualLoop ? { dual_loop: initDualLoop } : {}),
       remote_storage_root: resolvedStorageRoot,
       orchestration_rules: resolvedOrchRules,
       orchestration_rules_version: 1,
@@ -5955,7 +6780,52 @@ export async function createWorkflow(actor, rawInput) {
       cx,
     );
 
-    const specs = input.branches?.length ? input.branches : defaultBranches(input.model_name);
+    const dualSpecs = isDualAudit ? [
+      {
+        branch_key: 'dev',
+        title: '开发方',
+        role: 'framework',
+        track: 'track_fast',
+        harness: dc.dev_harness || 'agy',
+        llm_provider: dc.dev_llm_provider || '',
+        llm_model: dc.dev_llm_model || '',
+        reasoning_effort: dc.dev_reasoning_effort || '',
+        project_path: normalizeSafeProjectPath(dc.dev_project_path || 'projects/AM-双核开发', 'projects/AM-双核开发'),
+        skill_ref: (dc.dev_skills && dc.dev_skills[0]) || 'agent-led-inference-tuner',
+        skills: Array.isArray(dc.dev_skills) && dc.dev_skills.length ? dc.dev_skills : [],
+        agents_preset_mode: 'overlay',
+        agents_preset_text: '',
+        design_ready: true,
+        dies: [],
+        allow_split: false,
+        max_splits: 1,
+        target_agent_id: dc.dev_agent_id || '',
+      },
+      {
+        branch_key: 'audit',
+        title: '对抗审计方',
+        role: 'verifier',
+        track: 'track_fast',
+        harness: dc.audit_harness || 'codex',
+        llm_provider: dc.audit_llm_provider || '',
+        llm_model: dc.audit_llm_model || '',
+        reasoning_effort: dc.audit_reasoning_effort || '',
+        project_path: normalizeSafeProjectPath(dc.audit_project_path || 'projects/AM-独立监管审计', 'projects/AM-独立监管审计'),
+        skill_ref: (dc.audit_skills && dc.audit_skills[0]) || 'agent-led-inference-tuner',
+        skills: Array.isArray(dc.audit_skills) && dc.audit_skills.length ? dc.audit_skills : [],
+        agents_preset_mode: 'overlay',
+        agents_preset_text: '',
+        design_ready: true,
+        dies: [],
+        allow_split: false,
+        max_splits: 1,
+        delegate_to_member_id: dc.audit_mode === 'colleague' ? String(dc.audit_member_id).trim() : '',
+        delegation_mode: 'assign',
+        delegation_note: dc.audit_note || '双核对抗审计任务：邀请您担任独立对抗审计方，与开发方交替核验直至通过',
+        target_agent_id: dc.audit_mode === 'self' ? (dc.audit_agent_id || '') : '',
+      },
+    ] : null;
+    const specs = dualSpecs || (input.branches?.length ? input.branches : defaultBranches(input.model_name));
     const createdBranches = [];
     const createdDispatches = [];
     const deferredNonAmBranches = [];
@@ -6109,7 +6979,7 @@ export async function createWorkflow(actor, rawInput) {
           message: `同事 @${actor.id} 在新工作流 TASK-${task.number} 中向您${initDelJson.mode === 'transfer' ? '转让' : '派发'}子任务「${b.branch_key}」，请接收并授权您的 CodexWeb 接入 A2A${initDelJson.note ? `：${initDelJson.note}` : ''}`,
           url: `/tuning/${workflow.id}?focus=${encodeURIComponent(b.branch_key)}`,
         });
-      } else if (initialStatus === 'idle') {
+      } else if (initialStatus === 'idle' && !(isDualAudit && spec.branch_key === 'audit')) {
         if (!amWs.is_am_managed) {
           deferredNonAmBranches.push(b);
         } else {
@@ -6118,8 +6988,23 @@ export async function createWorkflow(actor, rawInput) {
       }
     }
     for (const nonAmBr of deferredNonAmBranches) {
-      const disp = await enqueueDispatch(cx, workflow, task.number, nonAmBr, 'spawn_session', { note: '工作流初始化启动' });
-      createdDispatches.push(disp);
+      if (isDualAudit && nonAmBr.branch_key === 'dev' && input.objective?.auto_kickoff !== false) {
+        const dualKickPrompt = buildDualDevKickoffPrompt({ ...workflow, task_number: task.number }, initDualLoop);
+        const disp = await enqueueDispatch(cx, workflow, task.number, nonAmBr, 'dsh_turn', {
+          dual_audit_relay: true,
+          dual_round: 1,
+          dual_direction: 'kickoff_dev',
+          dsh_prompt: dualKickPrompt,
+          prompt: dualKickPrompt,
+          run_label: `双核开发启动 · 第 1/${initDualLoop.max_rounds} 轮`,
+          dedupe_suffix: 'dual-kickoff-r1',
+        });
+        await cx.query(`UPDATE tuning_branches SET status='running', last_summary=$2, updated_at=now() WHERE id=$1`, [nonAmBr.id, `第 1/${initDualLoop.max_rounds} 轮开发已启动`]);
+        createdDispatches.push(disp);
+      } else {
+        const disp = await enqueueDispatch(cx, workflow, task.number, nonAmBr, 'spawn_session', { note: '工作流初始化启动' });
+        createdDispatches.push(disp);
+      }
     }
 
     if (Array.isArray(input.overseer_invites) && input.overseer_invites.length) {
@@ -6177,14 +7062,19 @@ export async function createWorkflow(actor, rawInput) {
       );
     }
 
-    await emitTuningEvent(cx, workflow, actor.id, 'lead', 'workflow_created', `启动调优工作流 TASK-${task.number}: ${workflow.title}`, {
-      target_agent: { id: targetCw.id, name: targetCw.name, kind: targetCw.kind },
-      candidate_resources: candidateResources.map(c => c.node),
-      branches: createdBranches.map(b => ({ branch_key: b.branch_key, role: b.role, track: b.track, harness: b.harness, status: b.status })),
-      guardrail_config: guardrailConfig,
-    });
+    await emitTuningEvent(cx, workflow, actor.id, isDualAudit ? 'dev' : 'lead', 'workflow_created',
+      isDualAudit
+        ? `启动双核对抗审计任务 TASK-${task.number}: ${workflow.title}（开发方 @${actor.id} ⇄ 审计方 ${dc.audit_mode === 'colleague' ? `@${dc.audit_member_id}` : '同账号异构核'} · 最大 ${initDualLoop.max_rounds} 轮）`
+        : `启动调优工作流 TASK-${task.number}: ${workflow.title}`,
+      {
+        workflow_mode: isDualAudit ? 'dual_audit' : 'free_collab',
+        target_agent: { id: targetCw.id, name: targetCw.name, kind: targetCw.kind },
+        candidate_resources: candidateResources.map(c => c.node),
+        branches: createdBranches.map(b => ({ branch_key: b.branch_key, role: b.role, track: b.track, harness: b.harness, status: b.status })),
+        guardrail_config: guardrailConfig,
+      });
 
-    return { workflow: { ...workflow, task_number: task.number }, branches: createdBranches, dispatches: createdDispatches, deferredAmOwnerBranches };
+    return { workflow: { ...workflow, task_number: task.number }, branches: createdBranches, dispatches: createdDispatches, deferredAmOwnerBranches, isDualAudit, initDualLoop, autoKickoff: input.objective?.auto_kickoff !== false };
   });
 
   // Automatically reuse/create unified AM-<大类> Projects + sync Skills + create TASK-<num>-<title> child subprojects BEFORE spawning sessions (zero race)!
@@ -6194,8 +7084,23 @@ export async function createWorkflow(actor, rawInput) {
       const out = [];
       for (const dbBr of createdOut.deferredAmOwnerBranches) {
         const freshBr = await one(`SELECT * FROM tuning_branches WHERE id=$1`, [dbBr.id], cx) || dbBr;
-        const disp = await enqueueDispatch(cx, createdOut.workflow, createdOut.workflow.task_number, freshBr, 'spawn_session', { note: '工作流初始化启动' });
-        if (disp) out.push(disp);
+        if (createdOut.isDualAudit && freshBr.branch_key === 'dev' && createdOut.autoKickoff) {
+          const dualKickPrompt = buildDualDevKickoffPrompt(createdOut.workflow, createdOut.initDualLoop);
+          const disp = await enqueueDispatch(cx, createdOut.workflow, createdOut.workflow.task_number, freshBr, 'dsh_turn', {
+            dual_audit_relay: true,
+            dual_round: 1,
+            dual_direction: 'kickoff_dev',
+            dsh_prompt: dualKickPrompt,
+            prompt: dualKickPrompt,
+            run_label: `双核开发启动 · 第 1/${createdOut.initDualLoop.max_rounds} 轮`,
+            dedupe_suffix: 'dual-kickoff-r1',
+          });
+          await cx.query(`UPDATE tuning_branches SET status='running', last_summary=$2, updated_at=now() WHERE id=$1`, [freshBr.id, `第 1/${createdOut.initDualLoop.max_rounds} 轮开发已启动`]);
+          if (disp) out.push(disp);
+        } else {
+          const disp = await enqueueDispatch(cx, createdOut.workflow, createdOut.workflow.task_number, freshBr, 'spawn_session', { note: '工作流初始化启动' });
+          if (disp) out.push(disp);
+        }
       }
       return out;
     });
@@ -6252,6 +7157,7 @@ export async function dispatchBranchFromMcp(actor, workflowId, rawInput) {
     run_label: rawInput?.run_label ? String(rawInput.run_label).slice(0, 140) : `主控 A2A 派活 · ${branchKey}`,
     expected_objective_version: Number(meta.objective_version || 1),
     expected_branch_epoch: Number(meta.epoch || 1),
+    ...(rawInput?.silence_pulse_stage != null ? { silence_pulse_stage: Number(rawInput.silence_pulse_stage) } : {}),
   });
 }
 
@@ -6269,7 +7175,7 @@ export async function terminateBranchFromMcp(actor, workflowId, rawInput) {
   return executeControlAction(actor, workflowId, {
     action: 'terminate_branch',
     branch_key: rawInput?.branch_key,
-    outcome: rawInput?.outcome || 'converged',
+    outcome: rawInput?.outcome || 'unspecified',
     reason: rawInput?.reason || '主控裁决终止',
   });
 }
@@ -6853,6 +7759,11 @@ export async function executeControlAction(actor, workflowId, rawInput) {
         const nextSt = openWaitsCnt > 0 ? 'waiting_answer' : 'idle';
         const clearedRt = { ...(b.runtime_context_json || {}) };
         delete clearedRt.pause_origin;
+        if (b.role === 'master') {
+          clearedRt.consecutive_no_progress_pulses = 0;
+          delete clearedRt.auto_escalated_at;
+          delete clearedRt.auto_escalated_wait_id;
+        }
         const pendingRulesSyncVer = b.role === 'master' ? Number(clearedRt.pending_rules_sync_version || 0) : 0;
         if (pendingRulesSyncVer > 0) delete clearedRt.pending_rules_sync_version;
         if (clearedRt.first_started_epoch == null) clearedRt.first_started_epoch = 1;
@@ -7027,6 +7938,12 @@ export async function executeControlAction(actor, workflowId, rawInput) {
       );
       await assertBranchNotQuarantined(cx, workflowId, b, '取消试验');
       const reason = String(rawInput.reason || '取消探索试验并释放卡位供正式线使用').slice(0, 400);
+      await assertCanTerminateOrCancelBranchTx(cx, workflow, b, {
+        outcome: 'aborted',
+        reason,
+        actor,
+        forceManual: actor.source === 'web' && rawInput.force_terminate_last_trunk === true,
+      });
       const inFlightDisps = await many(
         `SELECT id FROM tuning_dispatches WHERE workflow_id=$1 AND branch_key=$2 AND status='claimed' AND action IN ('dsh_turn','handoff_resume')`,
         [workflowId, b.branch_key],
@@ -7204,6 +8121,13 @@ export async function executeControlAction(actor, workflowId, rawInput) {
         await cx.query(`UPDATE tasks SET status='in_progress', version=version+1, updated_at=now() WHERE id=$1`, [workflow.task_id]);
       }
       await cx.query('UPDATE tuning_experiments SET stale_for_objective=true, accepted=false WHERE workflow_id=$1 AND objective_version < $2', [workflowId, nextVersion]);
+      await cx.query(
+        `UPDATE tuning_branches
+         SET runtime_context_json = (COALESCE(runtime_context_json, '{}'::jsonb) - 'auto_escalated_at' - 'auto_escalated_wait_id')
+           || jsonb_build_object('consecutive_no_progress_pulses', 0)
+         WHERE workflow_id=$1 AND (role='master' OR branch_key='lead')`,
+        [workflowId],
+      );
       const unsigned = await many(
         `UPDATE tuning_branches
          SET status=CASE WHEN $2='paused' THEN 'paused' ELSE 'idle' END,
@@ -7406,6 +8330,10 @@ export async function executeControlAction(actor, workflowId, rawInput) {
       let notifyDispatch = null;
       if (leadBr && notifyLead) {
         if (workflow.status === 'running' && ['idle', 'running', 'waiting_answer'].includes(leadBr.status)) {
+          const resetLeadRt = { ...(leadBr.runtime_context_json || {}), consecutive_no_progress_pulses: 0 };
+          delete resetLeadRt.auto_escalated_at;
+          delete resetLeadRt.auto_escalated_wait_id;
+          await cx.query(`UPDATE tuning_branches SET runtime_context_json=$2, updated_at=now() WHERE id=$1`, [leadBr.id, JSON.stringify(resetLeadRt)]);
           const workerHint = activeWorkers.length
             ? activeWorkers.map(w => `${w.branch_key}(${w.status}${w.assignee_member_id ? ` @${w.assignee_member_id}` : ''})`).join('、')
             : '暂无活跃子任务';
@@ -7969,7 +8897,7 @@ export async function executeControlAction(actor, workflowId, rawInput) {
         );
       }
       const nextCo = mergeCloseoutPayload(workflow.closeout_json, { ...rawInput, owner_branch_key: ownerBranch?.branch_key || ownerKey }, workflow, liveBest, actor, { nextStatus: 'completed', isComplete: true });
-      const checkCo = validateCloseoutCompleteness(nextCo, workflow.objective_json);
+      const checkCo = validateCloseoutCompleteness(nextCo, workflow.objective_json, workflow);
       ensure(
         checkCo.ok,
         'CLOSEOUT_INCOMPLETE',
@@ -8420,27 +9348,94 @@ export async function executeControlAction(actor, workflowId, rawInput) {
 
     if (action === 'ask_branch') {
       const fromBranch = String(rawInput.from_branch || '');
-      const toBranch = String(rawInput.to_branch || '');
+      const rawTo = String(rawInput.to_branch || '').trim();
+      let toBranch = ['human', 'owner', 'user'].includes(rawTo.toLowerCase()) ? 'human' : rawTo;
+      const isHumanTarget = toBranch === 'human';
       const question = String(rawInput.question || '').trim();
-      const askKind = ['question', 'resource_fetch', 'network_blocked', 'conflict_arbitration'].includes(String(rawInput.kind || ''))
-        ? String(rawInput.kind)
-        : 'question';
+      const rawKind = String(rawInput.kind || '');
+      const askKind = ['question', 'resource_fetch', 'network_blocked', 'conflict_arbitration', 'escalation', 'auto_stall_escalation', 'session_input_required'].includes(rawKind)
+        ? rawKind
+        : (isHumanTarget ? 'escalation' : 'question');
+      const effectiveKind = isHumanTarget && askKind === 'question' ? 'escalation' : askKind;
+      const rawCategory = String(rawInput.escalation_category || '').trim();
+      const escalationCategory = ['engineering_blocker', 'business_decision', 'permission_required', 'resource_unavailable'].includes(rawCategory)
+        ? rawCategory
+        : '';
       const resourceHint = String(rawInput.resource_hint || '').trim().slice(0, 400);
-      ensure(question.length >= 2, 'QUESTION_REQUIRED', '请输入跨分支协作问题', 400);
+      const rawAttemptedFixes = Array.isArray(rawInput.attempted_fixes)
+        ? rawInput.attempted_fixes.map(x => String(x || '').trim().slice(0, 400)).filter(Boolean).slice(0, 8)
+        : [];
+      ensure(question.length >= 2, 'QUESTION_REQUIRED', '请输入跨分支协作问题或需人工确认的阻塞说明', 400);
       const fromRow = await getBranch(fromBranch);
-      const toRow = await getBranch(toBranch);
-      assertWorkflowExecutable(workflow, fromRow, '发起跨分支提问');
-      await assertBranchNotQuarantined(cx, workflowId, fromRow, '发起跨分支提问');
-      await assertBranchNotStopping(cx, workflowId, fromRow, '发起跨分支提问');
-      const openEdges = await many(`SELECT from_branch, to_branch FROM tuning_waits WHERE workflow_id=$1 AND status='open'`, [workflowId], cx);
-      // Fix #6 from v0.4.2: FULL DFS cycle detection (catches 2-node and 3+ node cycles!)
-      const cycle = detectWaitCycle(openEdges, fromBranch, toBranch);
-      ensure(!cycle, 'WAIT_CYCLE_DETECTED', `检测到跨分支等待环路 (${cycle?.join(' -> ')})，已拦截以防死锁`, 409, { cycle });
-      const waitMeta = resourceHint ? { resource_hint: resourceHint } : {};
+      let toRow = null;
+      let reroutedFromTarget = null;
+      let validatedAttemptedFixes = rawAttemptedFixes;
+      if (isHumanTarget) {
+        ensure(
+          fromRow.role === 'master' || fromBranch === 'lead',
+          'HUMAN_ESCALATION_LEAD_ONLY',
+          '子任务遇到阻塞请先调用 tuning_ask(..., to_branch="lead") 上报主控裁决，由主控穷尽自愈后再决定是否向人工 (to_branch="human") 升级确认',
+          400,
+        );
+        // AR06 & AR10: Enforce self-healing proof across ALL kinds targeting 'human' via MCP, EXCEPT genuine business/permission decisions!
+        const isDirectDecisionCategory = escalationCategory === 'business_decision' || escalationCategory === 'permission_required';
+        if (actor?.source === 'mcp' && effectiveKind !== 'auto_stall_escalation' && effectiveKind !== 'session_input_required' && !isDirectDecisionCategory) {
+          validatedAttemptedFixes = validateEngineeringSelfHealingAttempts(rawAttemptedFixes);
+          ensure(
+            validatedAttemptedFixes.length >= 2,
+            'SELF_HEALING_REQUIRED',
+            '禁止试一两次不行、提交重复文字（如连续写“查看日志”）或空泛未来计划（如“稍后处理/等待别人”）、或换 kind 标签绕过自愈闸门！工程/环境/容器/依赖/代码故障必须先由主控与子任务自主排障修复，并在 attempted_fixes 中提供至少 2 项不重复且含具体动作与原始报错/验证结果的不同修复方案；如确属需负责人拍板的业务口径二选一或外部账号授权，请显式设置 escalation_category="business_decision" 或 "permission_required"。',
+            400,
+          );
+        }
+      } else {
+        toRow = await getBranch(toBranch);
+        // AR05: NEVER enqueue a wakeup to an unexecutable (paused/cancelled/completed/quarantined/queued/unready) target!
+        const isTargetExecutable = (row) => Boolean(
+          row
+          && !['paused', 'paused_guardrail', 'cancelled', 'completed', 'quarantined', 'queued'].includes(row.status)
+          && !(row.track === 'track_formal' && !row.design_ready)
+          && row.runtime_context_json?.never_started !== true,
+        );
+        if (!isTargetExecutable(toRow)) {
+          const leadFallback = (toBranch !== 'lead' && fromBranch !== 'lead')
+            ? await one(`SELECT * FROM tuning_branches WHERE workflow_id=$1 AND branch_key='lead'`, [workflowId], cx)
+            : null;
+          if (leadFallback && isTargetExecutable(leadFallback)) {
+            reroutedFromTarget = toBranch;
+            toBranch = 'lead';
+            toRow = leadFallback;
+          } else {
+            ensure(
+              false,
+              'TARGET_BRANCH_INACTIVE',
+              `目标分支「${toBranch}」当前状态为 ${toRow.status}${toRow.track === 'track_formal' && !toRow.design_ready ? '（尚未通过 DESIGN_READY 准入）' : ''}，无法接收或执行唤醒；请改向活跃主控 lead 提问或先激活目标分支。`,
+              409,
+              { target_branch: toBranch, target_status: toRow.status },
+            );
+          }
+        }
+      }
+      assertWorkflowExecutable(workflow, fromRow, isHumanTarget ? '升级请求人工确认' : '发起跨分支提问');
+      await assertBranchNotQuarantined(cx, workflowId, fromRow, isHumanTarget ? '升级请求人工确认' : '发起跨分支提问');
+      await assertBranchNotStopping(cx, workflowId, fromRow, isHumanTarget ? '升级请求人工确认' : '发起跨分支提问');
+      if (!isHumanTarget) {
+        const openEdges = await many(`SELECT from_branch, to_branch FROM tuning_waits WHERE workflow_id=$1 AND status='open'`, [workflowId], cx);
+        // Fix #6 from v0.4.2: FULL DFS cycle detection (catches 2-node and 3+ node cycles!)
+        const cycle = detectWaitCycle(openEdges, fromBranch, toBranch);
+        ensure(!cycle, 'WAIT_CYCLE_DETECTED', `检测到跨分支等待环路 (${cycle?.join(' -> ')})，已拦截以防死锁`, 409, { cycle });
+      }
+      const waitMeta = {
+        ...(resourceHint ? { resource_hint: resourceHint } : {}),
+        ...(validatedAttemptedFixes.length ? { attempted_fixes: validatedAttemptedFixes } : {}),
+        ...(escalationCategory ? { escalation_category: escalationCategory } : {}),
+        ...(reroutedFromTarget ? { original_target_branch: reroutedFromTarget, rerouted_reason: 'target_branch_inactive' } : {}),
+        ...(isHumanTarget ? { escalation_target: 'human', owner_member_id: workflow.created_by } : {}),
+      };
       const wait = await one(
         `INSERT INTO tuning_waits(workflow_id, from_branch, to_branch, kind, metadata_json, question, created_by)
          VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
-        [workflowId, fromBranch, toBranch, askKind, JSON.stringify(waitMeta), question, actor.id],
+        [workflowId, fromBranch, toBranch, effectiveKind, JSON.stringify(waitMeta), question, actor.id],
         cx,
       );
       const kindLabels = {
@@ -8448,12 +9443,16 @@ export async function executeControlAction(actor, workflowId, rawInput) {
         resource_fetch: '容器受限·请求代取资源',
         network_blocked: '网络受阻求助',
         conflict_arbitration: '冲突仲裁求助',
+        escalation: '硬阻塞·升级人工确认',
+        auto_stall_escalation: '防空转自动熔断·待人工确认',
       };
-      const kindLabel = kindLabels[askKind] || '跨分支提问';
-      const askSummary = `[${kindLabel}] 等待 ${toBranch} 回复: ${question.slice(0, 80)}`;
+      const kindLabel = kindLabels[effectiveKind] || '跨分支提问';
+      const askSummary = isHumanTarget
+        ? `[${kindLabel}] 等待负责人 (@${workflow.created_by}) 确认: ${question.slice(0, 100)}`
+        : `[${kindLabel}] 等待 ${toBranch} 回复: ${question.slice(0, 80)}`;
       const askRt = withFreshSummaryMeta(fromRow.runtime_context_json, {
         text: askSummary,
-        source: 'control:ask_branch',
+        source: isHumanTarget ? 'control:escalate_human' : 'control:ask_branch',
         workflow,
         branch: fromRow,
         id: `ask_${wait.id}`,
@@ -8462,27 +9461,48 @@ export async function executeControlAction(actor, workflowId, rawInput) {
         `UPDATE tuning_branches SET status='waiting_answer', last_summary=$2, runtime_context_json=$3, updated_at=now() WHERE id=$1`,
         [fromRow.id, askSummary, JSON.stringify(askRt)],
       );
-      const wakeupPrompt = [
-        `[AM·TASK-${workflow.task_number} · A2A ${kindLabel} (wait_id="${wait.id}")]`,
-        `来自子任务：${fromBranch}（${fromRow.title}${fromRow.assignee_member_id ? ` · @${fromRow.assignee_member_id}` : ''}）`,
-        ...(resourceHint ? [`涉及资源/仓库/路径提示：${resourceHint}`] : []),
-        `求助/问题正文：\n${question}`,
-        askKind === 'resource_fetch' || askKind === 'network_blocked'
-          ? `请优先帮该子任务代取所需私有仓库文件/镜像信息/资料（或通过 AgentMesh 文档/产物上传共享），然后立即调用 MCP \`tuning_answer(workflow_id="${workflowId}", wait_id="${wait.id}", answer="<代取内容或结论>", artifact_refs=[...])\` 唤醒「${fromBranch}」继续推进！（注意：主控只做代取中转，不要顺手抢占该子任务的实机实验/改码活。）`
-          : `请立即评估并调用 MCP \`tuning_answer(workflow_id="${workflowId}", wait_id="${wait.id}", answer="<明确答复或裁决>")\` 解除「${fromBranch}」的等待状态。`,
-      ].join('\n');
-      await enqueueDispatch(cx, workflow, workflow.task_number, toRow, 'wakeup_branch', {
-        wait_id: wait.id,
-        kind: askKind,
-        resource_hint: resourceHint,
-        from_branch: fromBranch,
-        question,
-        prompt: wakeupPrompt,
-        dsh_prompt: wakeupPrompt,
-        steer_now: askKind !== 'question',
-        dedupe_suffix: wait.id,
-      });
-      await emitTuningEvent(cx, workflow, actor.id, fromBranch, 'branch_question', `${fromBranch} 向 ${toBranch} 发起${kindLabel}`, { wait_id: wait.id, kind: askKind, resource_hint: resourceHint, to_branch: toBranch, question });
+      if (isHumanTarget) {
+        await notify(cx, workflow.task_id, workflow.created_by, 'tuning_human_escalation', `tuning:hum_esc:${wait.id}`, {
+          workflow_id: workflowId,
+          task_number: workflow.task_number,
+          wait_id: wait.id,
+          from_branch: fromBranch,
+          kind: effectiveKind,
+          summary: question.slice(0, 220),
+          message: question.slice(0, 260),
+          url: `/tuning/${workflowId}?tab=waits`,
+        });
+        await emitTuningEvent(cx, workflow, actor.id, fromBranch, 'branch_human_escalation', `${fromBranch} 已暂停推进并升级请求人工确认 (${kindLabel})`, {
+          wait_id: wait.id,
+          kind: effectiveKind,
+          resource_hint: resourceHint,
+          to_branch: 'human',
+          owner_member_id: workflow.created_by,
+          question,
+        });
+      } else {
+        const wakeupPrompt = [
+          `[AM·TASK-${workflow.task_number} · A2A ${kindLabel} (wait_id="${wait.id}")]`,
+          `来自子任务：${fromBranch}（${fromRow.title}${fromRow.assignee_member_id ? ` · @${fromRow.assignee_member_id}` : ''}）`,
+          ...(resourceHint ? [`涉及资源/仓库/路径提示：${resourceHint}`] : []),
+          `求助/问题正文：\n${question}`,
+          effectiveKind === 'resource_fetch' || effectiveKind === 'network_blocked'
+            ? `请优先帮该子任务代取所需私有仓库文件/镜像信息/资料（或通过 AgentMesh 文档/产物上传共享），然后立即调用 MCP \`tuning_answer(workflow_id="${workflowId}", wait_id="${wait.id}", answer="<代取内容或结论>", artifact_refs=[...])\` 唤醒「${fromBranch}」继续推进！（注意：主控只做代取中转，不要顺手抢占该子任务的实机实验/改码活。）`
+            : `请立即评估并调用 MCP \`tuning_answer(workflow_id="${workflowId}", wait_id="${wait.id}", answer="<明确答复或裁决>")\` 解除「${fromBranch}」的等待状态。`,
+        ].join('\n');
+        await enqueueDispatch(cx, workflow, workflow.task_number, toRow, 'wakeup_branch', {
+          wait_id: wait.id,
+          kind: effectiveKind,
+          resource_hint: resourceHint,
+          from_branch: fromBranch,
+          question,
+          prompt: wakeupPrompt,
+          dsh_prompt: wakeupPrompt,
+          steer_now: effectiveKind !== 'question',
+          dedupe_suffix: wait.id,
+        });
+        await emitTuningEvent(cx, workflow, actor.id, fromBranch, 'branch_question', `${fromBranch} 向 ${toBranch} 发起${kindLabel}`, { wait_id: wait.id, kind: effectiveKind, resource_hint: resourceHint, to_branch: toBranch, question });
+      }
       return { workflow, wait };
     }
 
@@ -8495,6 +9515,16 @@ export async function executeControlAction(actor, workflowId, rawInput) {
       ensure(answer.length >= 2, 'ANSWER_REQUIRED', '请输入具体的实质性回复内容（至少 2 个字符）', 400);
       const wait = await one(`SELECT * FROM tuning_waits WHERE id=$1 AND workflow_id=$2 FOR UPDATE`, [waitId, workflowId], cx);
       ensure(wait && wait.status === 'open', 'NOT_FOUND', '未找到待回复的跨分支提问', 404);
+      const isHumanWait = wait.to_branch === 'human';
+      // AR06: Human-targeted waits MUST be answered by a real authenticated Web user — NEVER by an automated MCP agent impersonating the owner!
+      if (isHumanWait) {
+        ensure(
+          actor?.source === 'web',
+          'HUMAN_WEB_CONFIRMATION_REQUIRED',
+          '该事项已升级等待人类负责人在工作台 Web 端亲自确认裁决，禁止任何智能体通过 MCP 身份代答人工问题或清零熔断（如需补充建议请调用 tuning_report_milestone 留档）。',
+          403,
+        );
+      }
       const mergedMeta = {
         ...(wait.metadata_json && typeof wait.metadata_json === 'object' ? wait.metadata_json : {}),
         ...(artifactRefs.length ? { artifact_refs: artifactRefs } : {}),
@@ -8504,6 +9534,12 @@ export async function executeControlAction(actor, workflowId, rawInput) {
         [waitId, answer, actor.id, JSON.stringify(mergedMeta)],
         cx,
       );
+      if (isHumanWait) {
+        await cx.query(
+          `UPDATE notifications SET read_at = COALESCE(read_at, now()) WHERE dedupe IN ($1, $2)`,
+          [`tuning:hum_esc:${waitId}`, `tuning:stall_esc:${waitId}`],
+        );
+      }
       const fromRow = await getBranch(wait.from_branch);
       const remainingOpen = Number((await one(
         `SELECT count(*)::int AS cnt FROM tuning_waits WHERE workflow_id=$1 AND from_branch=$2 AND status='open'`,
@@ -8515,13 +9551,18 @@ export async function executeControlAction(actor, workflowId, rawInput) {
         && workflow.status === 'running'
         && fromRow.status === 'waiting_answer'
         && qLeases.length === 0;
-      const nextStatus = canWakeup ? 'idle' : fromRow.status;
+      const responderLabel = isHumanWait ? `人工负责人 (@${actor.id})` : wait.to_branch;
       const nextSummary = canWakeup
-        ? `已收齐全部跨分支答复（最新来自 ${wait.to_branch}）并解除等待: ${answer.slice(0, 100)}`
+        ? `已收齐全部答复（最新来自 ${responderLabel}）并解除等待: ${answer.slice(0, 100)}`
         : remainingOpen > 0
-          ? `已收到 ${wait.to_branch} 回复，仍有 ${remainingOpen} 个待回复问题未结清，继续等待`
-          : `已记录 ${wait.to_branch} 答复（当前工作流/分支处于 ${workflow.status === 'paused' ? '全局暂停' : fromRow.status}，未自动唤醒）`;
+          ? `已收到 ${responderLabel} 回复，仍有 ${remainingOpen} 个待回复问题未结清，继续等待`
+          : `已记录 ${responderLabel} 答复（当前工作流/分支处于 ${workflow.status === 'paused' ? '全局暂停' : fromRow.status}，未自动唤醒）`;
       const ansRtBase = { ...(fromRow.runtime_context_json || {}) };
+      if (fromRow.role === 'master' || fromRow.branch_key === 'lead' || isHumanWait) {
+        ansRtBase.consecutive_no_progress_pulses = 0;
+        delete ansRtBase.auto_escalated_at;
+        delete ansRtBase.auto_escalated_wait_id;
+      }
       const deferredCloseout = canWakeup ? ansRtBase.pending_closeout_dispatch : null;
       if (canWakeup && ansRtBase.pending_closeout_dispatch) {
         delete ansRtBase.pending_closeout_dispatch;
@@ -8549,13 +9590,21 @@ export async function executeControlAction(actor, workflowId, rawInput) {
         cx,
       );
       if (canWakeup) {
-        const answerWakePrompt = [
-          `[AM·TASK-${workflow.task_number} · 来自 ${wait.to_branch} 的 A2A 回复与唤醒 (wait_id="${waitId}")]`,
-          `你之前的求助/提问：${String(wait.question || '').slice(0, 300)}`,
-          `对方回复与代取结果：\n${answer}`,
-          ...(artifactRefs.length ? [`关联共享产物/文件引用：${artifactRefs.join(' ; ')}`] : []),
-          `请立即基于以上答复继续推进你的子任务（workflow_id="${workflowId}", branch_key="${woke.branch_key}"），阶段完成后务必调用 \`tuning_report_milestone\` 回报主控。`,
-        ].join('\n');
+        const answerWakePrompt = isHumanWait
+          ? [
+              `[AM·TASK-${workflow.task_number} · 负责人 (@${actor.id}) 人工确认回复与唤醒 (wait_id="${waitId}")]`,
+              `此前升级/熔断的阻塞说明：${String(wait.question || '').slice(0, 320)}`,
+              `负责人最新裁决与指示：\n${answer}`,
+              ...(artifactRefs.length ? [`关联共享产物/文件引用：${artifactRefs.join(' ; ')}`] : []),
+              `防空转熔断计数器已清零。请主控立即依据负责人指示采取明确动作（调用 \`tuning_dispatch_branch\` 下发可执行指令给对应子任务，或按指示推进收尾/调整策略），严禁未落动作就再次静默回 idle！`,
+            ].join('\n')
+          : [
+              `[AM·TASK-${workflow.task_number} · 来自 ${wait.to_branch} 的 A2A 回复与唤醒 (wait_id="${waitId}")]`,
+              `你之前的求助/提问：${String(wait.question || '').slice(0, 300)}`,
+              `对方回复与代取结果：\n${answer}`,
+              ...(artifactRefs.length ? [`关联共享产物/文件引用：${artifactRefs.join(' ; ')}`] : []),
+              `请立即基于以上答复继续推进你的子任务（workflow_id="${workflowId}", branch_key="${woke.branch_key}"），阶段完成后务必调用 \`tuning_report_milestone\` 回报主控。`,
+            ].join('\n');
         await enqueueDispatch(cx, workflow, workflow.task_number, woke, 'wakeup_branch', {
           wait_id: waitId,
           answer,
@@ -8578,11 +9627,11 @@ export async function executeControlAction(actor, workflowId, rawInput) {
           });
         }
       }
-      await emitTuningEvent(cx, workflow, actor.id, wait.to_branch, 'branch_answered',
+      await emitTuningEvent(cx, workflow, actor.id, isHumanWait ? 'human' : wait.to_branch, 'branch_answered',
         canWakeup
-          ? `${wait.to_branch} 回复并唤醒 ${wait.from_branch}`
-          : `${wait.to_branch} 已记录对 ${wait.from_branch} 的答复（剩余未决依赖 ${remainingOpen} 条，${workflow.status === 'paused' ? '工作流暂停未唤醒' : '保持原态'}）`,
-        { wait_id: waitId, answer, artifact_refs: artifactRefs, remaining_open_waits: remainingOpen, woken_up: canWakeup });
+          ? `${responderLabel} 回复并唤醒 ${wait.from_branch}`
+          : `${responderLabel} 已记录对 ${wait.from_branch} 的答复（剩余未决依赖 ${remainingOpen} 条，${workflow.status === 'paused' ? '工作流暂停未唤醒' : '保持原态'}）`,
+        { wait_id: waitId, answer, artifact_refs: artifactRefs, remaining_open_waits: remainingOpen, woken_up: canWakeup, human_escalation: isHumanWait });
       return { workflow, wait: updatedWait, branch: woke, remaining_open_waits: remainingOpen, woken_up: canWakeup };
     }
 
@@ -8620,6 +9669,25 @@ export async function executeControlAction(actor, workflowId, rawInput) {
       );
       const dshPrompt = String(rawInput.prompt || '').trim();
       ensure(dshPrompt.length >= 1, 'PROMPT_REQUIRED', '请提供推理/分析指令', 400);
+      // AR03: Prevent mechanical identical-prompt dispatch repetition when branch already has >= 2 consecutive no-progress rounds without new evidence!
+      const promptHash = createHash('sha256').update(dshPrompt.replace(/\s+/g, ' ').trim()).digest('hex').slice(0, 16);
+      const prevPromptHash = String(b.runtime_context_json?.last_dispatched_prompt_hash || '');
+      const prevPromptRepeatCnt = Number(b.runtime_context_json?.same_prompt_repeat_count || 0);
+      if (
+        actor?.source === 'mcp'
+        && b.role !== 'master'
+        && Number(b.no_progress_rounds || 0) >= 2
+        && prevPromptHash
+        && prevPromptHash === promptHash
+      ) {
+        ensure(
+          false,
+          'DUPLICATE_HYPOTHESIS_DISPATCH',
+          `分支 ${b.branch_key} 已连续 ${b.no_progress_rounds} 轮无进展且本条派发指令与上一轮完全重复；请说明本轮要区分的新假设/新变量、改动代码或配置后再派发（改动后的复验或换新指令可正常下发）。`,
+          409,
+          { branch_key: b.branch_key, no_progress_rounds: b.no_progress_rounds },
+        );
+      }
       let activeBranchGrant = null;
       if (b.codexweb_grant_id) {
         activeBranchGrant = await one(
@@ -8630,9 +9698,14 @@ export async function executeControlAction(actor, workflowId, rawInput) {
         ensure(activeBranchGrant, 'CODEXWEB_GRANT_REVOKED', `分支 ${b.branch_key} 的同事 CodexWeb 授权已撤销，无法继续派发指令`, 403);
       }
       const runLabel = String(rawInput.run_label || `主控派活 · ${(b.harness || 'dsh').toUpperCase()}`).slice(0, 140);
+      const nextDispRt = {
+        ...(b.runtime_context_json || {}),
+        last_dispatched_prompt_hash: promptHash,
+        same_prompt_repeat_count: prevPromptHash === promptHash ? (prevPromptRepeatCnt + 1) : 1,
+      };
       const bRunning = await one(
-        `UPDATE tuning_branches SET status='running', updated_at=now() WHERE id=$1 RETURNING *`,
-        [b.id],
+        `UPDATE tuning_branches SET status='running', runtime_context_json=$2, updated_at=now() WHERE id=$1 RETURNING *`,
+        [b.id, JSON.stringify(nextDispRt)],
         cx,
       );
       const dispatch = await enqueueDispatch(cx, workflow, workflow.task_number, bRunning, 'dsh_turn', {
@@ -8641,6 +9714,7 @@ export async function executeControlAction(actor, workflowId, rawInput) {
         run_label: runLabel,
         delegated_a2a: Boolean(activeBranchGrant),
         ...(rawInput.steer_now === true ? { steer_now: true } : {}),
+        ...(rawInput.silence_pulse_stage != null ? { silence_pulse_stage: Number(rawInput.silence_pulse_stage) } : {}),
         dedupe_suffix: 'dsh-' + randomUUID().slice(0, 8),
       });
       await emitTuningEvent(cx, workflow, actor.id, b.branch_key, 'dsh_dispatched',
@@ -10239,22 +11313,28 @@ export async function executeControlAction(actor, workflowId, rawInput) {
         workflow,
         branch: bForHandoff,
       });
+      const isDualWorkflow = workflow.objective_json?.workflow_mode === 'dual_audit';
+      const nextLlmProviderAcc = rawInput.llm_provider !== undefined ? String(rawInput.llm_provider || '').trim().slice(0, 80) : (b.llm_provider || '');
+      const nextLlmModelAcc = rawInput.llm_model !== undefined ? String(rawInput.llm_model || '').trim().slice(0, 120) : (b.llm_model || '');
+      const nextEffortAcc = rawInput.reasoning_effort !== undefined ? String(rawInput.reasoning_effort || '').trim().slice(0, 40) : (b.reasoning_effort || '');
       const reopeningCompleted = b.status === 'completed'
         && workflow.status === 'running'
         && !(b.track === 'track_formal' && !b.design_ready);
-      const canRunNow = workflow.status === 'running'
+      const canRunNow = !isDualWorkflow
+        && workflow.status === 'running'
         && (reopeningCompleted || !['paused', 'paused_guardrail', 'queued', 'cancelled', 'completed'].includes(b.status))
         && !(b.track === 'track_formal' && !b.design_ready)
         && openWaitsDel.length === 0;
       const autoStart = rawInput.auto_resume !== false && canRunNow && nextHarness === 'dsh';
       const nextStatus = openWaitsDel.length > 0
         ? 'waiting_answer'
-        : (autoStart ? 'running' : (reopeningCompleted ? 'idle' : b.status));
+        : (isDualWorkflow ? 'idle' : (autoStart ? 'running' : (reopeningCompleted ? 'idle' : b.status)));
       const b2 = await one(
         `UPDATE tuning_branches
          SET assignee_member_id=$2, delegation_status='accepted', delegation_json=$3,
              target_agent_id=$4, target_agent_name=$5, target_agent_kind=$6, target_agent_owner_id=$2,
-             codexweb_grant_id=$7, harness=$8, project_path=$12, status=$9, session_id=NULL, session_url=NULL,
+             codexweb_grant_id=$7, harness=$8, llm_provider=$13, llm_model=$14, reasoning_effort=$15,
+             project_path=$12, status=$9, session_id=NULL, session_url=NULL,
              runtime_context_json=$10, epoch=epoch+1, last_summary=$11, updated_at=now()
          WHERE id=$1 RETURNING *`,
         [
@@ -10262,6 +11342,7 @@ export async function executeControlAction(actor, workflowId, rawInput) {
           chosenAgent.id, chosenAgent.name, chosenAgent.kind,
           grantId, nextHarness, nextStatus,
           JSON.stringify(nextRt), nextRt.summary_meta.text, nextProjectPath,
+          nextLlmProviderAcc, nextLlmModelAcc, nextEffortAcc,
         ],
         cx,
       );
@@ -10286,8 +11367,27 @@ export async function executeControlAction(actor, workflowId, rawInput) {
           url: `/tuning/${workflowId}?focus=${encodeURIComponent(b2.branch_key)}`,
         });
       }
+      // Dual-Audit auto-relay: if Round 1 dev output was already waiting for colleague auditor acceptance, immediately relay it!
+      const dualPostPushes = [];
+      let dualRelayDisp = null;
+      let workflowForResp = workflow;
+      if (isDualWorkflow && b2.branch_key === 'audit' && workflow.status === 'running') {
+        const curLoop = workflow.objective_json?.dual_loop;
+        if (curLoop?.state === 'waiting_accept' && curLoop.pending_dev_output) {
+          const rOut = await relayDualAuditTurnTx(cx, workflowId, actor.id, {
+            direction: 'dev_to_audit',
+            sourceText: curLoop.pending_dev_output,
+            forceSend: true,
+            triggerSource: 'accept_delegation',
+          });
+          if (rOut?.dispatch) dualRelayDisp = rOut.dispatch;
+          if (rOut?.pushItem) dualPostPushes.push(rOut.pushItem);
+          const wfRefreshed = await one(`SELECT * FROM tuning_workflows WHERE id=$1`, [workflowId], cx);
+          if (wfRefreshed) workflowForResp = { ...wfRefreshed, task_number: workflow.task_number };
+        }
+      }
       // Auto-notify lead coordinator that the delegated worker is now online and ready to receive work via tuning_dispatch_branch!
-      if (workflow.status === 'running' && b2.branch_key !== 'lead') {
+      if (!isDualWorkflow && workflow.status === 'running' && b2.branch_key !== 'lead') {
         const leadBranch = await one(
           `SELECT * FROM tuning_branches WHERE workflow_id=$1 AND branch_key='lead' FOR UPDATE`,
           [workflowId],
@@ -10313,7 +11413,7 @@ export async function executeControlAction(actor, workflowId, rawInput) {
         ? b2.skills_json.map(String)
         : [b2.skill_ref || 'agent-led-inference-tuner'];
       return {
-        workflow,
+        workflow: workflowForResp,
         branch: b2,
         grant: {
           id: grantRow.id,
@@ -10327,7 +11427,8 @@ export async function executeControlAction(actor, workflowId, rawInput) {
           status: grantRow.status,
           granted_at: grantRow.granted_at,
         },
-        dispatch: null,
+        dispatch: dualRelayDisp,
+        ...(dualPostPushes.length ? { __postA2APushes: dualPostPushes } : {}),
         __postGrantVerify: grantRow,
         __postBranchBootstrap: {
           grant: grantRow,
@@ -10773,6 +11874,327 @@ export async function executeControlAction(actor, workflowId, rawInput) {
         `已更新监管 Agent (@${ov.overseer_member_id}) 配置：自主 A2A=${nextAutoMode ? '开启' : '仅手动'} · 触发策略=${prevState.trigger_policy || 'key_inflections'} · 最大交锋轮数=${nextMaxDebate} · Project=${nextProj}${supersededAutoCount ? `（已作废 ${supersededAutoCount} 条待执行自动审查）` : ''}`,
         { overseer_id: ov.id, auto_mode: nextAutoMode, trigger_policy: prevState.trigger_policy || 'key_inflections', max_auto_debate_rounds: nextMaxDebate, project_path: nextProj, focus_areas: nextFocus, superseded_auto_count: supersededAutoCount });
       return { workflow, overseer: ov2, superseded_auto_count: supersededAutoCount };
+    }
+
+    if (action === 'dual_control') {
+      ensure(workflow.objective_json?.workflow_mode === 'dual_audit', 'NOT_DUAL_AUDIT', '仅双核对抗审计模式支持 dual_control 操作', 400);
+      const subAction = String(rawInput.sub_action || 'update').trim();
+      const obj = workflow.objective_json && typeof workflow.objective_json === 'object' ? { ...workflow.objective_json } : {};
+      const curLoop = obj.dual_loop && typeof obj.dual_loop === 'object' ? { ...obj.dual_loop } : null;
+      ensure(curLoop, 'LOOP_NOT_CONFIGURED', '未找到双核对抗审计闭环配置', 400);
+
+      if (subAction === 'pause') {
+        const nextLoop = {
+          ...curLoop,
+          enabled: false,
+          state: 'paused',
+          last_error: null,
+          last_summary: `第 ${curLoop.round}/${curLoop.max_rounds} 轮 · 已手动暂停交替闭环`,
+        };
+        obj.dual_loop = nextLoop;
+        const wf2 = await one(`UPDATE tuning_workflows SET status='paused', objective_json=$2, updated_at=now() WHERE id=$1 RETURNING *`, [workflowId, JSON.stringify(obj)], cx);
+        await cx.query(`UPDATE tuning_dispatches SET status='superseded', updated_at=now() WHERE workflow_id=$1 AND status='pending'`, [workflowId]);
+        await emitTuningEvent(cx, workflow, actor.id, null, 'dual_audit_paused', nextLoop.last_summary, { round: curLoop.round });
+        return { workflow: wf2, dual_loop: nextLoop };
+      }
+
+      if (subAction === 'update') {
+        const nextMax = rawInput.max_rounds !== undefined
+          ? Math.min(200, Math.max(Number(curLoop.round || 1), Math.trunc(Number(rawInput.max_rounds) || curLoop.max_rounds)))
+          : Number(curLoop.max_rounds || 5);
+        const nextLoop = {
+          ...curLoop,
+          max_rounds: nextMax,
+          audit_prompt: typeof rawInput.audit_prompt === 'string' && rawInput.audit_prompt.trim() ? rawInput.audit_prompt.trim().slice(0, 16000) : curLoop.audit_prompt,
+          fix_prompt: typeof rawInput.fix_prompt === 'string' && rawInput.fix_prompt.trim() ? rawInput.fix_prompt.trim().slice(0, 16000) : curLoop.fix_prompt,
+          pass_marker: typeof rawInput.pass_marker === 'string' && rawInput.pass_marker.trim() ? rawInput.pass_marker.trim().slice(0, 64) : (curLoop.pass_marker || '[AUDIT_PASS]'),
+          blocked_marker: typeof rawInput.blocked_marker === 'string' && rawInput.blocked_marker.trim() ? rawInput.blocked_marker.trim().slice(0, 64) : (curLoop.blocked_marker || '[AUDIT_BLOCKED]'),
+        };
+        obj.dual_loop = nextLoop;
+        const wf2 = await one(`UPDATE tuning_workflows SET objective_json=$2, updated_at=now() WHERE id=$1 RETURNING *`, [workflowId, JSON.stringify(obj)], cx);
+        await emitTuningEvent(cx, workflow, actor.id, null, 'dual_audit_updated', `已更新双核对抗审计协议（最大轮次=${nextMax} · 通过标记=${nextLoop.pass_marker}）`, { max_rounds: nextMax });
+        return { workflow: wf2, dual_loop: nextLoop };
+      }
+
+      if (subAction === 'resume') {
+        const lastHist = Array.isArray(curLoop.history) && curLoop.history.length ? curLoop.history[curLoop.history.length - 1] : null;
+        const targetPhase = (rawInput.phase === 'waiting_audit' || rawInput.phase === 'waiting_dev')
+          ? rawInput.phase
+          : (curLoop.state === 'waiting_accept' ? 'waiting_dev' : (lastHist?.to === 'audit' ? 'waiting_audit' : 'waiting_dev'));
+        const nextMax = rawInput.max_rounds !== undefined
+          ? Math.min(200, Math.max(Number(curLoop.round || 1), Math.trunc(Number(rawInput.max_rounds) || curLoop.max_rounds)))
+          : (curLoop.state === 'max_rounds' ? Math.min(200, Number(curLoop.max_rounds || 5) + 3) : Number(curLoop.max_rounds || 5));
+        const nextLoop = {
+          ...curLoop,
+          enabled: true,
+          state: targetPhase,
+          max_rounds: nextMax,
+          last_error: null,
+          last_summary: targetPhase === 'waiting_audit'
+            ? `第 ${curLoop.round}/${nextMax} 轮 · 已恢复交替闭环，等待审计方完成`
+            : `第 ${curLoop.round}/${nextMax} 轮 · 已恢复交替闭环，等待开发方完成`,
+        };
+        obj.dual_loop = nextLoop;
+        const wf2 = await one(`UPDATE tuning_workflows SET status='running', objective_json=$2, updated_at=now() WHERE id=$1 RETURNING *`, [workflowId, JSON.stringify(obj)], cx);
+        await cx.query(`UPDATE tuning_branches SET status='idle', updated_at=now() WHERE workflow_id=$1 AND status IN ('paused','completed')`, [workflowId]);
+        await emitTuningEvent(cx, workflow, actor.id, null, 'dual_audit_resumed', nextLoop.last_summary, { phase: targetPhase, max_rounds: nextMax });
+        // If user resumes from max_rounds / blocked / paused and latest audit output is ready to send back (or dev output ready to send to audit), optionally kick off right away when requested
+        if (rawInput.relay_if_ready === true) {
+          const dir = targetPhase === 'waiting_audit' ? 'audit_to_dev' : 'dev_to_audit';
+          const srcKey = dir === 'dev_to_audit' ? 'dev' : 'audit';
+          const srcBr = await one(`SELECT * FROM tuning_branches WHERE workflow_id=$1 AND branch_key=$2`, [workflowId, srcKey], cx);
+          const txt = String(srcBr?.runtime_context_json?.last_full_reply || srcBr?.last_summary || '').trim();
+          if (txt) {
+            const rOut = await relayDualAuditTurnTx(cx, workflowId, actor.id, { direction: dir, sourceText: txt, forceSend: true, triggerSource: 'resume_relay' });
+            return { workflow: wf2, dual_loop: rOut?.loop || nextLoop, dispatch: rOut?.dispatch || null, ...(rOut?.pushItem ? { __postA2APushes: [rOut.pushItem] } : {}) };
+          }
+        }
+        return { workflow: wf2, dual_loop: nextLoop };
+      }
+
+      if (subAction === 'relay_now') {
+        const direction = (rawInput.direction === 'dev_to_audit' || rawInput.direction === 'audit_to_dev')
+          ? rawInput.direction
+          : (curLoop.state === 'waiting_audit' ? 'audit_to_dev' : 'dev_to_audit');
+        const srcKey = direction === 'dev_to_audit' ? 'dev' : 'audit';
+        const srcBr = await one(`SELECT * FROM tuning_branches WHERE workflow_id=$1 AND branch_key=$2`, [workflowId, srcKey], cx);
+        ensure(srcBr, 'NOT_FOUND', `未找到 ${srcKey} 分支`, 404);
+        ensure(srcBr.status !== 'running', 'BRANCH_RUNNING', `${srcKey === 'dev' ? '开发方' : '审计方'}仍在执行中，请等待本轮完成后交接`, 409);
+        const sourceText = String(rawInput.override_text || srcBr.runtime_context_json?.last_full_reply || srcBr.last_summary || '').trim();
+        ensure(sourceText.length >= 2, 'EMPTY_OUTPUT', `${srcKey === 'dev' ? '开发方' : '审计方'}暂无可转发的回复内容`, 400);
+        const rOut = await relayDualAuditTurnTx(cx, workflowId, actor.id, {
+          direction,
+          sourceText,
+          forceSend: rawInput.force_send === true,
+          triggerSource: 'manual_relay',
+        });
+        ensure(rOut?.ok, 'RELAY_SKIPPED', `交接未触发（${rOut?.skipped || '未知原因'}）`, 409);
+        const wf2 = await one(`SELECT * FROM tuning_workflows WHERE id=$1`, [workflowId], cx);
+        return { workflow: wf2, dual_loop: rOut.loop, dispatch: rOut.dispatch || null, ...(rOut.pushItem ? { __postA2APushes: [rOut.pushItem] } : {}) };
+      }
+
+      if (subAction === 'nudge') {
+        const targetKey = rawInput.target === 'audit' ? 'audit' : 'dev';
+        const promptText = String(rawInput.prompt || '').trim();
+        ensure(promptText.length >= 2, 'PROMPT_REQUIRED', '请输入要发送的补充指令或人工拍板说明', 400);
+        const targetBr = await one(`SELECT * FROM tuning_branches WHERE workflow_id=$1 AND branch_key=$2 FOR UPDATE`, [workflowId, targetKey], cx);
+        ensure(targetBr, 'NOT_FOUND', `未找到 ${targetKey} 角色`, 404);
+        ensure(targetBr.delegation_status !== 'pending_acceptance', 'DELEGATION_PENDING', '受邀审计同事尚未接收邀请，暂无法向审计方发消息', 409);
+        const fullPrompt = `[人工补充指令 · 来自 @${actor.id} · 第 ${curLoop.round}/${curLoop.max_rounds} 轮]\n${promptText}`;
+        const disp = await enqueueDispatch(cx, workflow, workflow.task_number, targetBr, 'dsh_turn', {
+          dual_audit_relay: true,
+          dual_round: curLoop.round,
+          dual_direction: `human_nudge_${targetKey}`,
+          dsh_prompt: fullPrompt,
+          prompt: fullPrompt,
+          run_label: `人工指令 · ${targetKey === 'dev' ? '开发方' : '审计方'}`,
+          dedupe_suffix: `dual-nudge-${targetKey}-${Date.now().toString(36)}`,
+        });
+        let grantForPush = null;
+        if (targetBr.codexweb_grant_id) {
+          grantForPush = await one(`SELECT * FROM tuning_codexweb_grants WHERE id=$1 AND status='active'`, [targetBr.codexweb_grant_id], cx);
+        }
+        const nextLoop = {
+          ...curLoop,
+          enabled: true,
+          state: targetKey === 'dev' ? 'waiting_dev' : 'waiting_audit',
+          last_error: null,
+          last_summary: `第 ${curLoop.round}/${curLoop.max_rounds} 轮 · 已向${targetKey === 'dev' ? '开发方' : '审计方'}发送人工指令并继续闭环`,
+        };
+        obj.dual_loop = nextLoop;
+        const wf2 = await one(`UPDATE tuning_workflows SET status='running', objective_json=$2, updated_at=now() WHERE id=$1 RETURNING *`, [workflowId, JSON.stringify(obj)], cx);
+        await cx.query(`UPDATE tuning_branches SET status='running', updated_at=now() WHERE id=$1`, [targetBr.id]);
+        await emitTuningEvent(cx, workflow, actor.id, targetKey, 'dual_audit_nudged', `已向${targetKey === 'dev' ? '开发方' : '审计方'}下发人工补充指令：${promptText.slice(0, 120)}`, { target: targetKey, dispatch_id: disp?.id || null });
+        return { workflow: wf2, dual_loop: nextLoop, dispatch: disp, ...(disp && grantForPush ? { __postA2APushes: [{ grant: grantForPush, dispatch: disp }] } : {}) };
+      }
+
+      if (subAction === 'complete') {
+        const note = String(rawInput.note || '人工确认双核对抗审计成果并验收结项').trim().slice(0, 400);
+        const nextLoop = {
+          ...curLoop,
+          enabled: false,
+          state: curLoop.state === 'passed' ? 'passed' : 'completed',
+          last_summary: `已人工验收结项：${note}`,
+        };
+        obj.dual_loop = nextLoop;
+        const dualBrsForRel = await many(`SELECT branch_key FROM tuning_branches WHERE workflow_id=$1`, [workflowId], cx);
+        for (const rbr of dualBrsForRel) {
+          await releaseBranchLeases(cx, workflowId, rbr.branch_key);
+        }
+        const wf2 = await one(`UPDATE tuning_workflows SET status='completed', stage='completed', objective_json=$2, updated_at=now() WHERE id=$1 RETURNING *`, [workflowId, JSON.stringify(obj)], cx);
+        await cx.query(`UPDATE tuning_branches SET status='completed', updated_at=now() WHERE workflow_id=$1`, [workflowId]);
+        await cx.query(`UPDATE tasks SET status='done', updated_at=now() WHERE id=$1`, [workflow.task_id]);
+        await emitTuningEvent(cx, workflow, actor.id, null, 'dual_audit_completed', `双核对抗审计任务已验收结项：${note}`, { round: curLoop.round, note });
+        return { workflow: wf2, dual_loop: nextLoop };
+      }
+
+      ensure(false, 'INVALID_SUB_ACTION', `不支持的 dual_control 子动作：${subAction}`, 400);
+    }
+
+    if (action === 'switch_overseer_runtime') {
+      ensure(workflow.status !== 'completed', 'WORKFLOW_COMPLETED', '工作流已结项，无法切换监管 Harness 或模型', 409);
+      const ovId = String(rawInput.overseer_id || '').trim();
+      const ov = await one(`SELECT * FROM tuning_overseers WHERE id=$1 AND workflow_id=$2 FOR UPDATE`, [ovId, workflowId], cx);
+      ensure(ov && ov.status === 'active', 'OVERSEER_NOT_ACTIVE', '未找到已激活的独立监管 Agent', 404);
+      const isSelfOverseer = String(actor.id) === String(ov.overseer_member_id);
+      const isLeadOrAdmin = String(actor.id) === String(workflow.created_by) || ['admin', 'owner'].includes(String(actor.role || ''));
+      ensure(isSelfOverseer || isLeadOrAdmin, 'FORBIDDEN', '仅监管同事本人、工作流负责人或管理员可切换监管 Harness / 模型', 403);
+
+      const prevHarness = String(ov.harness || 'dsh');
+      const nextHarness = rawInput.harness ? z.enum(['dsh', 'codex', 'agy']).parse(rawInput.harness) : prevHarness;
+      const nextLlmProvider = rawInput.llm_provider !== undefined ? String(rawInput.llm_provider || '').trim().slice(0, 80) : String(ov.auto_state_json?.llm_provider || '');
+      const nextLlmModel = rawInput.llm_model !== undefined ? String(rawInput.llm_model || '').trim().slice(0, 120) : String(ov.auto_state_json?.llm_model || '');
+      const nextEffort = rawInput.reasoning_effort !== undefined ? String(rawInput.reasoning_effort || '').trim().slice(0, 40) : String(ov.auto_state_json?.reasoning_effort || '');
+      const switchReason = String(rawInput.switch_reason || 'quota_exhausted').trim().slice(0, 60);
+      const switchNote = String(rawInput.switch_note || '').trim().slice(0, 400);
+      const triggerReviewNow = rawInput.trigger_review_now === true;
+
+      let nextAgentId = ov.agent_id;
+      let nextAgentName = ov.agent_name;
+      let nextAgentKind = ov.agent_kind;
+      let nextGrantId = ov.codexweb_grant_id;
+      let newGrantRow = null;
+      const requestedAgentId = rawInput.agent_id ? String(rawInput.agent_id).trim() : '';
+      const changingInstance = Boolean(requestedAgentId && requestedAgentId !== String(ov.agent_id || ''));
+      if (changingInstance) {
+        ensure(
+          isSelfOverseer,
+          'ONLY_OVERSEER_CAN_CHANGE_INSTANCE',
+          `出于隐私与授权边界保护，仅监管同事 @${ov.overseer_member_id} 本人可切换至其名下另一台 CodexWeb 实例；负责人可直接在其已授权的当前实例「${ov.agent_name}」内切换 Codex / AGY / DSH 与模型。`,
+          403,
+        );
+        const chosenAgent = await resolveMemberAgentForGrant(actor.id, requestedAgentId);
+        if (ov.codexweb_grant_id) {
+          await revokeGrantTx(ov.codexweb_grant_id, actor.id);
+        }
+        nextGrantId = randomUUID();
+        newGrantRow = await one(
+          `INSERT INTO tuning_codexweb_grants(id, workflow_id, scope_kind, scope_ref, grantor_member_id, agent_id, agent_name, agent_kind, auth_mode, status, auth_verified, meta_json)
+           VALUES($1,$2,'oversight',$3,$4,$5,$6,$7,$8,'active',false,$9) RETURNING *`,
+          [nextGrantId, workflowId, ov.id, actor.id, chosenAgent.id, chosenAgent.name, chosenAgent.kind, chosenAgent.auth_mode, JSON.stringify({ scope: ov.scope, harness: nextHarness, project_path: ov.project_path })],
+          cx,
+        );
+        nextAgentId = chosenAgent.id;
+        nextAgentName = chosenAgent.name;
+        nextAgentKind = chosenAgent.kind;
+      }
+
+      const harnessOrInstanceChanged = nextHarness !== prevHarness || changingInstance;
+      const prevState = ov.auto_state_json && typeof ov.auto_state_json === 'object' ? { ...ov.auto_state_json } : {};
+      prevState.llm_provider = nextLlmProvider;
+      prevState.llm_model = nextLlmModel;
+      prevState.reasoning_effort = nextEffort;
+      delete prevState.pending_async_review;
+      const reasonLabels = {
+        quota_exhausted: '旧 Agent 额度/余额不足',
+        breakthrough: '遇到瓶颈寻求突破（洁净视角交接）',
+        gateway_error: '原 Harness 连接或执行异常',
+        manual: '手动切换',
+      };
+      const reasonLabel = reasonLabels[switchReason] || switchReason;
+      if (harnessOrInstanceChanged) {
+        const openFinds = await many(
+          `SELECT title, severity, status, target_scope FROM tuning_oversight_findings WHERE workflow_id=$1 AND overseer_id=$2 AND objective_version=$3 AND status IN ('open','acknowledged') ORDER BY created_at DESC LIMIT 6`,
+          [workflowId, ov.id, workflow.objective_version],
+          cx,
+        );
+        const handoffLines = switchReason === 'breakthrough'
+          ? [
+              `【监管 Harness 无感交接 · 洁净视角突破 (${prevHarness.toUpperCase()} → ${nextHarness.toUpperCase()})】`,
+              `切换原因：${reasonLabel}${switchNote ? `（${switchNote}）` : ''}。为避免旧上下文定势污染，仅同步当前未闭环发现摘要，请以全新独立视角开展批判与对抗测试。`,
+              openFinds.length ? `未闭环发现 (${openFinds.length})：${openFinds.map(f => `[${f.severity}] ${f.title}`).join('；')}` : '当前无未闭环发现。',
+            ]
+          : [
+              `【监管 Harness 无感交接 (${prevHarness.toUpperCase()} → ${nextHarness.toUpperCase()})】`,
+              `切换原因：${reasonLabel}${switchNote ? `（${switchNote}）` : ''}。历史审计记录与已登记纠偏发现完整保留，请从当前状态无缝续接独立监管。`,
+              ov.last_review_summary ? `上一任 (${prevHarness.toUpperCase()}) 最近摘要：${String(ov.last_review_summary).slice(0, 320)}` : '',
+              openFinds.length ? `待跟进未闭环发现 (${openFinds.length})：${openFinds.map(f => `[${f.severity}/${f.status}] ${f.title}`).join('；')}` : '',
+            ];
+        prevState.pending_handoff_note = handoffLines.filter(Boolean).join('\n');
+        prevState.switch_history = [
+          ...(Array.isArray(prevState.switch_history) ? prevState.switch_history : []).slice(-9),
+          {
+            at: new Date().toISOString(),
+            by: actor.id,
+            from_harness: prevHarness,
+            to_harness: nextHarness,
+            from_agent_id: ov.agent_id,
+            to_agent_id: nextAgentId,
+            model: nextLlmModel || null,
+            effort: nextEffort || null,
+            reason: switchReason,
+            note: switchNote || null,
+          },
+        ];
+        const ovBranchKey = `oversight:${ov.id.slice(0, 12)}`;
+        await cx.query(
+          `UPDATE tuning_dispatches
+           SET status='superseded',
+               result_json=COALESCE(result_json,'{}'::jsonb)||$3::jsonb,
+               updated_at=now()
+           WHERE workflow_id=$1 AND branch_key=$2 AND status='pending'`,
+          [workflowId, ovBranchKey, JSON.stringify({ superseded_reason: 'overseer_harness_switched', from_harness: prevHarness, to_harness: nextHarness, by: actor.id })],
+        );
+      }
+
+      const ov2 = await one(
+        `UPDATE tuning_overseers
+         SET harness=$2,
+             agent_id=$3,
+             agent_name=$4,
+             agent_kind=$5,
+             codexweb_grant_id=$6,
+             session_id=CASE WHEN $7::boolean THEN NULL ELSE session_id END,
+             session_url=CASE WHEN $7::boolean THEN NULL ELSE session_url END,
+             auto_state_json=$8,
+             updated_at=now()
+         WHERE id=$1 RETURNING *`,
+        [ov.id, nextHarness, nextAgentId, nextAgentName, nextAgentKind, nextGrantId, harnessOrInstanceChanged, JSON.stringify(prevState)],
+        cx,
+      );
+      const modelDesc = nextLlmModel ? ` · ${nextLlmModel}${nextEffort ? ` (${nextEffort})` : ''}` : '';
+      await emitTuningEvent(cx, workflow, actor.id, null, 'overseer_runtime_switched',
+        `已切换独立监管 Agent (@${ov.overseer_member_id}) 执行通道：${prevHarness.toUpperCase()} → ${nextHarness.toUpperCase()}${modelDesc}（实例：${nextAgentName} · 原因：${reasonLabel}）`,
+        { overseer_id: ov.id, from_harness: prevHarness, to_harness: nextHarness, agent_id: nextAgentId, llm_model: nextLlmModel || null, reasoning_effort: nextEffort || null, switch_reason: switchReason });
+
+      if (!isSelfOverseer) {
+        await notify(cx, workflow.task_id, ov.overseer_member_id, 'tuning_oversight_switched', `tuning:ov_sw:${ov.id}:${Date.now()}`, {
+          workflow_id: workflowId,
+          task_number: workflow.task_number,
+          overseer_id: ov.id,
+          by_member_id: actor.id,
+          message: `@${actor.id} 已将 TASK-${workflow.task_number} 中您的监管 Agent 从 ${prevHarness.toUpperCase()} 切换为 ${nextHarness.toUpperCase()}${modelDesc}（实例「${nextAgentName}」 · ${reasonLabel}）`,
+          url: `/tuning/${workflowId}?tab=oversight`,
+        });
+      }
+
+      let immediateDisp = null;
+      let grantForPush = newGrantRow;
+      if (triggerReviewNow && workflow.status === 'running') {
+        if (!grantForPush && ov2.codexweb_grant_id) {
+          grantForPush = await one(`SELECT * FROM tuning_codexweb_grants WHERE id=$1 AND status='active'`, [ov2.codexweb_grant_id], cx);
+        }
+        if (grantForPush) {
+          immediateDisp = await enqueueOversightReviewTx(cx, workflow, ov2, grantForPush, {
+            actorId: actor.id,
+            focus: String(rawInput.review_focus || 'evidence_audit'),
+            targetScope: ov2.scope || 'workflow',
+            customNote: switchNote || `已切换至 ${nextHarness.toUpperCase()}，请接续审查当前最新进展。`,
+            triggerKind: 'manual',
+            autoTriggered: false,
+            autoApplyVerdict: true,
+            autoDispatchChallenge: true,
+            includeVerdictProtocol: true,
+          });
+        }
+      }
+      return {
+        workflow,
+        overseer: ov2,
+        dispatch: immediateDisp,
+        ...(newGrantRow ? { __postGrantVerify: newGrantRow } : {}),
+        ...(immediateDisp && grantForPush ? { __postA2APushes: [{ grant: grantForPush, dispatch: immediateDisp }] } : {}),
+      };
     }
 
     if (action === 'sync_bootstrap') {
@@ -11338,7 +12760,19 @@ export async function executeControlAction(actor, workflowId, rawInput) {
       ensure(parent.role !== 'master' && parent.track !== 'lead', 'CANNOT_SPLIT_MASTER', '主控节点不可被分裂，请对具体子任务分支调用分裂', 400);
       ensure(!parent.parent_branch_key, 'CANNOT_NEST_SPLIT', `分支 ${parent.branch_key} 本身已是分裂子任务（父节点 ${parent.parent_branch_key}），禁止多级嵌套分裂以防任务爆炸`, 400);
       ensure(Boolean(parent.allow_split), 'SPLIT_DISABLED', `子任务 ${parent.branch_key} 未开启「允许主控动态分裂」，如需分裂请先在节点配置中开启`, 403);
-      ensure(!['quarantined', 'cancelled', 'completed'].includes(parent.status), 'PARENT_INACTIVE', `父子任务 ${parent.branch_key} 当前状态为 ${parent.status}，无法分裂`, 409);
+      // AR09: NEVER split a paused, guardrail-paused, quarantined, terminal, queued, never-started, or unready track_formal parent!
+      ensure(
+        !['paused', 'paused_guardrail', 'quarantined', 'cancelled', 'completed', 'queued'].includes(parent.status),
+        parent.status === 'paused' || parent.status === 'paused_guardrail' ? 'PARENT_PAUSED' : 'PARENT_INACTIVE',
+        `父子任务 ${parent.branch_key} 当前状态为 ${parent.status}，禁止绕过暂停/排队状态分裂新分片`,
+        409,
+      );
+      ensure(
+        !(parent.track === 'track_formal' && !parent.design_ready) && parent.runtime_context_json?.never_started !== true,
+        'PARENT_UNREADY_FOR_SPLIT',
+        `父子任务 ${parent.branch_key} 尚未通过 DESIGN_READY 准入或从未启动，禁止直接分裂执行分片（请先完成准入或新建独立探索分支）`,
+        409,
+      );
 
       const shardsInput = z.array(splitShardSpecSchema).min(1).max(8).parse(rawInput.shards || []);
       const allBranches = await many(`SELECT * FROM tuning_branches WHERE workflow_id=$1 ORDER BY branch_key`, [workflowId], cx);
@@ -11512,7 +12946,7 @@ export async function executeControlAction(actor, workflowId, rawInput) {
           );
         }
 
-        const shardSteps = buildSkillStepFlow({ role: parent.role, track: parent.track, skills: parentSkills, design_ready: parent.design_ready, status: 'running' });
+        const shardSteps = buildSkillStepFlow({ role: parent.role, track: parent.track, skills: parentSkills, design_ready: parent.design_ready, status: 'idle' });
         const shardRt = {
           ...defaultRuntimeContext(workflow.task_number, {
             branch_key: shardKey,
@@ -11523,6 +12957,7 @@ export async function executeControlAction(actor, workflowId, rawInput) {
             task_subdir: isolatedSubdir,
           }),
           first_started_epoch: 1,
+          dispatch_state: 'preparing',
           parent_branch_key: parent.branch_key,
           preferred_servers: sh.preferred_servers || [],
           git_branch_suggestion: `am/task-${workflow.task_number}/${shardKey}`,
@@ -11541,7 +12976,7 @@ export async function executeControlAction(actor, workflowId, rawInput) {
             },
           } : {}),
         };
-        const initSum = `由主控从 ${parent.branch_key} 动态分裂并行执行（负责人：${picked.is_owner ? '主控本人' : `@${picked.member_id}`} · ${picked.agent_name || '默认实例'} · ${shardHarness.toUpperCase()}）｜范围：${sh.scope_contract.slice(0, 80)}`;
+        const initSum = `由主控从 ${parent.branch_key} 动态分裂待启动（负责人：${picked.is_owner ? '主控本人' : `@${picked.member_id}`} · ${picked.agent_name || '默认实例'} · ${shardHarness.toUpperCase()}）｜范围：${sh.scope_contract.slice(0, 80)}`;
         const shardRow = await one(
           `INSERT INTO tuning_branches(
              workflow_id, branch_key, parent_branch_key, title, role, track, harness,
@@ -11553,7 +12988,7 @@ export async function executeControlAction(actor, workflowId, rawInput) {
              target_agent_id, target_agent_name, target_agent_kind, target_agent_owner_id, codexweb_grant_id,
              allow_split, max_splits, scope_contract, termination_criteria, backup_delegates_json
            )
-           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,'running','[]'::jsonb,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,false,1,$28,$29,'[]'::jsonb) RETURNING *`,
+           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,'idle','[]'::jsonb,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,false,1,$28,$29,'[]'::jsonb) RETURNING *`,
           [
             workflowId, shardKey, parent.branch_key, sh.title, parent.role, parent.track, shardHarness,
             parent.llm_provider || '', parent.llm_model || '', parent.reasoning_effort || '',
@@ -11584,6 +13019,7 @@ export async function executeControlAction(actor, workflowId, rawInput) {
           `明确终止条件（满足即停并汇报）：${sh.termination_criteria}`,
           ...(sh.preferred_servers?.length ? [`优先推荐算力机（避免与兄弟分支抢卡）：${sh.preferred_servers.join(', ')}`] : []),
           `独立隔离工作目录：${isolatedSessionPath}（远端目录：${shardRt.remote_workdir} · 建议 Git 分支：am/task-${workflow.task_number}/${shardKey}）`,
+          `自主排障修复原则：在不违反安全/隔离/不造假红线的前提下，默认规则仅作护栏而非死板流程图；遇任何未知环境、容器、编译、依赖或代码问题，请按「一手取证 → 对照正常样本 Diff → 主动修配置/代码/策略验证 → 同假设失败 2 次必须换本质不同维度」自主修通，切勿机械复读同一失败命令或遇障即停！`,
           `跨容器受限代取规则：遇私有 GitHub 仓、Docker 拉取或 SSH 受限时立即调 \`tuning_ask(workflow_id="${workflowId}", from_branch="${shardKey}", to_branch="lead", kind="resource_fetch", resource_hint="...", question="...")\` 让主控代取，切勿死循环重试！`,
           '',
           `--- 主控下发的本分支具体执行指令 ---`,
@@ -11673,31 +13109,21 @@ export async function executeControlAction(actor, workflowId, rawInput) {
     if (action === 'terminate_branch') {
       const b = await getBranch(String(rawInput.branch_key || ''));
       ensure(b.role !== 'master' && b.track !== 'lead', 'CANNOT_TERMINATE_MASTER', '主控节点不可被终止，如需全局暂停请使用 force_pause', 400);
+      // AR04: NEVER silently default omitted outcome to 'converged'! Default to 'unspecified' and verify via unified guard!
       const outcome = ['converged', 'pruned_redundant', 'pruned_no_progress', 'aborted'].includes(String(rawInput.outcome || ''))
         ? String(rawInput.outcome)
-        : 'converged';
-      // Long-task anti-stall guard: NEVER allow pruning/aborting the workflow's LAST remaining primary trunk worker branch!
-      const otherExecWorkers = await many(
-        `SELECT branch_key FROM tuning_branches
-         WHERE workflow_id=$1 AND id<>$2 AND role <> 'master' AND track <> 'lead'
-           AND status IN ('running', 'idle', 'waiting_answer', 'queued')`,
-        [workflowId, b.id],
-        cx,
-      );
-      const isLastPrimaryTrunk = !b.parent_branch_key && otherExecWorkers.length === 0;
-      const allowManualForceTrunk = actor.source === 'web' && rawInput.force_terminate_last_trunk === true;
-      if (isLastPrimaryTrunk && outcome !== 'converged' && !allowManualForceTrunk) {
-        ensure(
-          false,
-          'LAST_PRIMARY_BRANCH_PROTECTED',
-          `「${b.branch_key}」是当前工作流唯一剩余的主干执行分支，禁止剪枝或中止（剪枝仅用于回收多余的并行分裂子分片或已被替代的冗余分支）；若因算力暂时无空机阻塞，请保持主干就绪待命并上报阻塞快照，严禁砍光主干导致长任务停摆`,
-          409,
-          { branch_key: b.branch_key, is_last_primary_trunk: true },
-        );
-      }
+        : 'unspecified';
       const reason = String(rawInput.reason || '').trim() || '主控裁决终止该子任务';
+      const allowManualForceTrunk = actor.source === 'web' && rawInput.force_terminate_last_trunk === true;
+      await assertCanTerminateOrCancelBranchTx(cx, workflow, b, {
+        outcome,
+        reason,
+        actor,
+        forceManual: allowManualForceTrunk,
+      });
       const nextStatus = outcome === 'converged' ? 'completed' : 'cancelled';
       const outcomeLabels = {
+        unspecified: '未裁决终止',
         converged: '达成终止条件收束',
         pruned_redundant: '冗余剪枝（他线已解决）',
         pruned_no_progress: '无收益剪枝省 Token',
@@ -11853,7 +13279,7 @@ export async function executeControlAction(actor, workflowId, rawInput) {
       return { dispatch, branch: bUpd };
     });
     txResult.branch = postRes.branch;
-    txResult.dispatch = postRes.dispatch;
+    if (postRes.dispatch) txResult.dispatch = postRes.dispatch;
     if (postRes.dispatch) {
       const pushed = await drainA2ADispatchPushes(actor, [{ grant: bb.grant, dispatch: postRes.dispatch }]);
       txResult.a2a_delivery = pushed[0] || { pushed: false, mode: 'outbound_runner' };
@@ -12032,7 +13458,7 @@ export async function reportBranchMilestone(actor, workflowId, rawInput) {
     run_label: z.string().trim().min(1).max(160).default('阶段进展上报'),
     summary: z.string().trim().min(1).max(8000),
     tokens_delta: z.number().int().min(0).max(50_000_000).default(0),
-    has_progress: z.boolean().default(true),
+    has_progress: z.boolean().optional(),
     metric: metricSchema.optional(),
     config: z.record(z.string(), z.unknown()).default({}),
     evidence_ref: z.string().trim().max(800).default(''),
@@ -12167,26 +13593,69 @@ export async function reportBranchMilestone(actor, workflowId, rawInput) {
 
     let experiment = null;
     let nextBest = workflow.current_best_json || {};
-    let improved = input.has_progress;
+    // AR08: Detect contradiction between self-reported accuracy_ok=true and raw failure log/config/summary!
+    const contradictionReason = (input.metric?.accuracy_ok === true)
+      ? detectEvidenceContradiction({
+          summary: input.summary,
+          accuracyNote: input.metric?.accuracy_note || '',
+          config: input.config,
+          evidenceRef: input.evidence_ref,
+        })
+      : null;
+    const effectiveAccuracyOk = contradictionReason ? false : (input.metric?.accuracy_ok ?? null);
+    // AR03: Compute deterministic progress fingerprint & reject duplicate failures / explicit non-progress boilerplate!
+    const normSummaryFp = String(input.summary || '').replace(/\s+/g, ' ').trim().slice(0, 260);
+    const metricFpPart = input.metric
+      ? `${input.metric.ttft_ms ?? ''}|${input.metric.tpot_ms ?? ''}|${input.metric.throughput_tps ?? ''}|${effectiveAccuracyOk ?? ''}|${String(input.metric.accuracy_note || '').trim().slice(0, 100)}`
+      : '';
+    const progressFingerprint = createHash('sha256')
+      .update(`${branch.branch_key}|${String(input.evidence_ref || '').trim()}|${metricFpPart}|${normSummaryFp}`)
+      .digest('hex')
+      .slice(0, 24);
+    const dupMilestoneRow = await one(
+      `SELECT id FROM tuning_events
+       WHERE workflow_id=$1 AND branch_key=$2 AND kind='milestone'
+         AND COALESCE((detail_json->>'objective_version')::int, $3) = $3
+         AND detail_json->>'progress_fingerprint' = $4
+       LIMIT 1`,
+      [workflowId, branch.branch_key, Number(workflow.objective_version || 1), progressFingerprint],
+      cx,
+    );
+    const isExplicitNoProgressText = /(?:没做尝试|未做尝试|不再继续|同一个错误|同样报错|没有新进展|无新进展|no\s+attempt|same\s+error\s+again)/i.test(normSummaryFp);
+    const isDuplicateMilestone = Boolean(dupMilestoneRow);
     // M-3: Canonical measurement scope validation with non-breaking warning for unknown scope strings
     const rawScopeStr = String(input.config?.scope || '').trim();
     const scopeWarning = rawScopeStr && !MEASUREMENT_SCOPE_META[rawScopeStr]
       ? `未识别的测量口径 scope="${rawScopeStr}"（标准口径：${Object.keys(MEASUREMENT_SCOPE_META).join(', ')}）`
       : null;
-    // F07 & K01: Single shared evidence & scope qualification rule across write, recompute, convergence, and delivery!
+    // F07 & K01 & AR08: Single shared evidence & scope qualification rule across write, recompute, convergence, and delivery!
     const hasEvidenceRef = isValidEvidenceRef(input.evidence_ref);
     const isExploratorySubmission = branch.track === 'track_fast' || isExploratoryConfig(input.config);
     const isVerifiedMetricSubmission = Boolean(
       !isIneligibleSource
       && !isReviewFrozen
       && !isExploratorySubmission
+      && !contradictionReason
       && hasMetricNums
-      && input.metric.accuracy_ok === true
+      && effectiveAccuracyOk === true
       && hasEvidenceRef,
     );
+    const explicitProgressFlag = input.has_progress;
+    let improved = explicitProgressFlag === false
+      ? false
+      : (!isDuplicateMilestone && !isExplicitNoProgressText && (hasEvidenceRef || hasMetricNums || explicitProgressFlag === true));
+    const hasRealEngineeringProgress = Boolean(
+      !isIneligibleSource
+      && !isDuplicateMilestone
+      && !isExplicitNoProgressText
+      && !contradictionReason
+      && explicitProgressFlag !== false
+      && hasEvidenceRef,
+    );
+    let isDuplicateExperiment = false;
 
     if (hasMetricNums) {
-      const noteText = isBranchQuarantined
+      const baseNoteText = isBranchQuarantined
         ? `${input.metric.accuracy_note ? input.metric.accuracy_note + '；' : ''}分支处于故障隔离期，成绩仅暂存待核查，不参与最优评选与自动收敛`
         : isFormalUnready
           ? `${input.metric.accuracy_note ? input.metric.accuracy_note + '；' : ''}正式分支尚未通过 DESIGN_READY 准入门禁，仅保存研究记录，不参与最优评选、达标判定与自动收敛`
@@ -12197,25 +13666,56 @@ export async function reportBranchMilestone(actor, workflowId, rawInput) {
               : hasEvidenceRef
                 ? (input.metric.accuracy_note || '')
                 : `${input.metric.accuracy_note ? input.metric.accuracy_note + '；' : ''}缺少有效实测证据引用 (evidence_ref 须至少 3 字符)，仅作记录不参与自动达标与自动收敛`;
+      const noteText = contradictionReason
+        ? `${baseNoteText ? baseNoteText + '；' : ''}【证据冲突拦截】${contradictionReason}`
+        : baseNoteText;
+      const dupExpRow = await one(
+        `SELECT id FROM tuning_experiments
+         WHERE workflow_id=$1 AND branch_key=$2 AND objective_version=$3
+           AND COALESCE(evidence_ref, '') = $4
+           AND COALESCE(ttft_ms::text, '') = $5
+           AND COALESCE(tpot_ms::text, '') = $6
+           AND COALESCE(throughput_tps::text, '') = $7
+           AND COALESCE(accuracy_ok::text, '') = $8
+           AND COALESCE(accuracy_note, '') = $9
+         LIMIT 1`,
+        [
+          workflowId,
+          branch.branch_key,
+          workflow.objective_version,
+          String(input.evidence_ref || ''),
+          input.metric.ttft_ms == null ? '' : String(input.metric.ttft_ms),
+          input.metric.tpot_ms == null ? '' : String(input.metric.tpot_ms),
+          input.metric.throughput_tps == null ? '' : String(input.metric.throughput_tps),
+          effectiveAccuracyOk == null ? '' : String(effectiveAccuracyOk),
+          noteText.slice(0, 400),
+        ],
+        cx,
+      );
+      isDuplicateExperiment = Boolean(dupExpRow);
+      if (isDuplicateExperiment && effectiveAccuracyOk !== true) {
+        improved = false;
+      }
       experiment = await one(
         `INSERT INTO tuning_experiments(workflow_id, branch_key, run_label, objective_version, ttft_ms, tpot_ms, throughput_tps, accuracy_ok, accuracy_note, stale_for_objective, config_json, evidence_ref)
          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *`,
         [
           workflowId, branch.branch_key, input.run_label, workflow.objective_version,
           input.metric.ttft_ms ?? null, input.metric.tpot_ms ?? null, input.metric.throughput_tps ?? null,
-          input.metric.accuracy_ok ?? null, noteText.slice(0, 400),
-          isIneligibleSource,
+          effectiveAccuracyOk, noteText.slice(0, 400),
+          isIneligibleSource || Boolean(contradictionReason),
           JSON.stringify({
             ...(input.config || {}),
             branch_epoch: branch.epoch,
             design_ready_at_report: Boolean(branch.design_ready),
             ...(scopeWarning ? { _scope_warning: scopeWarning } : {}),
+            ...(contradictionReason ? { _contradiction_warning: contradictionReason } : {}),
           }),
           input.evidence_ref,
         ],
         cx,
       );
-      if (!isIneligibleSource && !isReviewFrozen && !isExploratorySubmission) {
+      if (!isIneligibleSource && !isReviewFrozen && !isExploratorySubmission && !contradictionReason) {
         // Deterministically recompute feasible-first order-independent best candidate for the CURRENT objective version!
         const recomputed = await recomputeCurrentBest(cx, workflowId, workflow.objective_version, workflow.objective_json);
         if (recomputed) {
@@ -12223,6 +13723,24 @@ export async function reportBranchMilestone(actor, workflowId, rawInput) {
           if (recomputed.experiment_id === experiment.id) improved = true;
         }
       }
+    }
+    // AR03: Reset lead's Watchdog #3 counter ONLY on genuinely new, non-duplicate, eligible progress (experiments OR verified engineering milestones)!
+    const shouldResetSilenceCounter = Boolean(
+      !isIneligibleSource
+      && !contradictionReason
+      && (
+        (experiment && !isDuplicateExperiment && effectiveAccuracyOk !== false)
+        || hasRealEngineeringProgress
+      ),
+    );
+    if (shouldResetSilenceCounter) {
+      await cx.query(
+        `UPDATE tuning_branches
+         SET runtime_context_json = (COALESCE(runtime_context_json, '{}'::jsonb) - 'auto_escalated_at' - 'auto_escalated_wait_id')
+           || jsonb_build_object('consecutive_no_progress_pulses', 0)
+         WHERE workflow_id=$1 AND (role='master' OR branch_key='lead')`,
+        [workflowId],
+      );
     }
 
     const gCfg = workflow.guardrail_config || { hard_token_cutoff: null, no_progress_review_rounds: 3, offline_failsafe_multiplier: 2 };
@@ -12515,7 +14033,14 @@ export async function reportBranchMilestone(actor, workflowId, rawInput) {
       summary: input.summary,
       tokens_delta: input.tokens_delta,
       has_progress: improved,
-      metric: input.metric || null,
+      has_real_progress: hasRealEngineeringProgress,
+      progress_fingerprint: progressFingerprint,
+      objective_version: Number(workflow.objective_version || 1),
+      evidence_ref: input.evidence_ref || '',
+      ineligible_source: Boolean(isIneligibleSource),
+      duplicate_milestone: isDuplicateMilestone,
+      contradiction_reason: contradictionReason || null,
+      metric: input.metric ? { ...input.metric, accuracy_ok: effectiveAccuracyOk } : null,
       goal_met: goalCheck.met,
       stopped_exploratory: stoppedExploratory,
     });
@@ -12658,7 +14183,7 @@ export async function runnerClaimDispatches(actor, runnerId, limit = 10, targetA
   await ensureTuningSchema();
   return transaction(async cx => {
     // Supersede any queued execution dispatches whose workflow/branch is paused/quarantined/completed, unready formal, or older objective/epoch!
-    await cx.query(
+    const supersededOnClaim = await many(
       `UPDATE tuning_dispatches d
        SET status='superseded', updated_at=now()
        FROM tuning_branches b
@@ -12679,8 +14204,14 @@ export async function runnerClaimDispatches(actor, runnerId, limit = 10, targetA
                OR COALESCE(d.objective_version, (d.payload_json->>'objective_version')::int, w.objective_version) < w.objective_version
              )
            )
-         )`,
+         )
+       RETURNING d.id, d.workflow_id, d.branch_key`,
+      [],
+      cx,
     );
+    if (supersededOnClaim.length) {
+      await reconcileSupersededRunningBranchesTx(cx, supersededOnClaim);
+    }
     const managedPublicOrigin = (process.env.HUB_CODEXWEB_URL || (hasBuiltinDevCodexWeb ? 'https://172.16.111.100:18788' : '')).replace(/\/$/, '');
     const rows = targetAgentId
       ? await many(
@@ -12894,7 +14425,8 @@ export async function runnerAckDispatch(actor, dispatchId, rawInput) {
     session_id: z.string().trim().max(120).optional(),
     session_url: z.string().trim().max(300).optional(),
     summary: z.string().trim().max(4000).optional(),
-    raw_output: z.string().max(16000).optional(),
+    raw_output: z.string().max(65000).optional(),
+    async_finalized: z.boolean().optional(),
     oversight_verdict: z.record(z.string(), z.unknown()).optional(),
     rectification_report: z.record(z.string(), z.unknown()).optional(),
     tokens_delta: z.number().int().min(0).max(10_000_000_000).optional(),
@@ -12908,6 +14440,7 @@ export async function runnerAckDispatch(actor, dispatchId, rawInput) {
     queued_during_run: z.boolean().optional(),
     queue_pruned: z.number().int().min(0).max(500).optional(),
     delivered_warning_ids: z.array(z.string().max(80)).max(20).optional(),
+    delivered_rules_version: z.number().int().positive().optional(),
     tool_audit: z.record(z.string(), z.unknown()).optional(),
     transient_gateway_error: z.boolean().optional(),
     error: z.string().trim().max(500).optional(),
@@ -12932,7 +14465,15 @@ export async function runnerAckDispatch(actor, dispatchId, rawInput) {
     ensure(d, 'NOT_FOUND', '未找到下发指令', 404);
 
     // F02 & F09: Terminal dispatch is 100% IDEMPOTENT — duplicate ok/failure replay NEVER alters leases, branch status, or token totals!
-    if (['acked', 'failed', 'superseded'].includes(d.status)) {
+    // Exception: Async Codex/AGY oversight dispatch that initially acked with live_running=true may finalize ONCE with async_finalized=true when the turn finishes.
+    const isAsyncOversightFinalize = Boolean(
+      d.status === 'acked'
+      && d.payload_json?.extra?.oversight_mode === true
+      && d.result_json?.live_running === true
+      && !d.result_json?.async_finalized
+      && input.async_finalized === true,
+    );
+    if (['acked', 'failed', 'superseded'].includes(d.status) && !isAsyncOversightFinalize) {
       await emitTuningEvent(cx, workflow, actor.id, d.branch_key, 'dispatch_ack_duplicate_ignored',
         `忽略已终结指令 (${d.id.slice(0, 8)} · ${d.status}) 的重复回执（不重复记账、不修改租约）`,
         { dispatch_id: dispatchId, existing_status: d.status, incoming_ok: input.ok, incoming_tokens_delta: input.tokens_delta || 0 });
@@ -12999,6 +14540,48 @@ export async function runnerAckDispatch(actor, dispatchId, rawInput) {
       );
       // A12: Always refresh workflow Token Ledger so oversight tokens immediately enter workflow total_tokens!
       await refreshGuardrailTotals(cx, workflow.id);
+
+      // Async Codex/AGY oversight dispatch: turn has just launched and is still running — record pending_async_review so worker finalizes verdict upon completion instead of falsely flagging verdict_missing!
+      if (input.ok && input.live_running === true && !input.async_finalized && !input.oversight_verdict && ovUpdated) {
+        const nextAutoSt = {
+          ...(ovUpdated.auto_state_json && typeof ovUpdated.auto_state_json === 'object' ? ovUpdated.auto_state_json : {}),
+          pending_async_review: {
+            dispatch_id: dispatchId,
+            session_id: input.session_id || ovUpdated.session_id || null,
+            focus: extraOv.focus || 'adversarial_test',
+            trigger_kind: extraOv.trigger_kind || 'manual',
+            started_at: new Date().toISOString(),
+          },
+        };
+        const inFlightReceipt = {
+          dispatch_id: dispatchId,
+          ok: true,
+          in_flight: true,
+          focus: extraOv.focus || 'adversarial_test',
+          trigger_kind: extraOv.trigger_kind || 'manual',
+          auto_triggered: Boolean(extraOv.auto_triggered),
+          model_turn_executed: true,
+          tokens_delta: Number(input.tokens_delta || 0),
+          session_id: input.session_id || ovUpdated.session_id || null,
+          summary: String(input.summary || `${String(ovUpdated.harness || 'codex').toUpperCase()} 正在异步执行独立监管审查…`).slice(0, 1200),
+          verdict_parsed: false,
+          verdict_missing: false,
+          started_at: new Date().toISOString(),
+        };
+        ovUpdated = await one(
+          `UPDATE tuning_overseers
+           SET session_id=COALESCE($2, session_id),
+               session_url=COALESCE($3, session_url),
+               last_review_summary=$4,
+               last_review_receipt_json=$5,
+               auto_state_json=$6,
+               updated_at=now()
+           WHERE id=$1 RETURNING *`,
+          [ovUpdated.id, input.session_id || null, input.session_url || null, inFlightReceipt.summary, JSON.stringify(inFlightReceipt), JSON.stringify(nextAutoSt)],
+          cx,
+        );
+        return { ok: true, async_in_flight: true, quarantined: false, overseer: ovUpdated };
+      }
 
       const toolAudit = input.tool_audit && typeof input.tool_audit === 'object' ? input.tool_audit : null;
       const hasScopeViolation = Boolean(toolAudit?.scope_violation === true);
@@ -13493,6 +15076,12 @@ export async function runnerAckDispatch(actor, dispatchId, rawInput) {
           escalated_finding_id: escalatedFinding?.id || null,
           acked_at: new Date().toISOString(),
         };
+        const cleanedAutoState = ovUpdated.auto_state_json && typeof ovUpdated.auto_state_json === 'object'
+          ? { ...ovUpdated.auto_state_json }
+          : {};
+        if (cleanedAutoState.pending_async_review?.dispatch_id === dispatchId || input.async_finalized) {
+          delete cleanedAutoState.pending_async_review;
+        }
         ovUpdated = await one(
           `UPDATE tuning_overseers
            SET session_id=COALESCE($2, session_id),
@@ -13500,9 +15089,10 @@ export async function runnerAckDispatch(actor, dispatchId, rawInput) {
                last_review_at=now(),
                last_review_summary=$4,
                last_review_receipt_json=$5,
+               auto_state_json=$6,
                updated_at=now()
            WHERE id=$1 RETURNING *`,
-          [ovUpdated.id, input.session_id || null, input.session_url || null, displaySummary || '监管 Agent 已完成本轮审查', JSON.stringify(receipt)],
+          [ovUpdated.id, input.session_id || null, input.session_url || null, displaySummary || '监管 Agent 已完成本轮审查', JSON.stringify(receipt), JSON.stringify(cleanedAutoState)],
           cx,
         );
       }
@@ -13824,6 +15414,86 @@ export async function runnerAckDispatch(actor, dispatchId, rawInput) {
       baseRt.last_delivered_warning_ids = input.delivered_warning_ids.slice(0, 20);
       baseRt.last_delivered_warnings_at = new Date().toISOString();
     }
+    // AR12: Track rules_version_delivered vs rules_version_applied honestly!
+    const ackRulesVer = Number(input.delivered_rules_version || d.payload_json?.extra?.rules_version || 0);
+    if (ackRulesVer > 0) {
+      baseRt.rules_version_delivered = Math.max(Number(baseRt.rules_version_delivered || 0), ackRulesVer);
+      if (input.ok === true && input.model_turn_executed === true) {
+        baseRt.rules_version_applied = Math.max(Number(baseRt.rules_version_applied || 0), ackRulesVer);
+        baseRt.rules_version_applied_at = new Date().toISOString();
+      }
+    }
+    // AR09: Clear transient 'preparing' dispatch_state once an execution ack arrives
+    if (baseRt.dispatch_state === 'preparing') {
+      baseRt.dispatch_state = input.model_turn_executed ? 'executed' : (input.ok ? 'bound' : 'failed');
+    }
+    // AR02: Only advance Watchdog #3 consecutive_no_progress_pulses when a silence-guard wakeup ACTUALLY executed a model turn!
+    const pulseStageAck = Number(d.payload_json?.extra?.silence_pulse_stage || 0);
+    if (pulseStageAck > 0 && (branch.role === 'master' || branch.branch_key === 'lead')) {
+      if (input.ok === true && input.model_turn_executed === true) {
+        baseRt.consecutive_no_progress_pulses = Math.max(Number(baseRt.consecutive_no_progress_pulses || 0), pulseStageAck);
+        baseRt.last_executed_silence_pulse_dispatch_id = dispatchId;
+        baseRt.last_executed_silence_pulse_at = new Date().toISOString();
+      }
+      if (baseRt.pending_silence_pulse && String(baseRt.pending_silence_pulse.dispatch_id || '') === String(dispatchId)) {
+        delete baseRt.pending_silence_pulse;
+      }
+    }
+    // AR05: When DSH reports waiting_input (input-required) with no open wait record, create a real actionable tuning_waits row + notify!
+    if (input.waiting_input === true && openWaitsOnAck === 0) {
+      const waitTarget = (branch.role === 'master' || branch.branch_key === 'lead' || workflow.objective_json?.workflow_mode === 'dual_audit') ? 'human' : 'lead';
+      const inputQ = [
+        `会话 (${input.session_id || branch.session_id || d.branch_key}) 返回「等待输入 (input-required)」，需要明确答复后才可继续执行：`,
+        String(input.summary || '请查看原生会话上下文并给出下一步确认指示。').slice(0, 600),
+        ...(input.session_url || branch.session_url ? [`原生会话入口：${input.session_url || branch.session_url}`] : []),
+      ].join('\n');
+      const createdInputWait = await one(
+        `INSERT INTO tuning_waits(workflow_id, from_branch, to_branch, kind, metadata_json, question, created_by)
+         VALUES($1, $2, $3, 'session_input_required', $4, $5, $6) RETURNING *`,
+        [
+          d.workflow_id,
+          d.branch_key,
+          waitTarget,
+          JSON.stringify({
+            dispatch_id: dispatchId,
+            session_id: input.session_id || branch.session_id || null,
+            session_url: input.session_url || branch.session_url || null,
+            ...(waitTarget === 'human' ? { escalation_target: 'human', owner_member_id: workflow.created_by } : {}),
+          }),
+          inputQ,
+          actor.id || workflow.created_by,
+        ],
+        cx,
+      );
+      if (waitTarget === 'human') {
+        await notify(cx, workflow.task_id, workflow.created_by, 'tuning_human_escalation', `tuning:hum_esc:${createdInputWait.id}`, {
+          workflow_id: d.workflow_id,
+          task_number: workflow.task_number,
+          wait_id: createdInputWait.id,
+          from_branch: d.branch_key,
+          kind: 'session_input_required',
+          summary: `会话 ${d.branch_key} 等待输入确认`,
+          message: inputQ.slice(0, 260),
+          url: `/tuning/${d.workflow_id}?tab=waits`,
+        });
+      } else {
+        const leadRowForWait = await one(`SELECT * FROM tuning_branches WHERE workflow_id=$1 AND branch_key='lead'`, [d.workflow_id], cx);
+        if (leadRowForWait && ['idle', 'running'].includes(leadRowForWait.status)) {
+          await enqueueDispatch(cx, workflow, workflow.task_number, leadRowForWait, 'wakeup_branch', {
+            wait_id: createdInputWait.id,
+            kind: 'session_input_required',
+            from_branch: d.branch_key,
+            question: inputQ,
+            prompt: `[AM·TASK-${workflow.task_number} · 子任务 ${d.branch_key} 会话等待输入 (wait_id="${createdInputWait.id}")]\n${inputQ}\n请主控调用 tuning_answer(workflow_id="${d.workflow_id}", wait_id="${createdInputWait.id}", answer="...") 给出明确指令唤醒该子任务。`,
+            dsh_prompt: `[AM·TASK-${workflow.task_number} · 子任务 ${d.branch_key} 会话等待输入 (wait_id="${createdInputWait.id}")]\n${inputQ}\n请主控调用 tuning_answer(workflow_id="${d.workflow_id}", wait_id="${createdInputWait.id}", answer="...") 给出明确指令唤醒该子任务。`,
+            dedupe_suffix: createdInputWait.id,
+          });
+        }
+      }
+    }
+    if (workflow.objective_json?.workflow_mode === 'dual_audit' && input.raw_output && String(input.raw_output).trim()) {
+      baseRt.last_full_reply = clipDualRelayText(String(input.raw_output));
+    }
     if (input.model_fallback_note) {
       baseRt.model_fallback_note = input.model_fallback_note;
       baseRt.model_fallback_at = new Date().toISOString();
@@ -14108,6 +15778,32 @@ export async function runnerAckDispatch(actor, dispatchId, rawInput) {
           customNote: `主控 lead 已完成目标 v${workflow.objective_version} 的规划输出，请审视方案合理性与分支分工`,
         });
         postA2APushes.push(...planPushes);
+      }
+
+      // Dual-Core Adversarial Audit: immediately auto-relay when synchronous DSH turn finishes on dev or audit!
+      if (
+        workflow.objective_json?.workflow_mode === 'dual_audit'
+        && workflow.objective_json?.dual_loop?.enabled === true
+        && input.ok === true
+        && input.model_turn_executed === true
+        && !input.live_running
+        && !input.waiting_input
+        && (updatedBranch.branch_key === 'dev' || updatedBranch.branch_key === 'audit')
+      ) {
+        const loopSt = String(workflow.objective_json.dual_loop.state || '');
+        const relayDir = (updatedBranch.branch_key === 'dev' && loopSt === 'waiting_dev')
+          ? 'dev_to_audit'
+          : ((updatedBranch.branch_key === 'audit' && loopSt === 'waiting_audit') ? 'audit_to_dev' : null);
+        const relayText = String(input.raw_output || updatedBranch.runtime_context_json?.last_full_reply || input.summary || '').trim();
+        if (relayDir && relayText) {
+          const rOut = await relayDualAuditTurnTx(cx, workflow.id, actor.id, {
+            direction: relayDir,
+            sourceText: relayText,
+            forceSend: false,
+            triggerSource: 'sync_ack',
+          });
+          if (rOut?.pushItem) postA2APushes.push(rOut.pushItem);
+        }
       }
     }
 

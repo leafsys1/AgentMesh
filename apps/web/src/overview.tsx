@@ -1,14 +1,11 @@
 import { useState, type MouseEvent as ReactMouseEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { chineseDate, Empty, ErrorMessage, Icon, Link, Loading, go, useData, type Identity, type Row } from './core';
-import { CreateResult, resultsTabPath } from './results-page';
+import { bytes, chineseDate, Empty, ErrorMessage, Link, Loading, go, useData, type Identity, type Row } from './core';
 import './overview.css';
 
 const cardStateText: Record<string, string> = {
   idle: '空闲', allocated: '占用未计算', computing: '计算中', unhealthy: '健康异常', unknown: '采集异常', unreachable: '采集异常',
 };
-const resultStateText: Record<string, string> = { draft: '待整理', queued: '等待整理', working: '整理中', ready: '已整理', failed: '整理失败' };
-const resultStateColor: Record<string, string> = { ready: 'done', failed: 'failed', working: 'working', queued: 'pending', draft: 'draft' };
 
 function relative(value?: string) {
   if (!value) return '—';
@@ -137,33 +134,59 @@ function CheckpointZone({ checkpoints }: { checkpoints: Row }) {
   </>;
 }
 
-function ResultZone({ results }: { results: Row[] }) {
+function DockerHubZone({ dockerhub }: { dockerhub?: Row }) {
+  const items: Row[] = dockerhub?.items || [];
   const { tip, bind } = useHoverTip();
   return <>
     <ul className="mini-list">
-      {results.length ? results.map(result => <li key={result.id} className="mini-card"
-        onClick={() => go('/results/' + result.id)}
-        {...bind(String(result.project_name || '成果'), [
-          result.testers ? '测试人 ' + result.testers : '',
-          result.summary,
-          (resultStateText[result.state] || result.state) + ' · 更新于 ' + relative(result.updated_at),
-        ])}>
-        <div className="mini-line result">
-          <span className="mini-title one-line">{result.project_name}</span>
-          <span className={'badge b-' + (resultStateColor[result.state] || 'draft')}>{resultStateText[result.state] || result.state}</span>
-          <span className="mini-time">{relative(result.updated_at)}</span>
-        </div>
-        <p className="mini-summary">{result.summary || result.testers || '这条成果还没有写摘要'}</p>
-      </li>) : <li className="mini-empty"><Empty title="暂无成果" description="从任务、上传文件或 GitHub 提取整理。" /></li>}
+      {items.length ? items.map(img => {
+        const refShort = `${img.repository}:${img.tag}`;
+        const isPending = img.status === 'pending';
+        const timeVal = img.updated_at || img.registry_created_at || img.created_at;
+        const summaryParts = [
+          img.hardware_target,
+          img.topology,
+          img.model_target,
+          img.framework_stack,
+          img.updated_by_name || img.created_by_name,
+        ].filter(Boolean);
+        const summaryLine = summaryParts.length
+          ? summaryParts.join(' · ')
+          : (img.description_preview || (isPending ? '待终端或 Agent 执行推送命令' : '私有仓库推理镜像'));
+        const hoverLines = [
+          img.image_ref ? `地址：${img.image_ref}` : '',
+          img.model_target ? `模型：${img.model_target}` : '',
+          img.framework_stack ? `环境：${img.framework_stack}` : '',
+          [img.architecture, img.hardware_target, img.topology, img.task_ref].filter(Boolean).join(' · '),
+          img.description_preview ? img.description_preview : '',
+          [
+            isPending ? '待提交' : '已入库',
+            Number(img.history_count || 0) > 0 ? `最新版（共 ${img.version_count} 个版本）` : '',
+            img.size_bytes != null ? bytes(Number(img.size_bytes)) : '',
+            img.updated_by_name || img.created_by_name ? `维护 ${img.updated_by_name || img.created_by_name}` : '',
+            `更新于 ${relative(timeVal)}`,
+          ].filter(Boolean).join(' · '),
+        ];
+        return <li key={refShort} className="mini-card"
+          data-testid={`overview-docker-item-${img.repository}-${img.tag}`}
+          onClick={() => go('/repositories?hub=dockerhub&open=' + encodeURIComponent(refShort))}
+          {...bind(refShort, hoverLines)}>
+          <div className="mini-line docker">
+            <span className="mini-title one-line">{refShort}</span>
+            <span className={'badge b-' + (isPending ? 'pending' : 'done')}>{isPending ? '待提交' : '已入库'}</span>
+            <span className="mini-time">{relative(timeVal)}</span>
+          </div>
+          <p className="mini-summary">{summaryLine}</p>
+        </li>;
+      }) : <li className="mini-empty"><Empty title="暂无推理镜像" description="前往仓库看板的 DockerHub 页签提交或同步镜像。" /></li>}
     </ul>
     {tip && <HoverTip tip={tip} />}
   </>;
 }
 
-export function OverviewPage({ me }: { me: Identity }) {
+export function OverviewPage({ me: _me }: { me: Identity }) {
   const data = useData<Row>('/overview', true, 20000);
-  const [creating, setCreating] = useState(false);
-  const feed = data.data?.feed, resources = data.data?.resources || [], checkpoints = data.data?.checkpoints, results = data.data?.results?.items || [];
+  const feed = data.data?.feed, resources = data.data?.resources || [], checkpoints = data.data?.checkpoints, dockerhub = data.data?.dockerhub;
   return <section className="overview">
     <ErrorMessage error={data.error} />
     {data.isPending ? <Loading /> : <div className="overview-grid">
@@ -176,23 +199,19 @@ export function OverviewPage({ me }: { me: Identity }) {
         <div className="overview-scroll"><ResourceZone resources={resources} /></div>
       </section>
       <div className="overview-side">
-        <section className="overview-panel" aria-label="今日任务检查点">
+        <section className="overview-panel" aria-label="Docker仓库" data-testid="overview-dockerhub-panel">
+          <h3>Docker仓库 <small className="sub">{dockerhub?.total_versions ? `${dockerhub.total_repos} 组 · ${dockerhub.total_versions} 版本` : '暂无镜像'}</small>
+            <span className="overview-head-actions">
+              <Link className="button small" to="/repositories?hub=dockerhub" data-testid="overview-dockerhub-all-link">全部镜像</Link>
+            </span>
+          </h3>
+          <div className="overview-scroll"><DockerHubZone dockerhub={dockerhub} /></div>
+        </section>
+        <section className="overview-panel" aria-label="今日任务检查点" data-testid="overview-checkpoints-panel">
           <h3>今日检查点 <small className="sub">{checkpoints?.total ?? 0} 次</small></h3>
           <div className="overview-scroll"><CheckpointZone checkpoints={checkpoints} /></div>
         </section>
-        <section className="overview-panel" aria-label="验收成果">
-          <h3>验收成果 <small className="sub">最近 {results.length} 项</small>
-            {/* 操作按钮放进标题行：底下留给列表，三条成果都能完整显示两行 */}
-            <span className="overview-head-actions">
-              {me.member.role !== 'viewer' && <button className="button primary small" onClick={() => setCreating(true)}><Icon name="plus" /> 新建成果</button>}
-              <Link className="button small" to={resultsTabPath}>全部成果</Link>
-  
-            </span>
-          </h3>
-          <div className="overview-scroll"><ResultZone results={results} /></div>
-        </section>
       </div>
     </div>}
-    {creating && <CreateResult me={me} close={() => setCreating(false)} />}
   </section>;
 }

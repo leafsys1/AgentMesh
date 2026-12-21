@@ -1,4 +1,4 @@
-import { Fragment, useState } from 'react';
+import { Fragment, useEffect, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { ActionForm, Badge, Empty, ErrorMessage, Field, Icon, Link, Loading, MemberSelect, Panel,
   api, bytes, chineseDate, copy, go, lines, parts, pretty, uid, useData, useRoute, val, write, type Identity, type Row, type Values } from './core';
@@ -234,6 +234,10 @@ export function TaskPage({me,id}:{me:Identity;id:string}){
   const [tab,setTab]=useState(tabs.some(([key])=>key===initialTab)?initialTab:'overview'),[modal,setModal]=useState<{kind:string;record?:Row}|null>(null),[preview,setPreview]=useState('');
   const [error,setError]=useState<unknown>(null),[updating,setUpdating]=useState(false),[copiedTask,setCopiedTask]=useState('');
   const cache=useQueryClient(),root='/tasks/'+id;
+  useEffect(()=>{
+    const qt=new URLSearchParams(location.search).get('tab');
+    if(qt&&tabs.some(([key])=>key===qt)) setTab(qt);
+  },[id,location.search]);
   if(result.isPending)return <Loading/>;
   if(!data)return <ErrorMessage error={result.error}/>;
   const task:Row=data.task, member=me.member.id, flags=data.permissions;
@@ -353,7 +357,27 @@ export function TaskPage({me,id}:{me:Identity;id:string}){
         {canReviewSubmission&&<button className="button primary" onClick={()=>show('review')}>审核验收</button>}
       </div>
     </header>
-    <div className="tabs task-detail-tabs" role="tablist" aria-label="任务详情">{tabs.map(([value,label])=><button role="tab" aria-selected={tab===value} key={value} onClick={()=>setTab(value)}>{label}</button>)}</div>
+    <div className="tabs task-detail-tabs" role="tablist" aria-label="任务详情">{tabs.map(([value,label])=>{
+      const openQCount=value==='collaboration'?(data.questions||[]).filter((q:Row)=>q.kind==='question'&&!q.answer).length:0;
+      return <button role="tab" aria-selected={tab===value} key={value} onClick={()=>setTab(value)} data-testid={`task-tab-${value}`}>
+        {label}{openQCount>0?<span className="tuning-pill warn" style={{marginLeft:6,padding:'1px 6px',fontSize:'.72rem'}}>{openQCount} 待答</span>:null}
+      </button>;
+    })}</div>
+    {tab!=='collaboration'&&((data.questions||[]).filter((q:Row)=>q.kind==='question'&&!q.answer).length>0)&&(
+      <div className="wf-status-banner tone-warn" style={{margin:'0 0 10px'}} data-testid="task-open-questions-banner">
+        <div className="wf-status-banner-main">
+          <strong>💬 当前任务有 {(data.questions||[]).filter((q:Row)=>q.kind==='question'&&!q.answer).length} 条待回答问题</strong>
+          <div className="wf-status-banner-body">
+            {String(((data.questions||[]).find((q:Row)=>q.kind==='question'&&!q.answer)?.body)||'').slice(0,180)}
+          </div>
+        </div>
+        <div className="wf-status-banner-actions">
+          <button type="button" className="button small primary" onClick={()=>setTab('collaboration')} data-testid="task-jump-collaboration-btn">
+            前往「协作」页签查看并回答 →
+          </button>
+        </div>
+      </div>
+    )}
     <ErrorMessage error={error}/>
     <section className="reading-scroll task-detail-content" key={tab} tabIndex={0} role="tabpanel" aria-label="任务详情内容">
     {tab==='overview'&&<div className="two-panels">
@@ -402,8 +426,8 @@ export function TaskPage({me,id}:{me:Identity;id:string}){
     </Panel>}
     {tab==='collaboration'&&<div className="two-panels">
       <Panel title="留言与问题" aside={flags.write&&<div className="row-actions"><button className="button small" onClick={()=>show('comment')}>留言</button><button className="button small" onClick={()=>show('question')}>提出问题</button></div>}>
-        {data.questions.length?data.questions.map((q:Row)=><article className="summary" key={q.id}><small>{q.author_name} · {chineseDate(q.created_at)}</small>
-          <div className="tuning-md"><MarkdownDocument source={String(q.body || '')}/></div>{q.answer?<div className="tuning-md muted"><div className="wb-qa-role-tag"><b>答复：</b></div><MarkdownDocument source={String(q.answer)}/></div>:q.kind==='question'&&flags.write&&<button className="button small" onClick={()=>show('answer',q)}>回答</button>}</article>):<Empty title="暂无留言或问题"/>}
+        {data.questions.length?data.questions.map((q:Row)=><article className="summary" key={q.id} id={'q-'+q.id} data-testid={'task-question-'+q.id}><small>{q.author_name} · {chineseDate(q.created_at,true)}{q.kind==='question'&&!q.answer?' · 待回答':q.answer?' · 已答复':' · 留言'}</small>
+          <div className="tuning-md"><MarkdownDocument source={String(q.body || '')}/></div>{q.answer?<div className="tuning-md muted"><div className="wb-qa-role-tag"><b>答复：</b></div><MarkdownDocument source={String(q.answer)}/></div>:q.kind==='question'&&flags.write&&<button className="button small primary" onClick={()=>show('answer',q)}>回答</button>}</article>):<Empty title="暂无留言或问题"/>}
       </Panel>
       <Panel title="任务交接" aside={editable&&ownerRun&&binding&&!pendingHandoff&&<button className="button small" onClick={()=>show('handoff')}>发起交接</button>}>
         {data.handoffs.length?data.handoffs.map((r:Row)=><article className="summary" key={r.id}><span>{r.from_member} 到 {r.to_member}</span> <Badge value={r.state}/>

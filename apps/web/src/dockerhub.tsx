@@ -1,8 +1,8 @@
-import { Fragment, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import {
   Empty, ErrorMessage, Field, Icon, Loading, Panel,
-  api, bytes, chineseDate, useData, type Identity, type Row,
+  api, bytes, chineseDate, useData, useRoute, type Identity, type Row,
 } from './core';
 import { MarkdownDocument } from './markdown-document';
 
@@ -275,6 +275,46 @@ const FALLBACK_USAGE_NOTES_SPEC_TEMPLATE = [
   '```bash',
   '# verify.py / health check / 完整 AISBench 或压测脚本命令（与「实测性能」口径严格一致）',
   '```',
+  '',
+  '## 构建说明',
+  '### 1. 构建调优所使用的官方版本基线',
+  '',
+  '| 项目 | 版本 |',
+  '|---|---|',
+  '| 官方仓库 | [xLLM-AI/xllm](https://github.com/xLLM-AI/xllm) |',
+  '| 官方镜像 | `quay.io/xllm-ai/xllm:latest-a3-arm64` |',
+  '| 镜像构建日期 | 2026-12-05 |',
+  '| 官方镜像 Commit | [`2437a395`](https://github.com/xLLM-AI/xllm/commit/2437a395e2840fe7bed127babf34f5817d3fe5d6) |',
+  '| **实际调优源码** | [PR #3011](https://github.com/xLLM-AI/xllm/pull/3011) |',
+  '| **实际编译 Commit** | [`583d5e69`](https://github.com/xLLM-AI/xllm/commit/583d5e69182c2958107360246f6301bc94045c0d) |',
+  '| CANN | 9.3.0.P256 |',
+  '| Python | 3.12.13 |',
+  '| PyTorch | 2.10.0+cpu |',
+  '| torch_npu | 2.10.0.post7 |',
+  '| Triton Ascend | 3.2.2 |',
+  '',
+  '### 2. 在官方版本基础上的调优内容',
+  '',
+  '- DeepSeek-V4.1-Flash-1017 W8A8 适配。',
+  '- DSpark 四提案投机解码。',
+  '- ACL Graph 主模型及草稿模型图回放。',
+  '- Engram CPU Offload 及 512 行分块优化。',
+  '- MegaMoE 与 FlashComm1 通信优化。',
+  '- 动态 SWA 和长上下文显存优化。',
+  '- Prefill 分散调度及 Decode 执行机会优化。',
+  '',
+  '### 3. 版本关系',
+  '',
+  '```text',
+  '官方 xLLM A3 开发镜像（2437a395）',
+  '    └── 官方 PR #3011（583d5e69）',
+  '        └── TASK-18 自定义编译及调优补丁',
+  '            └── 当前私库 20261221-r02 + 外部复现包',
+  '```',
+  '',
+  '**版本管理建议以 `583d5e69` 作为后续源码升级和性能对比的基准。** 当前使用的是开发版本，未确认对应的正式 Release 版本号。',
+  '',
+  '[Foundry 完整构建与复现记录](https://github.com/wio1997/Inference-Foundry/blob/10f4d66389ba91b36cddb960366d8cb6956c4b1a/docs/task-18-xllm/REPRODUCTION.md)',
 ].join('\n');
 
 function buildDualSpecTemplateForAgent(descTpl: string, usageTpl: string): string {
@@ -283,7 +323,8 @@ function buildDualSpecTemplateForAgent(descTpl: string, usageTpl: string): strin
     '',
     '> **完整性强制要求（确保他人复制即可独立复现同等性能与精度）**：',
     '> 1. 所有影响性能与精度的参数（架构/卡型/宿主驱动/固件/CANN/框架 Commit、TP/EP/DP、上下文与批处理上限、Chunked Prefill、显存占比、Attention/MoE/投机解码配置、随机种子与确定性开关、全部生效环境变量、挂载路径、完整启动与压测复现命令）必须写全写实，禁止使用“略/同上/默认”省略。',
-    '> 2. 仅依据真实实测记录填写，未验证项或依赖外部复现包/预编译缓存/权重的条件必须在「注意事项」与「前置依赖」中明确声明，严禁编造数据。',
+    '> 2. 必须在「构建说明」中写清本调优镜像基于哪个官方基础镜像/官方仓库/Commit/PR 构建、在官方基线上叠加的调优内容与版本演进关系，便于后续源码升级和性能回溯对比。',
+    '> 3. 仅依据真实实测记录填写，未验证项或依赖外部复现包/预编译缓存/权重的条件必须在「注意事项」与「前置依赖」中明确声明，严禁编造数据。',
     '',
     '---',
     '',
@@ -622,6 +663,9 @@ type BannerNotice = {
 
 export function DockerHubBoard({ me, tabsSlot }: { me: Identity; tabsSlot?: ReactNode }) {
   const cache = useQueryClient();
+  const route = useRoute();
+  const openTargetRef = new URLSearchParams(route.split('?')[1] || '').get('open') || '';
+  const handledOpenRef = useRef('');
   const isAdmin = ['owner', 'admin'].includes(me.member.role);
   const canWrite = me.member.role !== 'viewer';
 
@@ -653,6 +697,21 @@ export function DockerHubBoard({ me, tabsSlot }: { me: Identity; tabsSlot?: Reac
   const primaryImages = useMemo(() => allImages.filter(img => !img.is_other), [allImages]);
   const otherImages = useMemo(() => allImages.filter(img => Boolean(img.is_other)), [allImages]);
   const otherRepoGroups = useMemo(() => groupDockerImagesByRepo(otherImages), [otherImages]);
+
+  // Support deep-linking from Overview Docker仓库 card (?hub=dockerhub&open=repo:tag)
+  useEffect(() => {
+    if (!openTargetRef) {
+      handledOpenRef.current = '';
+      return;
+    }
+    if (handledOpenRef.current === openTargetRef || allImages.length === 0) return;
+    const targetLower = openTargetRef.trim().toLowerCase();
+    const matched = allImages.find(img => `${img.repository}:${img.tag}`.toLowerCase() === targetLower);
+    if (matched) {
+      handledOpenRef.current = openTargetRef;
+      setViewing(matched);
+    }
+  }, [openTargetRef, allImages]);
 
   // Build 100% data-driven categorized filter options purely from actual primary images (zero hardcoded empty options)
   const hardwareOptions = useMemo(() => {
@@ -1534,6 +1593,7 @@ export function DockerHubBoard({ me, tabsSlot }: { me: Identity; tabsSlot?: Reac
           defaultTemplate={defaultTemplate}
           defaultUsageTemplate={defaultUsageTemplate}
           onClose={() => setSubmitOpen(false)}
+          onTagsMutated={() => void refreshBoard(false)}
           onSubmitted={async res => {
             const cmd = String(res.push_command || '');
             const copied = await copyTextReliable(cmd);
@@ -1578,6 +1638,7 @@ export function DockerHubBoard({ me, tabsSlot }: { me: Identity; tabsSlot?: Reac
           defaultTemplate={defaultTemplate}
           defaultUsageTemplate={defaultUsageTemplate}
           onClose={() => setEditing(null)}
+          onTagsMutated={() => void refreshBoard(false)}
           onSaved={async res => {
             const updated = res.image || res;
             const prevEditing = editing;
@@ -1827,6 +1888,14 @@ function DockerOtherImagesModal({
   );
 }
 
+type DetailTocItem = {
+  id: string;
+  text: string;
+  level: number;
+  depth: number;
+  kind: 'section' | 'heading';
+};
+
 function DockerDetailModal({
   img,
   registryHost,
@@ -1848,6 +1917,12 @@ function DockerDetailModal({
 }) {
   const [refCopied, setRefCopied] = useState(false);
   const [mdCopied, setMdCopied] = useState(false);
+  const [tocItems, setTocItems] = useState<DetailTocItem[]>([]);
+  const [activeTocId, setActiveTocId] = useState('');
+  const [tocOpen, setTocOpen] = useState(false);
+  const bodyScrollRef = useRef<HTMLDivElement | null>(null);
+  const tocAsideRef = useRef<HTMLElement | null>(null);
+  const manualTocLockUntilRef = useRef<number>(0);
   const isPending = img.status === 'pending';
   const descText = String(img.description || '').trim();
   const usageText = String(img.usage_notes || '').trim();
@@ -1861,6 +1936,139 @@ function DockerDetailModal({
     img.created_by_name ? `维护 ${img.created_by_name}` : null,
     img.updated_at ? `更新 ${chineseDate(img.updated_at, true)}` : null,
   ].filter(Boolean);
+
+  // Extract rendered Markdown headings & section anchors directly from DOM so TOC always matches actual rendered structure (immune to # inside code fences)
+  useLayoutEffect(() => {
+    const container = bodyScrollRef.current;
+    if (!container) {
+      setTocItems([]);
+      setActiveTocId('');
+      return;
+    }
+    const rawItems: { el: HTMLElement; text: string; level: number; kind: 'section' | 'heading' }[] = [];
+    const bothSections = Boolean(descText && usageText);
+
+    const descSec = container.querySelector<HTMLElement>('[data-testid="dockerhub-detail-desc"]');
+    if (descSec) {
+      const descHeadings = Array.from(descSec.querySelectorAll<HTMLElement>('.dh-detail-doc h1, .dh-detail-doc h2, .dh-detail-doc h3, .dh-detail-doc h4'));
+      if (bothSections && descHeadings.length === 0) {
+        rawItems.push({ el: descSec, text: '镜像描述', level: 1, kind: 'section' });
+      } else {
+        if (bothSections) {
+          rawItems.push({ el: descSec, text: '镜像描述', level: 1, kind: 'section' });
+        }
+        for (const h of descHeadings) {
+          const text = String(h.textContent || '').replace(/\s+/g, ' ').trim();
+          if (!text) continue;
+          const level = Number(h.tagName.slice(1)) || 2;
+          rawItems.push({ el: h, text, level, kind: 'heading' });
+        }
+      }
+    }
+
+    const usageSec = container.querySelector<HTMLElement>('[data-testid="dockerhub-detail-usage"]');
+    if (usageSec) {
+      const labelEl = usageSec.querySelector<HTMLElement>('.dh-detail-section-label') || usageSec;
+      rawItems.push({ el: labelEl, text: '启动命令 / 挂载与使用备注', level: 1, kind: 'section' });
+      const usageHeadings = Array.from(usageSec.querySelectorAll<HTMLElement>('.dh-detail-doc h1, .dh-detail-doc h2, .dh-detail-doc h3, .dh-detail-doc h4'));
+      for (const h of usageHeadings) {
+        const text = String(h.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!text) continue;
+        const level = Number(h.tagName.slice(1)) || 2;
+        rawItems.push({ el: h, text, level, kind: 'heading' });
+      }
+    }
+
+    // Only show TOC if there is at least 1 real heading (or both major sections exist)
+    const hasHeading = rawItems.some(x => x.kind === 'heading');
+    if (!hasHeading && !bothSections) {
+      setTocItems([]);
+      setActiveTocId('');
+      return;
+    }
+
+    const headingLevels = rawItems.filter(x => x.kind === 'heading').map(x => x.level);
+    const minHeadingLevel = headingLevels.length ? Math.min(...headingLevels) : 2;
+    const hasSectionHeaders = rawItems.some(x => x.kind === 'section');
+
+    const built: DetailTocItem[] = rawItems.map((item, idx) => {
+      const id = `dh-toc-anchor-${idx}`;
+      item.el.setAttribute('data-dh-toc-id', id);
+      const depth = item.kind === 'section'
+        ? 0
+        : Math.min(3, Math.max(0, item.level - minHeadingLevel) + (hasSectionHeaders ? 1 : 0));
+      return { id, text: item.text, level: item.level, depth, kind: item.kind };
+    });
+
+    setTocItems(built);
+    setActiveTocId(built[0]?.id || '');
+    setTocOpen(false);
+    container.scrollTop = 0;
+  }, [descText, usageText, img.repository, img.tag]);
+
+  // Scroll-spy: highlight the heading currently in view as the user scrolls the document
+  useEffect(() => {
+    const container = bodyScrollRef.current;
+    if (!container || tocItems.length === 0) return;
+    let rafId = 0;
+    const updateActive = () => {
+      rafId = 0;
+      if (Date.now() < manualTocLockUntilRef.current) return;
+      const nearBottom = container.scrollTop + container.clientHeight >= container.scrollHeight - 6;
+      if (nearBottom) {
+        const lastId = tocItems[tocItems.length - 1].id;
+        setActiveTocId(prev => (prev === lastId ? prev : lastId));
+        return;
+      }
+      const cRect = container.getBoundingClientRect();
+      const threshold = cRect.top + 88;
+      let currentId = tocItems[0].id;
+      for (const item of tocItems) {
+        const el = container.querySelector<HTMLElement>(`[data-dh-toc-id="${item.id}"]`);
+        if (!el) continue;
+        const top = el.getBoundingClientRect().top;
+        if (top <= threshold) {
+          currentId = item.id;
+        } else {
+          break;
+        }
+      }
+      setActiveTocId(prev => (prev === currentId ? prev : currentId));
+    };
+    const onScroll = () => {
+      if (!rafId) rafId = window.requestAnimationFrame(updateActive);
+    };
+    container.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      container.removeEventListener('scroll', onScroll);
+      if (rafId) window.cancelAnimationFrame(rafId);
+    };
+  }, [tocItems]);
+
+  // Keep active TOC entry visible inside the sidebar if the TOC itself scrolls
+  useEffect(() => {
+    if (!tocOpen || !activeTocId || !tocAsideRef.current) return;
+    const activeBtn = tocAsideRef.current.querySelector<HTMLElement>(`[data-toc-target="${activeTocId}"]`);
+    if (activeBtn && typeof activeBtn.scrollIntoView === 'function') {
+      activeBtn.scrollIntoView({ block: 'nearest' });
+    }
+  }, [activeTocId, tocOpen]);
+
+  function scrollToTocItem(id: string) {
+    const container = bodyScrollRef.current;
+    if (!container) return;
+    const target = container.querySelector<HTMLElement>(`[data-dh-toc-id="${id}"]`);
+    if (!target) return;
+    const cRect = container.getBoundingClientRect();
+    const tRect = target.getBoundingClientRect();
+    const targetTop = container.scrollTop + (tRect.top - cRect.top) - 14;
+    manualTocLockUntilRef.current = Date.now() + 800;
+    setActiveTocId(id);
+    if (typeof window !== 'undefined' && window.innerWidth <= 860) {
+      setTocOpen(false);
+    }
+    container.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
+  }
 
   useEffect(() => {
     if (escapeDisabled) return;
@@ -1887,10 +2095,13 @@ function DockerDetailModal({
     }
   }
 
+  const hasToc = tocItems.length > 0;
+  const isTocVisible = hasToc && tocOpen;
+
   return (
     <div className="am-modal-backdrop dh-detail-backdrop">
       <div
-        className="am-compact-modal dh-detail-modal"
+        className={`am-compact-modal dh-detail-modal${isTocVisible ? ' is-toc-open' : ''}`}
         role="dialog"
         aria-modal="true"
         aria-label={`镜像详情 ${img.repository}:${img.tag}`}
@@ -1967,44 +2178,113 @@ function DockerDetailModal({
           </div>
         )}
 
-        <div className="am-modal-body dh-detail-body" data-testid="dockerhub-detail-body">
-          <div className="dh-detail-body-bar">
-            <button
-              type="button"
-              className={`dh-detail-copy-md-btn${mdCopied ? ' is-copied' : ''}`}
-              data-testid="dockerhub-detail-copy-md-btn"
-              onClick={() => void handleCopyMarkdown()}
-              title="一键复制完整镜像说明为 Markdown 源码（含镜像名、地址、模型、框架依赖、标签、正文描述及使用备注）"
-            >
-              {mdCopied ? '✓ 已复制 Markdown' : '📋 复制'}
-            </button>
+        <div className="dh-detail-action-bar" data-testid="dockerhub-detail-action-bar">
+          <div className="dh-detail-action-left">
+            {hasToc && (
+              <button
+                type="button"
+                className={`dh-detail-toc-toggle-btn${tocOpen ? ' is-open' : ''}`}
+                data-testid="dh-detail-toc-toggle-btn"
+                aria-expanded={tocOpen}
+                onClick={() => setTocOpen(v => !v)}
+                title={tocOpen ? '收起左侧目录导航，扩大阅读区域' : '展开 Markdown 目录导航，点击章节快速跳转'}
+              >
+                {tocOpen ? '✕ 收起目录' : `📑 目录导航 (${tocItems.length})`}
+              </button>
+            )}
           </div>
+          <button
+            type="button"
+            className={`dh-detail-copy-md-btn${mdCopied ? ' is-copied' : ''}`}
+            data-testid="dockerhub-detail-copy-md-btn"
+            onClick={() => void handleCopyMarkdown()}
+            title="一键复制完整镜像说明为 Markdown 源码（含镜像名、地址、模型、框架依赖、标签、正文描述及使用备注）"
+          >
+            {mdCopied ? '✓ 已复制 Markdown' : '📋 复制'}
+          </button>
+        </div>
 
-          {descText ? (
-            <section className="dh-detail-section" data-testid="dockerhub-detail-desc">
-              <div className="dh-detail-doc tuning-md">
-                <MarkdownDocument source={descText} />
-              </div>
-            </section>
-          ) : null}
-
-          {usageText ? (
-            <section
-              className={`dh-detail-section dh-detail-usage${descText ? ' has-sep' : ''}`}
-              data-testid="dockerhub-detail-usage"
-            >
-              <div className="dh-detail-section-label">启动命令 / 挂载与使用备注</div>
-              <div className="dh-detail-doc tuning-md">
-                <MarkdownDocument source={usageText} />
-              </div>
-            </section>
-          ) : null}
-
-          {!descText && !usageText && (
-            <div className="tuning-summary-box muted">
-              暂无镜像描述与使用备注，点击下方「编辑」即可补充不限字数的 Markdown 说明文档。
-            </div>
+        <div className={`dh-detail-workspace${isTocVisible ? ' is-toc-open' : ''}`}>
+          {isTocVisible && (
+            <>
+              <button
+                type="button"
+                className="dh-detail-toc-scrim"
+                aria-label="收起目录导航"
+                data-testid="dh-detail-toc-scrim"
+                onClick={() => setTocOpen(false)}
+              />
+              <aside
+                ref={tocAsideRef}
+                className="dh-detail-toc"
+                aria-label="文档目录导航"
+                data-testid="dockerhub-detail-toc"
+              >
+                <div className="dh-detail-toc-head">
+                  <div className="dh-detail-toc-head-left">
+                    <span className="dh-detail-toc-title">目录导航</span>
+                    <span className="dh-detail-toc-count">{tocItems.length}</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="dh-detail-toc-close"
+                    aria-label="收起目录"
+                    data-testid="dh-detail-toc-close-btn"
+                    onClick={() => setTocOpen(false)}
+                  >
+                    ✕
+                  </button>
+                </div>
+                <nav className="dh-detail-toc-list">
+                  {tocItems.map((item, idx) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      data-toc-target={item.id}
+                      data-testid={`dh-toc-item-${idx}`}
+                      className={`dh-detail-toc-item is-depth-${item.depth}${item.kind === 'section' ? ' is-section' : ''}${activeTocId === item.id ? ' is-active' : ''}`}
+                      title={item.text}
+                      onClick={() => scrollToTocItem(item.id)}
+                    >
+                      <span className="dh-detail-toc-text">{item.text}</span>
+                    </button>
+                  ))}
+                </nav>
+              </aside>
+            </>
           )}
+
+          <div
+            ref={bodyScrollRef}
+            className="am-modal-body dh-detail-body"
+            data-testid="dockerhub-detail-body"
+          >
+            {descText ? (
+              <section className="dh-detail-section" data-testid="dockerhub-detail-desc">
+                <div className="dh-detail-doc tuning-md">
+                  <MarkdownDocument source={descText} />
+                </div>
+              </section>
+            ) : null}
+
+            {usageText ? (
+              <section
+                className={`dh-detail-section dh-detail-usage${descText ? ' has-sep' : ''}`}
+                data-testid="dockerhub-detail-usage"
+              >
+                <div className="dh-detail-section-label">启动命令 / 挂载与使用备注</div>
+                <div className="dh-detail-doc tuning-md">
+                  <MarkdownDocument source={usageText} />
+                </div>
+              </section>
+            ) : null}
+
+            {!descText && !usageText && (
+              <div className="tuning-summary-box muted">
+                暂无镜像描述与使用备注，点击下方「编辑」即可补充不限字数的 Markdown 说明文档。
+              </div>
+            )}
+          </div>
         </div>
 
         <div className="am-modal-foot dh-detail-foot">
@@ -2048,6 +2328,7 @@ function DockerImageModal({
   defaultTemplate,
   defaultUsageTemplate,
   onClose,
+  onTagsMutated,
   onSubmitted,
   onSaved,
 }: {
@@ -2058,6 +2339,7 @@ function DockerImageModal({
   defaultTemplate: string;
   defaultUsageTemplate: string;
   onClose: () => void;
+  onTagsMutated?: () => void;
   onSubmitted?: (res: Row) => Promise<void>;
   onSaved?: (img: Row) => Promise<void>;
 }) {
@@ -2078,6 +2360,12 @@ function DockerImageModal({
   const [newTagText, setNewTagText] = useState('');
   const [newTagColor, setNewTagColor] = useState<DockerLabelColor>('purple');
   const [newTagCategory, setNewTagCategory] = useState<DockerLabelCategory>('custom');
+  const [editingTag, setEditingTag] = useState<null | { scope: 'local' | 'global'; origText: string }>(null);
+  const [syncGlobalOnLocalEdit, setSyncGlobalOnLocalEdit] = useState(false);
+  const [managePresets, setManagePresets] = useState(false);
+  const [tagOpBusy, setTagOpBusy] = useState(false);
+  const [tagOpFeedback, setTagOpFeedback] = useState('');
+  const tagTextInputRef = useRef<HTMLInputElement | null>(null);
   const [isOther, setIsOther] = useState<boolean>(() => Boolean(initial?.is_other));
   const [isOtherTouched, setIsOtherTouched] = useState<boolean>(isEdit);
   const [description, setDescription] = useState(String(initial?.description || '').trim());
@@ -2131,22 +2419,128 @@ function DockerImageModal({
     return out;
   }, [existingImages]);
 
+  const tagUsageCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const img of existingImages) {
+      const seen = new Set<string>();
+      for (const lbl of normalizeLabels(img.tags)) {
+        const k = lbl.text.toLowerCase();
+        if (seen.has(k)) continue;
+        seen.add(k);
+        map.set(k, (map.get(k) || 0) + 1);
+      }
+    }
+    return map;
+  }, [existingImages]);
+
   const quickPresetLabels = useMemo(() => {
-    const out: DockerLabel[] = [];
+    const out: (DockerLabel & { usageCount: number; isBuiltin: boolean })[] = [];
     const seen = new Set<string>();
+    const builtinKeys = new Set(PRESET_COLOR_LABELS.map(p => p.text.toLowerCase()));
     const add = (lbl: DockerLabel) => {
       const k = lbl.text.toLowerCase();
       if (seen.has(k)) return;
       seen.add(k);
-      out.push(lbl);
+      out.push({
+        ...lbl,
+        usageCount: tagUsageCounts.get(k) || 0,
+        isBuiltin: builtinKeys.has(k),
+      });
     };
     // Prioritize labels already used across team images, then append compact starter presets
     for (const img of existingImages) {
       for (const lbl of normalizeLabels(img.tags)) add(lbl);
     }
     for (const p of PRESET_COLOR_LABELS) add(p);
-    return out.slice(0, 18);
-  }, [existingImages]);
+    return out.slice(0, 24);
+  }, [existingImages, tagUsageCounts]);
+
+  function startEditTag(lbl: DockerLabel, scope: 'local' | 'global') {
+    setEditingTag({ scope, origText: lbl.text });
+    setNewTagText(lbl.text);
+    setNewTagColor(lbl.color);
+    setNewTagCategory(lbl.category);
+    const globalCnt = tagUsageCounts.get(lbl.text.toLowerCase()) || 0;
+    setSyncGlobalOnLocalEdit(scope === 'global' || globalCnt > 0);
+    setTagOpFeedback('');
+    setErr(null);
+    window.setTimeout(() => {
+      tagTextInputRef.current?.focus();
+      tagTextInputRef.current?.select();
+    }, 0);
+  }
+
+  function cancelEditTag() {
+    setEditingTag(null);
+    setSyncGlobalOnLocalEdit(false);
+    setNewTagText('');
+  }
+
+  async function commitTagAction() {
+    const clean = newTagText.trim().slice(0, 48);
+    if (!clean) return;
+    if (!editingTag) {
+      addCustomTag(clean, newTagColor, newTagCategory);
+      return;
+    }
+    const origLower = editingTag.origText.toLowerCase();
+    const shouldSyncGlobal = editingTag.scope === 'global' || syncGlobalOnLocalEdit;
+    const globalCnt = tagUsageCounts.get(origLower) || 0;
+
+    if (shouldSyncGlobal && globalCnt > 0) {
+      setTagOpBusy(true);
+      setErr(null);
+      try {
+        const res = await api<Row>('/dockerhub/tags/rename', 'POST', {
+          old_text: editingTag.origText,
+          new_text: clean,
+          color: newTagColor,
+          category: newTagCategory,
+        });
+        setTags(prev => normalizeLabels(prev.map(t => (
+          t.text.toLowerCase() === origLower
+            ? { text: clean, color: newTagColor, category: newTagCategory }
+            : t
+        ))));
+        setTagOpFeedback(`已全局修改标签「${editingTag.origText}」→「${clean}」（同步更新 ${Number(res.updated_count || 0)} 个镜像，常用快选已刷新）`);
+        cancelEditTag();
+        onTagsMutated?.();
+      } catch (e2) {
+        setErr(e2);
+      } finally {
+        setTagOpBusy(false);
+      }
+      return;
+    }
+
+    // Local-only edit for current image
+    setTags(prev => normalizeLabels(prev.map(t => (
+      t.text.toLowerCase() === origLower
+        ? { text: clean, color: newTagColor, category: newTagCategory }
+        : t
+    ))));
+    setTagOpFeedback(`已更新本镜像标签「${editingTag.origText}」→「${clean}」（点击底部保存生效）`);
+    cancelEditTag();
+  }
+
+  async function handleGlobalDeleteTag(tagText: string) {
+    setTagOpBusy(true);
+    setErr(null);
+    try {
+      const res = await api<Row>('/dockerhub/tags/delete', 'POST', { text: tagText });
+      const targetLower = tagText.toLowerCase();
+      setTags(prev => prev.filter(t => t.text.toLowerCase() !== targetLower));
+      if (editingTag && editingTag.origText.toLowerCase() === targetLower) {
+        cancelEditTag();
+      }
+      setTagOpFeedback(`已从全库 ${Number(res.updated_count || 0)} 个镜像与常用快选中移除标签「${tagText}」`);
+      onTagsMutated?.();
+    } catch (e2) {
+      setErr(e2);
+    } finally {
+      setTagOpBusy(false);
+    }
+  }
 
   function addCustomTag(textRaw = newTagText, color: DockerLabelColor = newTagColor, category: DockerLabelCategory = newTagCategory) {
     const clean = textRaw.trim().slice(0, 48);
@@ -2163,6 +2557,9 @@ function DockerImageModal({
 
   function removeCustomTag(text: string) {
     setTags(prev => prev.filter(t => t.text.toLowerCase() !== text.toLowerCase()));
+    if (editingTag && editingTag.origText.toLowerCase() === text.toLowerCase()) {
+      cancelEditTag();
+    }
   }
 
   function togglePresetTag(preset: DockerLabel) {
@@ -2321,11 +2718,16 @@ function DockerImageModal({
         setInheritMenu(null);
         return;
       }
-      if (!busy) onClose();
+      if (editingTag) {
+        e.stopPropagation();
+        cancelEditTag();
+        return;
+      }
+      if (!busy && !tagOpBusy) onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [busy, onClose, inheritMenu]);
+  }, [busy, tagOpBusy, onClose, inheritMenu, editingTag]);
 
   useEffect(() => {
     if (!inheritMenu) return;
@@ -2345,7 +2747,7 @@ function DockerImageModal({
     setErr(null);
     try {
       // Auto-commit any pending text typed into the label input so it is never silently dropped on submit
-      const pendingTagText = newTagText.trim().slice(0, 48);
+      const pendingTagText = !editingTag ? newTagText.trim().slice(0, 48) : '';
       const finalTags = pendingTagText
         ? normalizeLabels([...tags, { text: pendingTagText, color: newTagColor, category: newTagCategory }])
         : tags;
@@ -2669,34 +3071,74 @@ function DockerImageModal({
             {/* Custom Color Label Builder */}
             <div className="dh-label-editor" data-testid="dh-label-editor">
               <div className="dh-label-editor-head">
-                <span className="dh-label-editor-title">自定义彩色标签（支持选色 + 自定义文字，用于展示与分类筛选）</span>
+                <span className="dh-label-editor-title">自定义彩色标签（点击已选标签可直接修改文字/颜色/分类，支持全局修正错别字标签）</span>
                 <span className="muted" style={{ fontSize: 11.5 }}>{tags.length} / 24</span>
               </div>
 
               {tags.length > 0 && (
                 <div className="dh-label-selected" data-testid="dh-label-selected-list">
-                  {tags.map(lbl => (
-                    <span
-                      key={lbl.text}
-                      className={`dh-color-tag is-${lbl.color} is-removable`}
-                      data-testid={`dh-editor-tag-${lbl.text}`}
-                    >
-                      <span>{lbl.text}</span>
-                      <button
-                        type="button"
-                        className="dh-color-tag-x"
-                        disabled={busy}
-                        aria-label={`移除标签 ${lbl.text}`}
-                        onClick={() => removeCustomTag(lbl.text)}
+                  {tags.map(lbl => {
+                    const isBeingEdited = Boolean(editingTag && editingTag.origText.toLowerCase() === lbl.text.toLowerCase());
+                    return (
+                      <span
+                        key={lbl.text}
+                        className={`dh-color-tag is-${lbl.color} is-removable${isBeingEdited ? ' is-editing' : ''}`}
+                        data-testid={`dh-editor-tag-${lbl.text}`}
                       >
-                        ×
-                      </button>
-                    </span>
-                  ))}
+                        <button
+                          type="button"
+                          className="dh-color-tag-edit-btn"
+                          disabled={busy || tagOpBusy}
+                          data-testid={`dh-editor-tag-edit-${lbl.text}`}
+                          title={`点击修改标签「${lbl.text}」的文字、颜色或分类`}
+                          onClick={() => startEditTag(lbl, 'local')}
+                        >
+                          <span>{lbl.text}</span>
+                          <span className="dh-color-tag-pencil" aria-hidden="true">✎</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="dh-color-tag-x"
+                          disabled={busy || tagOpBusy}
+                          aria-label={`移除标签 ${lbl.text}`}
+                          onClick={() => removeCustomTag(lbl.text)}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    );
+                  })}
                 </div>
               )}
 
-              <div className="dh-label-composer">
+              {editingTag && (
+                <div className="dh-label-edit-banner" data-testid="dh-label-edit-banner">
+                  <div className="dh-label-edit-banner-main">
+                    <span>
+                      ✎ 正在{editingTag.scope === 'global' ? '全局编辑常用标签' : '编辑标签'} <b>「{editingTag.origText}」</b>
+                    </span>
+                    {editingTag.scope === 'local' && (tagUsageCounts.get(editingTag.origText.toLowerCase()) || 0) > 0 && (
+                      <label className="dh-label-sync-check">
+                        <input
+                          type="checkbox"
+                          checked={syncGlobalOnLocalEdit}
+                          disabled={busy || tagOpBusy}
+                          data-testid="dh-label-sync-global-checkbox"
+                          onChange={e => setSyncGlobalOnLocalEdit(e.target.checked)}
+                        />
+                        <span>同步修改全库使用此标签的 {tagUsageCounts.get(editingTag.origText.toLowerCase())} 个镜像（同时更新常用快选）</span>
+                      </label>
+                    )}
+                    {editingTag.scope === 'global' && (
+                      <span className="muted" style={{ fontSize: 11.5 }}>
+                        保存后将同步更新全库 {tagUsageCounts.get(editingTag.origText.toLowerCase()) || 0} 个使用此标签的镜像与常用快选
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              <div className={`dh-label-composer${editingTag ? ' is-editing' : ''}`}>
                 <div className="dh-color-swatches" role="radiogroup" aria-label="标签颜色">
                   {LABEL_COLOR_PALETTE.map(sw => (
                     <button
@@ -2709,7 +3151,7 @@ function DockerImageModal({
                       aria-checked={newTagColor === sw.key}
                       role="radio"
                       data-testid={`dh-color-swatch-${sw.key}`}
-                      disabled={busy}
+                      disabled={busy || tagOpBusy}
                       onClick={() => setNewTagColor(sw.key)}
                     />
                   ))}
@@ -2718,7 +3160,7 @@ function DockerImageModal({
                   aria-label="标签分类"
                   className="dh-label-cat-select"
                   data-testid="dh-label-category"
-                  disabled={busy}
+                  disabled={busy || tagOpBusy}
                   value={newTagCategory}
                   onChange={e => setNewTagCategory(e.target.value as DockerLabelCategory)}
                 >
@@ -2727,49 +3169,123 @@ function DockerImageModal({
                   ))}
                 </select>
                 <input
+                  ref={tagTextInputRef}
                   type="text"
                   className="dh-label-text-input"
                   data-testid="dh-label-text-input"
-                  disabled={busy}
+                  disabled={busy || tagOpBusy}
                   value={newTagText}
                   maxLength={48}
-                  placeholder="输入自定义标签文字，如 PD分离、MetaX C600U、FP8、生产推荐…"
+                  placeholder={editingTag ? `修改「${editingTag.origText}」为新的标签文字…` : '输入自定义标签文字，如 PD分离、MetaX C600U、FP8、生产推荐…'}
                   onChange={e => setNewTagText(e.target.value)}
                   onKeyDown={e => {
                     if (e.key === 'Enter') {
                       e.preventDefault();
-                      addCustomTag();
+                      void commitTagAction();
                     }
                   }}
                 />
                 <button
                   type="button"
-                  className="button small"
+                  className={`button small${editingTag ? ' primary' : ''}`}
                   data-testid="dh-label-add-btn"
-                  disabled={busy || !newTagText.trim()}
-                  onClick={() => addCustomTag()}
+                  disabled={busy || tagOpBusy || !newTagText.trim()}
+                  onClick={() => void commitTagAction()}
                 >
-                  + 添加标签
+                  {tagOpBusy ? '保存中…' : editingTag ? (editingTag.scope === 'global' || (syncGlobalOnLocalEdit && (tagUsageCounts.get(editingTag.origText.toLowerCase()) || 0) > 0) ? '保存全局修改' : '保存修改') : '+ 添加标签'}
                 </button>
+                {editingTag && (
+                  <button
+                    type="button"
+                    className="button small"
+                    data-testid="dh-label-cancel-edit-btn"
+                    disabled={busy || tagOpBusy}
+                    onClick={cancelEditTag}
+                  >
+                    取消
+                  </button>
+                )}
               </div>
 
+              {tagOpFeedback && (
+                <div className="dh-label-feedback" role="status" data-testid="dh-label-feedback">
+                  ✅ {tagOpFeedback}
+                </div>
+              )}
+
               <div className="dh-label-presets">
-                <span className="dh-label-presets-k">常用快选：</span>
-                {quickPresetLabels.map(p => {
-                  const active = tags.some(t => t.text.toLowerCase() === p.text.toLowerCase());
-                  return (
-                    <button
-                      key={p.text}
-                      type="button"
-                      className={`dh-color-tag is-${p.color} is-preset${active ? ' is-selected' : ''}`}
-                      data-testid={`dh-preset-tag-${p.text}`}
-                      disabled={busy}
-                      onClick={() => togglePresetTag(p)}
-                    >
-                      {active ? `✓ ${p.text}` : `+ ${p.text}`}
-                    </button>
-                  );
-                })}
+                <div className="dh-label-presets-head">
+                  <span className="dh-label-presets-k">常用快选：</span>
+                  <button
+                    type="button"
+                    className={`dh-manage-presets-btn${managePresets ? ' is-active' : ''}`}
+                    data-testid="dh-manage-presets-btn"
+                    disabled={busy || tagOpBusy}
+                    onClick={() => setManagePresets(v => !v)}
+                    title="对团队已有常用标签执行全局改名（修正错别字）或彻底删除"
+                  >
+                    {managePresets ? '✓ 完成管理' : '✎ 管理常用标签'}
+                  </button>
+                </div>
+                <div className="dh-label-presets-list">
+                  {quickPresetLabels.map(p => {
+                    const active = tags.some(t => t.text.toLowerCase() === p.text.toLowerCase());
+                    if (managePresets) {
+                      const canManageGlobal = p.usageCount > 0;
+                      const isEditingThis = Boolean(editingTag && editingTag.origText.toLowerCase() === p.text.toLowerCase());
+                      return (
+                        <span
+                          key={p.text}
+                          className={`dh-color-tag is-${p.color} is-preset is-managing${isEditingThis ? ' is-editing' : ''}`}
+                          data-testid={`dh-preset-manage-${p.text}`}
+                        >
+                          <span>{p.text}</span>
+                          {canManageGlobal ? (
+                            <>
+                              <small className="dh-preset-usage-cnt">{p.usageCount}</small>
+                              <button
+                                type="button"
+                                className="dh-color-tag-x"
+                                data-testid={`dh-preset-edit-${p.text}`}
+                                disabled={busy || tagOpBusy}
+                                title={`全局修改标签「${p.text}」（同步更新 ${p.usageCount} 个镜像）`}
+                                aria-label={`编辑常用标签 ${p.text}`}
+                                onClick={() => startEditTag(p, 'global')}
+                              >
+                                ✎
+                              </button>
+                              <button
+                                type="button"
+                                className="dh-color-tag-x"
+                                data-testid={`dh-preset-del-${p.text}`}
+                                disabled={busy || tagOpBusy}
+                                title={`从全库 ${p.usageCount} 个镜像和常用快选中彻底删除「${p.text}」`}
+                                aria-label={`删除常用标签 ${p.text}`}
+                                onClick={() => void handleGlobalDeleteTag(p.text)}
+                              >
+                                ×
+                              </button>
+                            </>
+                          ) : (
+                            <small className="dh-preset-builtin-mark">内置</small>
+                          )}
+                        </span>
+                      );
+                    }
+                    return (
+                      <button
+                        key={p.text}
+                        type="button"
+                        className={`dh-color-tag is-${p.color} is-preset${active ? ' is-selected' : ''}`}
+                        data-testid={`dh-preset-tag-${p.text}`}
+                        disabled={busy || tagOpBusy}
+                        onClick={() => togglePresetTag(p)}
+                      >
+                        {active ? `✓ ${p.text}` : `+ ${p.text}`}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </div>
 
@@ -2825,7 +3341,7 @@ function DockerImageModal({
                 id="dh-usage-textarea"
                 name="usage_notes"
                 className="dh-spec-textarea"
-                rows={9}
+                rows={12}
                 disabled={busy}
                 value={usageNotes}
                 onChange={e => setUsageNotes(e.target.value)}

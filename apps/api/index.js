@@ -693,6 +693,21 @@ app.delete('/api/v1/dockerhub/images/:id',async r=>{
   const actor=await browser(r);
   return dockerhub.deletePendingDockerHubImage(actor,pathId(r));
 });
+app.post('/api/v1/dockerhub/tags/rename',async r=>{
+  const actor=await browser(r);
+  const body=shape({
+    old_text:z.string().trim().min(1).max(48),
+    new_text:z.string().trim().min(1).max(48),
+    color:dockerhubLabelColor.optional(),
+    category:dockerhubLabelCategory.optional(),
+  }).parse(r.body);
+  return dockerhub.renameDockerHubTagGlobally(actor,body);
+});
+app.post('/api/v1/dockerhub/tags/delete',async r=>{
+  const actor=await browser(r);
+  const body=shape({text:z.string().trim().min(1).max(48)}).parse(r.body);
+  return dockerhub.deleteDockerHubTagGlobally(actor,body);
+});
 app.post('/api/v1/dockerhub/commands/pull',async r=>{
   const actor=await browser(r);
   const body=shape({repository:text(160),tag:text(128)}).parse(r.body);
@@ -947,8 +962,11 @@ app.get('/api/v1/notifications',async r=>{
   const actor=await browser(r);
   // 任务类通知只列出本人仍可见的任务；仓库评论通知没有关联任务，单独列出，否则不会出现在通知页和铃铛里。
   const notices=await many(`SELECT n.id,n.kind,n.task_id,n.read_at,n.created_at,n.payload,t.title,t.number,
+    q.id AS question_id, LEFT(q.body, 320) AS question_body, LEFT(q.answer, 200) AS question_answer,
     COALESCE(j.state,'preview') AS mail_state FROM notifications n JOIN tasks t ON t.id=n.task_id
-    JOIN (${projectRoles}) a ON a.project_id=t.project_id LEFT JOIN jobs j ON j.dedupe='email:'||n.id
+    JOIN (${projectRoles}) a ON a.project_id=t.project_id
+    LEFT JOIN questions q ON (n.dedupe='question:'||q.id::text OR n.dedupe='answer:'||q.id::text)
+    LEFT JOIN jobs j ON j.dedupe='email:'||n.id
     WHERE n.member_id=$1 AND ${visibleTask} ORDER BY n.created_at DESC LIMIT 100`,[actor.id]);
   const comments=await many(`SELECT n.id,n.kind,n.task_id,n.read_at,n.created_at,n.payload,
     COALESCE(j.state,'preview') AS mail_state FROM notifications n LEFT JOIN jobs j ON j.dedupe='email:'||n.id
@@ -1013,6 +1031,7 @@ app.get('/api/v1/tuning/codexweb/catalog',async r=>cwAdapter.fetchCodexWebCatalo
   {
     workflowId:typeof r.query?.workflow_id==='string'?r.query.workflow_id:'',
     branchKey:typeof r.query?.branch_key==='string'?r.query.branch_key:'',
+    overseerId:typeof r.query?.overseer_id==='string'?r.query.overseer_id:'',
     modelsOnly:r.query?.models_only==='1'||r.query?.models_only==='true',
   },
 ));

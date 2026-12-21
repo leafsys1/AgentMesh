@@ -14,6 +14,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { many, one, transaction } from '../database/index.js';
+import { notify } from './journal.js';
 import {
   mergeCookieHeader,
   openCodexWebSession,
@@ -21,8 +22,12 @@ import {
   resolveCodexWebTarget,
 } from './codexweb-adapter.js';
 import {
+  computeWorkflowProgressCountTx,
   dispatchBranchFromMcp,
   ensureTuningSchema,
+  inspectExternalJobState,
+  reconcileSupersededRunningBranchesTx,
+  runDualAuditTickForWorkflow,
   runnerAckDispatch,
   runnerAuthorizeDispatch,
   syncBranchComputeEnv,
@@ -213,6 +218,14 @@ function buildEffectivePrompt(p, basePrompt) {
   const extra = p?.extra || {};
   const warnIds = [];
   const prefixParts = [];
+  let deliveredRulesVersion = null;
+  if (!extra.oversight_mode && extra.pending_rules_update && typeof extra.pending_rules_update === 'object' && Number(extra.pending_rules_update.version || 0) > 0) {
+    deliveredRulesVersion = Number(extra.pending_rules_update.version);
+    const rulesBody = String(extra.pending_rules_update.rules || '').trim();
+    if (rulesBody) {
+      prefixParts.push(`【主控规则热更新同步 (r${deliveredRulesVersion}) — 随本轮安全边界自动下发】\n${rulesBody}`);
+    }
+  }
   if (!extra.oversight_mode && Array.isArray(extra.open_warnings) && extra.open_warnings.length) {
     const lines = [];
     for (const w of extra.open_warnings.slice(0, 6)) {
@@ -234,7 +247,7 @@ function buildEffectivePrompt(p, basePrompt) {
     }
   }
   const prompt = prefixParts.length ? `${prefixParts.join('\n\n')}\n\n${basePrompt}` : basePrompt;
-  return { prompt, deliveredWarningIds: warnIds };
+  return { prompt, deliveredWarningIds: warnIds, deliveredRulesVersion };
 }
 
 async function createDshProxyCaller(client) {
@@ -471,6 +484,7 @@ async function executeDshDispatch(actor, dispatch, payload, target, client, sign
     tokens_delta: tokensDelta,
     usage_unconfirmed: !comparable,
     delivered_warning_ids: built.deliveredWarningIds,
+    ...(built.deliveredRulesVersion ? { delivered_rules_version: built.deliveredRulesVersion } : {}),
     ...(extractedVerdict ? { oversight_verdict: extractedVerdict } : {}),
     ...(extractedRect ? { rectification_report: extractedRect } : {}),
     summary: rawText.slice(0, 1200) || (cancelConfirmed ? '⏹ 已响应控面强停并确认 DSH 中止' : '(DSH 已完成执行)'),
@@ -479,9 +493,10 @@ async function executeDshDispatch(actor, dispatch, payload, target, client, sign
   };
 }
 
-const AM_CODEX_QUEUE_MARKER_RE = /(?:^|\n)(?:\[AM·(?:TASK-|监管)|【(?:独立监管非阻断纠偏提醒|子任务整改\/三方同步简报|A2A 独立监管|主控裁决|交付收尾)|\[已合并去重)/;
+const AM_CODEX_QUEUE_MARKER_RE = /(?:^|\n)(?:\[AM·(?:TASK-|监管)|\[AM-(?:WAIT|DISPATCH):|【(?:独立监管非阻断纠偏提醒|子任务整改\/三方同步简报|A2A 独立监管|主控裁决|交付收尾|主控规则热更新同步)|\[已合并去重)/;
+const AM_CODEX_WAIT_ID_RE = /(?:\[AM-WAIT:|wait_id=")([0-9a-f-]{8,64})/i;
 
-async function pruneStaleAgentMeshCodexQueue(client, sid) {
+async function pruneStaleAgentMeshCodexQueue(client, sid, { preserveDistinctWaits = false, currentWaitId = '', skipIds = new Set() } = {}) {
   const qRes = await client.req(`/api/sessions/${encodeURIComponent(sid)}/queue`, {
     method: 'GET',
     timeoutMs: 6000,
@@ -491,7 +506,13 @@ async function pruneStaleAgentMeshCodexQueue(client, sid) {
   for (const it of items) {
     const itemId = String(it?.id || '').trim();
     const txt = String(it?.text || '');
-    if (!itemId || !AM_CODEX_QUEUE_MARKER_RE.test(txt)) continue;
+    if (!itemId || skipIds.has(itemId) || !AM_CODEX_QUEUE_MARKER_RE.test(txt)) continue;
+    if (preserveDistinctWaits) {
+      const m = txt.match(AM_CODEX_WAIT_ID_RE);
+      const itemWaitId = m ? String(m[1]) : '';
+      // AR05: NEVER delete an unrelated pending wait_id question/answer from the queue!
+      if (itemWaitId && (!currentWaitId || itemWaitId !== currentWaitId)) continue;
+    }
     const del = await client.req(`/api/sessions/${encodeURIComponent(sid)}/queue/${encodeURIComponent(itemId)}`, {
       method: 'DELETE',
       timeoutMs: 5000,
@@ -591,33 +612,62 @@ async function executeCodexDispatch(dispatch, payload, target, client, siblingSi
   let turnStarted = false;
   let turnWarn = '';
   let deliveredWarningIds = [];
+  let deliveredRulesVersion = null;
   let queuePrunedCount = 0;
   let queuedDuringRun = false;
   if (rawPrompt.trim() && !(dispatch.action === 'handoff_resume' && payload.extra?.auto_resume === false)) {
     const built = buildEffectivePrompt(payload, rawPrompt.trim());
     deliveredWarningIds = built.deliveredWarningIds || [];
+    deliveredRulesVersion = built.deliveredRulesVersion || null;
+    const waitIdTag = payload.extra?.wait_id ? `[AM-WAIT:${payload.extra.wait_id}] ` : '';
+    const dispatchTag = `[AM-DISPATCH:${dispatch.id}] `;
     let turnRes = await client.req(`/api/sessions/${encodeURIComponent(sid)}/turns`, {
       method: 'POST',
       body: { text: built.prompt },
       timeoutMs: 15000,
     }).catch(e => ({ ok: false, status: 0, error: e instanceof Error ? e.message : String(e) }));
     if (!turnRes.ok && turnRes.status === 409) {
-      // Session is currently running a turn: coalesce/replace stale AgentMesh queue items so CodexWeb /queue NEVER piles up >1 stale AM wakeup!
+      // AR05: Session is running a turn -> POST new queue item FIRST, NEVER prune distinct wait_id items or delete before POST succeeds!
       queuedDuringRun = true;
-      const pruned = await pruneStaleAgentMeshCodexQueue(client, sid).catch(() => ({ before: 0, removed: 0 }));
-      queuePrunedCount = pruned.removed;
-      const coalescedNote = `[已合并去重：当前会话运行中${pruned.removed > 0 ? `，已自动清理 ${pruned.removed} 条早期 AgentMesh 排队消息` : ''}，仅保留本条最新主控/A2A 指令；若你在当前 Turn 内已通过 tuning_status 读过并执行此答复，请勿重复重跑旧步骤]`;
+      const preQ = await client.req(`/api/sessions/${encodeURIComponent(sid)}/queue`, { method: 'GET', timeoutMs: 6000 }).catch(() => ({ ok: false, json: null }));
+      const preIds = new Set((Array.isArray(preQ.json?.queue) ? preQ.json.queue : []).map(it => String(it?.id || '')).filter(Boolean));
+      const queuedText = `${waitIdTag}${dispatchTag}[已合并去重：当前会话运行中，已安全入队本条最新主控/A2A 指令；独立 wait_id 提问均保留]\n\n${built.prompt}`;
       turnRes = await client.req(`/api/sessions/${encodeURIComponent(sid)}/queue`, {
         method: 'POST',
-        body: { text: `${coalescedNote}\n\n${built.prompt}` },
+        body: { text: queuedText },
         timeoutMs: 12000,
       }).catch(e => ({ ok: false, status: 0, error: e instanceof Error ? e.message : String(e) }));
+      if (turnRes.ok) {
+        const postQ = await client.req(`/api/sessions/${encodeURIComponent(sid)}/queue`, { method: 'GET', timeoutMs: 6000 }).catch(() => ({ ok: false, json: null }));
+        const newIds = new Set(
+          (Array.isArray(postQ.json?.queue) ? postQ.json.queue : [])
+            .map(it => String(it?.id || ''))
+            .filter(idVal => idVal && !preIds.has(idVal)),
+        );
+        if (turnRes.json?.item?.id) newIds.add(String(turnRes.json.item.id));
+        if (turnRes.json?.id) newIds.add(String(turnRes.json.id));
+        // Only prune older duplicate AM items AFTER new item is durably queued, ALWAYS preserving distinct wait_ids and human messages!
+        const pruned = await pruneStaleAgentMeshCodexQueue(client, sid, {
+          preserveDistinctWaits: true,
+          currentWaitId: String(payload.extra?.wait_id || ''),
+          skipIds: newIds,
+        }).catch(() => ({ before: 0, removed: 0 }));
+        queuePrunedCount = pruned.removed;
+      }
     }
     if (turnRes.ok) {
       turnStarted = true;
     } else {
       turnWarn = String(turnRes.json?.error?.message || turnRes.json?.error?.code || turnRes.error || `HTTP ${turnRes.status}`);
       console.warn(`[tuning-worker] Codex /turns failed for ${sid}: ${turnWarn}`);
+      // AR02: HTTP 5xx / 429 / network failure MUST throw transient error for delivery retry — NEVER ack ok=true with model_turn_executed=false!
+      if (!turnRes.status || turnRes.status >= 500 || turnRes.status === 429) {
+        const gErr = new Error(`Codex ${queuedDuringRun ? '/queue' : '/turns'} gateway error (${turnRes.status || 'network'}): ${turnWarn}`);
+        gErr.transientGateway = true;
+        gErr.sessionId = sid;
+        gErr.sessionUrl = `${pubOrigin}/s/${encodeURIComponent(sid)}`;
+        throw gErr;
+      }
     }
   }
   return {
@@ -627,11 +677,12 @@ async function executeCodexDispatch(dispatch, payload, target, client, siblingSi
     model_turn_executed: turnStarted,
     ...(modelFallbackNote ? { model_fallback_note: modelFallbackNote } : {}),
     ...(deliveredWarningIds.length ? { delivered_warning_ids: deliveredWarningIds } : {}),
+    ...(deliveredRulesVersion ? { delivered_rules_version: deliveredRulesVersion } : {}),
     ...(queuedDuringRun ? { queued_during_run: true, queue_pruned: queuePrunedCount } : {}),
     live_running: turnStarted,
     summary: turnStarted
       ? (queuedDuringRun
-        ? `Codex 会话 ${sid} 运行中，已单槽合并入队最新指令${queuePrunedCount > 0 ? `（清理 ${queuePrunedCount} 条过期排队）` : ''}`
+        ? `Codex 会话 ${sid} 运行中，已安全入队最新指令${queuePrunedCount > 0 ? `（清理 ${queuePrunedCount} 条过期重复排队）` : ''}`
         : `已通过 Codex 会话 ${sid} 下发并启动执行`)
       : `已绑定 Codex 会话 ${sid}（待命${turnWarn ? ` · ${turnWarn}` : ''}）`,
   };
@@ -777,9 +828,11 @@ async function executeAgyDispatch(dispatch, payload, target, client, siblingSids
   const skipDuplicateSpawn = dispatch.action === 'spawn_session' && alreadyRunning;
   let turnStarted = alreadyRunning;
   let deliveredWarningIds = [];
+  let deliveredRulesVersion = null;
   if (!skipDuplicateSpawn && rawPrompt.trim() && !(dispatch.action === 'handoff_resume' && payload.extra?.auto_resume === false)) {
     const built = buildEffectivePrompt(payload, rawPrompt.trim());
     deliveredWarningIds = built.deliveredWarningIds || [];
+    deliveredRulesVersion = built.deliveredRulesVersion || null;
     const promptBody = {
       prompt: built.prompt,
       ...(dispatch.action !== 'spawn_session' ? { enqueue: true } : {}),
@@ -794,7 +847,16 @@ async function executeAgyDispatch(dispatch, payload, target, client, siblingSids
     if (promptRes.ok) {
       turnStarted = true;
     } else {
-      console.warn(`[tuning-worker] AGY /prompt failed for ${sid}: ${promptRes.json?.error || promptRes.error || promptRes.status}`);
+      const agyErrTxt = String(promptRes.json?.error?.message || promptRes.json?.error || promptRes.error || `HTTP ${promptRes.status}`);
+      console.warn(`[tuning-worker] AGY /prompt failed for ${sid}: ${agyErrTxt}`);
+      // AR02: HTTP 5xx / 429 / network failure MUST throw transient error for delivery retry — NEVER ack ok=true with model_turn_executed=false!
+      if (!promptRes.status || promptRes.status >= 500 || promptRes.status === 429) {
+        const gErr = new Error(`AGY /prompt gateway error (${promptRes.status || 'network'}): ${agyErrTxt}`);
+        gErr.transientGateway = true;
+        gErr.sessionId = sid;
+        gErr.sessionUrl = `${pubOrigin}/agy/s/${encodeURIComponent(sid)}`;
+        throw gErr;
+      }
     }
   }
   return {
@@ -804,6 +866,7 @@ async function executeAgyDispatch(dispatch, payload, target, client, siblingSids
     model_turn_executed: turnStarted,
     ...(modelFallbackNote ? { model_fallback_note: modelFallbackNote } : {}),
     ...(deliveredWarningIds.length ? { delivered_warning_ids: deliveredWarningIds } : {}),
+    ...(deliveredRulesVersion ? { delivered_rules_version: deliveredRulesVersion } : {}),
     live_running: turnStarted,
     summary: turnStarted ? `已通过 AGY 会话 ${sid} 下发并启动执行` : `已绑定 AGY 会话 ${sid}（待命）`,
   };
@@ -811,7 +874,7 @@ async function executeAgyDispatch(dispatch, payload, target, client, siblingSids
 
 async function claimNextNativeDispatch() {
   return transaction(async cx => {
-    await cx.query(
+    const supersededRows = await many(
       `UPDATE tuning_dispatches d
        SET status='superseded', updated_at=now()
        FROM tuning_branches b
@@ -833,8 +896,93 @@ async function claimNextNativeDispatch() {
                OR COALESCE(d.objective_version, (d.payload_json->>'objective_version')::int, w.objective_version) < w.objective_version
              )
            )
-         )`,
+         )
+       RETURNING d.id, d.workflow_id, d.branch_key`,
+      [],
+      cx,
     );
+    if (supersededRows.length) {
+      await reconcileSupersededRunningBranchesTx(cx, supersededRows);
+    }
+    // AR09: Self-heal any session-less 'running' branch whose dispatches are already superseded/failed with zero pending/claimed/acked dispatches
+    const orphanRunning = await many(
+      `SELECT b.workflow_id, b.branch_key
+       FROM tuning_branches b
+       WHERE b.status = 'running'
+         AND (COALESCE(b.session_id, '') = '' OR b.session_id LIKE 'agy_pending_%')
+         AND NOT EXISTS (
+           SELECT 1 FROM tuning_dispatches d
+           WHERE d.workflow_id = b.workflow_id AND d.branch_key = b.branch_key
+             AND d.status IN ('pending', 'claimed', 'acked')
+         )
+         AND EXISTS (
+           SELECT 1 FROM tuning_dispatches d
+           WHERE d.workflow_id = b.workflow_id AND d.branch_key = b.branch_key
+             AND d.status IN ('superseded', 'failed')
+         )
+       LIMIT 16`,
+      [],
+      cx,
+    );
+    if (orphanRunning.length) {
+      await reconcileSupersededRunningBranchesTx(cx, orphanRunning);
+    }
+    // AR11: Reconcile exhausted worker claims (worker_attempts >= 3 stuck > 6 min) without blindly releasing leases or restarting duplicate runs!
+    const lostClaims = await many(
+      `UPDATE tuning_dispatches d
+       SET status='failed',
+           result_json = COALESCE(d.result_json, '{}'::jsonb) || jsonb_build_object(
+             'ok', false,
+             'reconcile_required', true,
+             'model_turn_executed', false,
+             'error', 'worker_claim_exhausted_reconcile_needed',
+             'reconciled_at', to_jsonb(now())
+           ),
+           updated_at=now()
+       WHERE d.status='claimed'
+         AND d.claimed_by='agentmesh-native-worker'
+         AND d.updated_at < now() - interval '6 minutes'
+         AND COALESCE((d.result_json->>'worker_attempts')::int, 0) >= 3
+       RETURNING d.id, d.workflow_id, d.branch_key, d.action`,
+      [],
+      cx,
+    );
+    for (const lc of lostClaims) {
+      const wfRow = await one(`SELECT id, task_id, created_by FROM tuning_workflows WHERE id=$1`, [lc.workflow_id], cx);
+      const brRow = await one(`SELECT id, status, session_id, runtime_context_json FROM tuning_branches WHERE workflow_id=$1 AND branch_key=$2 FOR UPDATE`, [lc.workflow_id, lc.branch_key], cx);
+      if (brRow) {
+        const activeLeases = await many(`SELECT id FROM tuning_leases WHERE workflow_id=$1 AND branch_key=$2 AND state IN ('active','stopping')`, [lc.workflow_id, lc.branch_key], cx);
+        const nextRt = {
+          ...(brRow.runtime_context_json || {}),
+          lost_worker_dispatch_id: lc.id,
+          lost_worker_at: new Date().toISOString(),
+          reconcile_required: true,
+        };
+        const nextStatus = activeLeases.length > 0 ? 'quarantined' : (brRow.status === 'running' ? 'idle' : brRow.status);
+        const msg = activeLeases.length > 0
+          ? `执行器连续 3 次认领派单 ${lc.id} 后失联；为防重复启动或误放卡，已保留 ${activeLeases.length} 张卡位隔离待核对`
+          : `执行器连续 3 次认领派单 ${lc.id} (${lc.action}) 后失联，已标记失败并待对账核查`;
+        await cx.query(
+          `UPDATE tuning_branches SET status=$2, quarantine_reason=CASE WHEN $2='quarantined' THEN $3 ELSE quarantine_reason END, last_summary=$3, runtime_context_json=$4, updated_at=now() WHERE id=$1`,
+          [brRow.id, nextStatus, msg, JSON.stringify(nextRt)],
+        );
+        if (wfRow) {
+          await cx.query(
+            `INSERT INTO tuning_events(workflow_id, branch_key, kind, actor_id, title, detail_json)
+             VALUES($1, $2, 'dispatch_worker_lost', $3, $4, $5)`,
+            [lc.workflow_id, lc.branch_key, wfRow.created_by || null, msg, JSON.stringify({ dispatch_id: lc.id, action: lc.action, active_leases: activeLeases.length, next_status: nextStatus })],
+          );
+          await notify(cx, wfRow.task_id, wfRow.created_by, 'tuning_human_escalation', `tuning:lost_wk:${lc.id}`, {
+            workflow_id: lc.workflow_id,
+            branch_key: lc.branch_key,
+            dispatch_id: lc.id,
+            summary: msg,
+            message: msg,
+            url: `/tuning/${lc.workflow_id}?focus=${encodeURIComponent(lc.branch_key)}`,
+          });
+        }
+      }
+    }
     const row = await one(
       `UPDATE tuning_dispatches
        SET status='claimed',
@@ -969,16 +1117,25 @@ export async function runTuningDispatchCycle(signal) {
     const isStopAct = ['pause_branch', 'cancel_trial', 'stop_workflow'].includes(dispatch.action);
     console.error(`[tuning-worker] dispatch ${dispatch.id} (${dispatch.branch_key}/${dispatch.action}) failed (attempt ${attempts}, transient=${isTransient}):`, msg);
     if (isTransient && !isStopAct && attempts < 3) {
-      // Transient CodexWeb auth/network blip: re-queue cleanly with short backoff instead of failing/quarantining!
+      // AR02: Persist bound session_id (if created before /turns or /prompt 503'd) so retry reuses the same session instead of creating duplicates!
       const retryAfter = new Date(Date.now() + attempts * 8000).toISOString();
+      const boundSid = err?.sessionId ? String(err.sessionId) : null;
+      const boundUrl = err?.sessionUrl ? String(err.sessionUrl) : null;
       await transaction(async cx => {
+        if (boundSid) {
+          await cx.query(
+            `UPDATE tuning_branches SET session_id=COALESCE(session_id, $3), session_url=COALESCE(session_url, $4), updated_at=now() WHERE workflow_id=$1 AND branch_key=$2`,
+            [dispatch.workflow_id, dispatch.branch_key, boundSid, boundUrl],
+          );
+        }
         await cx.query(
           `UPDATE tuning_dispatches
            SET status='pending',
+               payload_json=CASE WHEN $3::text IS NOT NULL THEN jsonb_set(COALESCE(payload_json, '{}'::jsonb), '{session_id}', to_jsonb($3::text), true) ELSE payload_json END,
                result_json=COALESCE(result_json, '{}'::jsonb) || $2::jsonb,
                updated_at=now()
            WHERE id=$1 AND status='claimed'`,
-          [dispatch.id, JSON.stringify({ retry_after: retryAfter, last_transient_error: msg.slice(0, 300) })],
+          [dispatch.id, JSON.stringify({ retry_after: retryAfter, last_transient_error: msg.slice(0, 300), model_turn_executed: false }), boundSid],
         );
       }).catch(() => {});
       return true;
@@ -986,10 +1143,15 @@ export async function runTuningDispatchCycle(signal) {
     await runnerAckDispatch(actor, dispatch.id, {
       ok: false,
       ack_epoch: Number(dispatch.epoch || 1),
+      ...(err?.sessionId ? { session_id: String(err.sessionId) } : {}),
+      ...(err?.sessionUrl ? { session_url: String(err.sessionUrl) } : {}),
+      model_turn_executed: false,
       live_running: false,
       transient_gateway_error: isTransient,
       error: msg.slice(0, 480),
-      summary: `执行器派发失败：${msg.slice(0, 300)}`,
+      summary: isTransient
+        ? `网关/执行器连续 ${attempts} 次投递失败（模型未执行，未消耗自救次数）：${msg.slice(0, 260)}`
+        : `执行器派发失败：${msg.slice(0, 300)}`,
     }).catch(e2 => {
       console.error(`[tuning-worker] failure ack also failed for ${dispatch.id}:`, e2 instanceof Error ? e2.message : String(e2));
     });
@@ -1045,7 +1207,7 @@ export async function syncLiveAsyncSessionsCycle() {
             b.target_agent_owner_id AS br_agent_owner_id,
             b.assignee_member_id, b.parent_branch_key, b.scope_contract, b.termination_criteria,
             w.task_id, w.title AS wf_title, w.created_by AS wf_created_by, w.target_agent_id AS wf_agent_id,
-            w.objective_version, w.stage, t.number AS task_number
+            w.objective_version, w.stage, COALESCE(w.objective_json->>'workflow_mode', 'free_collab') AS workflow_mode, t.number AS task_number
      FROM tuning_branches b
      JOIN tuning_workflows w ON w.id = b.workflow_id
      JOIN tasks t ON t.id = w.task_id
@@ -1056,8 +1218,8 @@ export async function syncLiveAsyncSessionsCycle() {
        AND b.session_id <> ''
        AND b.session_id NOT LIKE 'agy_pending_%'
        AND COALESCE(b.target_agent_id, w.target_agent_id, '') <> 'managed-default'
-     ORDER BY b.updated_at DESC
-     LIMIT 16`,
+     ORDER BY COALESCE((b.runtime_context_json->>'last_polled_at')::timestamptz, '1970-01-01'::timestamptz) ASC, b.updated_at ASC
+     LIMIT 24`,
   );
   let synced = 0;
   for (const b of rows) {
@@ -1094,12 +1256,32 @@ export async function syncLiveAsyncSessionsCycle() {
         stateObserved = true;
         isRunning = Boolean(snap.busy || snap.running);
         const msgs = Array.isArray(snap.messages) ? snap.messages : [];
-        for (let i = msgs.length - 1; i >= 0; i--) {
-          const m = msgs[i];
-          if (m?.role === 'assistant' && typeof m.text === 'string' && m.text.trim()) {
-            latestFullText = normalizeFullReplyText(m.text, 6000);
-            latestAssistant = summarizeLatestText(m.text, 280);
-            break;
+        const isDualMode = b.workflow_mode === 'dual_audit';
+        if (isDualMode) {
+          let lastUserIdx = -1;
+          for (let i = msgs.length - 1; i >= 0; i--) {
+            if (msgs[i]?.role === 'user') { lastUserIdx = i; break; }
+          }
+          const parts = [];
+          for (let i = lastUserIdx + 1; i < msgs.length; i++) {
+            const m = msgs[i];
+            if (m?.role === 'assistant' && typeof m.text === 'string' && m.text.trim()) {
+              parts.push(m.text.trim());
+            }
+          }
+          const joined = parts.join('\n\n').trim();
+          if (joined) {
+            latestFullText = normalizeFullReplyText(joined, 60000);
+            latestAssistant = summarizeLatestText(joined, 280);
+          }
+        } else {
+          for (let i = msgs.length - 1; i >= 0; i--) {
+            const m = msgs[i];
+            if (m?.role === 'assistant' && typeof m.text === 'string' && m.text.trim()) {
+              latestFullText = normalizeFullReplyText(m.text, 6000);
+              latestAssistant = summarizeLatestText(m.text, 280);
+              break;
+            }
           }
         }
         const usedNow = Number(snap.usage?.used);
@@ -1177,22 +1359,43 @@ export async function syncLiveAsyncSessionsCycle() {
             }
           }
         }
-        // When a Codex turn finishes, GET /api/sessions/:id sets turn=null; fetch /history to extract the full final agentMessage!
-        if (!turnText) {
-          const hist = await client.req(`/api/sessions/${encodeURIComponent(b.session_id)}/history?limit=25`, {
+        // When a Codex turn finishes, GET /api/sessions/:id sets turn=null; fetch /history to extract the full final agentMessage(s)!
+        if (!turnText || (b.workflow_mode === 'dual_audit' && !isRunning)) {
+          const hist = await client.req(`/api/sessions/${encodeURIComponent(b.session_id)}/history?limit=80`, {
             method: 'GET',
             timeoutMs: 4000,
           }).catch(() => ({ ok: false, json: null }));
           const entries = Array.isArray(hist.json?.entries) ? hist.json.entries : [];
-          for (let i = entries.length - 1; i >= 0; i--) {
-            const e = entries[i];
-            const inner = e?.data?.item && typeof e.data.item === 'object' ? e.data.item : e?.data;
-            const k = String(e?.kind || inner?.type || '').toLowerCase();
-            if (k === 'agentmessage' || k === 'assistantmessage' || k === 'message') {
-              const txt = typeof inner?.text === 'string'
-                ? inner.text
-                : (Array.isArray(inner?.content) ? inner.content.map(c => c?.text || '').filter(Boolean).join('\n') : '');
-              if (txt.trim()) { turnText = txt; break; }
+          if (b.workflow_mode === 'dual_audit') {
+            let lastUserIdx = -1;
+            for (let i = entries.length - 1; i >= 0; i--) {
+              if (String(entries[i]?.kind || '').toLowerCase() === 'usermessage') { lastUserIdx = i; break; }
+            }
+            const parts = [];
+            for (let i = lastUserIdx + 1; i < entries.length; i++) {
+              const e = entries[i];
+              const inner = e?.data?.item && typeof e.data.item === 'object' ? e.data.item : e?.data;
+              const k = String(e?.kind || inner?.type || '').toLowerCase();
+              if (k === 'agentmessage' || k === 'assistantmessage' || k === 'message') {
+                const txt = typeof inner?.text === 'string'
+                  ? inner.text
+                  : (Array.isArray(inner?.content) ? inner.content.map(c => c?.text || '').filter(Boolean).join('\n') : '');
+                if (txt.trim()) parts.push(txt.trim());
+              }
+            }
+            const joined = parts.join('\n\n').trim();
+            if (joined) turnText = joined;
+          } else {
+            for (let i = entries.length - 1; i >= 0; i--) {
+              const e = entries[i];
+              const inner = e?.data?.item && typeof e.data.item === 'object' ? e.data.item : e?.data;
+              const k = String(e?.kind || inner?.type || '').toLowerCase();
+              if (k === 'agentmessage' || k === 'assistantmessage' || k === 'message') {
+                const txt = typeof inner?.text === 'string'
+                  ? inner.text
+                  : (Array.isArray(inner?.content) ? inner.content.map(c => c?.text || '').filter(Boolean).join('\n') : '');
+                if (txt.trim()) { turnText = txt; break; }
+              }
             }
           }
         }
@@ -1200,7 +1403,7 @@ export async function syncLiveAsyncSessionsCycle() {
           turnText = sess.lastMessagePreview;
         }
         if (turnText) {
-          latestFullText = normalizeFullReplyText(turnText, 4000);
+          latestFullText = normalizeFullReplyText(turnText, b.workflow_mode === 'dual_audit' ? 60000 : 4000);
           latestAssistant = summarizeLatestText(turnText, 280);
         }
         // Fetch authoritative cumulative billed thread tokens from stock CodexWeb `/api/sessions/:id/status`!
@@ -1247,8 +1450,16 @@ export async function syncLiveAsyncSessionsCycle() {
       const nowMs = Date.now();
       const updatedMs = b.updated_at ? Date.parse(String(b.updated_at)) : nowMs;
       const breakdownAdded = Boolean(rt.token_breakdown && !b.runtime_context_json?.token_breakdown?.source);
-      const stalledRunning = b.role !== 'master' && b.status === 'running' && nextStatus === 'running' && !summaryChanged && !fullChanged && tokensDelta <= 0 && (nowMs - updatedMs > 20 * 60 * 1000);
-      if (!statusChanged && !summaryChanged && !fullChanged && tokensDelta <= 0 && !breakdownAdded && !stalledRunning) continue;
+      const stalledRunning = b.status === 'running' && nextStatus === 'running' && !summaryChanged && !fullChanged && tokensDelta <= 0 && (nowMs - updatedMs > 20 * 60 * 1000);
+      if (!statusChanged && !summaryChanged && !fullChanged && tokensDelta <= 0 && !breakdownAdded && !stalledRunning) {
+        // AR11: Always stamp last_polled_at (without bumping updated_at) so fair round-robin LRU rotates across >16 sessions!
+        await one(
+          `UPDATE tuning_branches SET runtime_context_json = jsonb_set(COALESCE(runtime_context_json, '{}'::jsonb), '{last_polled_at}', to_jsonb($2::text), true) WHERE id=$1 RETURNING id`,
+          [b.id, nowIso],
+        ).catch(() => {});
+        continue;
+      }
+      rt.last_polled_at = nowIso;
 
       if (latestFullText && (fullChanged || summaryChanged || tokensDelta > 0)) {
         appendReplyHistory(rt, {
@@ -1338,8 +1549,13 @@ export async function syncLiveAsyncSessionsCycle() {
         }
       });
 
+      // Dual-Core Adversarial Audit: immediately tick alternation engine when dev/audit completes a turn (NEVER route to lead!)
+      if (finishedActiveTurn && b.workflow_mode === 'dual_audit') {
+        await runDualAuditTickForWorkflow(b.workflow_id).catch(() => {});
+      }
+
       // Anti-Silent-Stall Watchdog #1: When a worker finishes a real turn (running -> idle), automatically notify lead!
-      if (finishedActiveTurn) {
+      if (finishedActiveTurn && b.workflow_mode !== 'dual_audit') {
         const digestHash = createHash('sha256').update(`${b.branch_key}:${nextSummary || b.last_summary || ''}:${Number(b.tokens_used || 0) + tokensDelta}`).digest('hex').slice(0, 12);
         if (rt.last_handback_hash !== digestHash) {
           const leadActor = await one(`SELECT id, name, role FROM members WHERE id=$1`, [b.wf_created_by]).catch(() => null)
@@ -1349,7 +1565,10 @@ export async function syncLiveAsyncSessionsCycle() {
             `子任务 ${b.branch_key}（${b.title}${b.assignee_member_id ? ` · 同事 @${b.assignee_member_id}` : ''} · ${b.harness.toUpperCase()}）刚刚结束一轮执行并回到待命状态。`,
             `最新回复摘要：${nextSummary || b.last_summary || '（无文字摘要，请用 tuning_status 复核）'}`,
             `累计用量：${Number(b.tokens_used || 0) + tokensDelta} tok${b.termination_criteria ? `｜预设终止条件：${b.termination_criteria}` : ''}`,
-            `请主控及时评估进展并决策下一步（严禁主控自己抢活）：继续调用 \`tuning_dispatch_branch\` 派发下一轮 / 调 \`tuning_split_branch\` 并行拆解 / 若已达标或无收益调 \`tuning_terminate_branch\` 剪枝释卡 / 若全目标达成准备交付收尾。`,
+            `请主控发挥积极的技术总监角色评估进展并落地明确动作（严禁主控自己抢活，也严禁被动接受「不行」或静默回 idle）：`,
+            `1) 若本轮产出有效进展：立即通过 \`tuning_dispatch_branch\` / \`tuning_split_branch\` 推进下一轮优化或并行拆解；若分片已达标/无收益调 \`tuning_terminate_branch\` 剪枝释卡；全目标达成则推进交付收尾；`,
+            `2) 若子任务遇到任何环境/容器/依赖/编译/代码/性能阻塞：**不要死板按旧套路复读，也不要轻易放弃**——主动质疑其前提假设，要求提供一手日志与同机正常样本 Diff，指派**本质不同**的修复/绕行方案，或先分裂不占卡/少卡子任务推进离线开发与洁净视角破局；`,
+            `3) 仅在穷尽 ≥ 2 种本质不同自主修复与绕行方案后仍确属物理/外部权限/需求拍板边界时，才调用 \`tuning_ask(workflow_id="${b.workflow_id}", from_branch="lead", to_branch="human", kind="escalation", attempted_fixes=[...], question="...")\` 升级请求负责人确认！`,
           ].join('\n');
           await dispatchBranchFromMcp({ ...leadActor, source: 'worker' }, b.workflow_id, {
             branch_key: 'lead',
@@ -1362,71 +1581,69 @@ export async function syncLiveAsyncSessionsCycle() {
         }
       }
 
-      // Anti-Silent-Stall Watchdog #2: Prolonged worker stall (>20 min with zero output/token delta while running)
-      if (stalledRunning) {
+      // Anti-Silent-Stall Watchdog #2: Prolonged branch stall (>20 min with zero output/token delta while running — covers BOTH workers AND lead!)
+      if (stalledRunning && b.workflow_mode !== 'dual_audit') {
         const lastAlertMs = rt.stall_notified_at ? Date.parse(String(rt.stall_notified_at)) : 0;
         if (!lastAlertMs || (nowMs - lastAlertMs > 30 * 60 * 1000)) {
           const leadActor = await one(`SELECT id, name, role FROM members WHERE id=$1`, [b.wf_created_by]).catch(() => null)
             || { id: b.wf_created_by, name: b.wf_created_by, role: 'member' };
-          const stallPrompt = [
-            `[AM·TASK-${b.task_number} · 子任务长时间静默/疑似停摆预警]`,
-            `子任务 ${b.branch_key}（${b.title}${b.assignee_member_id ? ` · @${b.assignee_member_id}` : ''}）已超过 20 分钟无新回复摘要与 Token 变化（可能因容器网络受阻、等待命令或陷入低效循环）。`,
-            `请主控调用 \`tuning_status(workflow_id="${b.workflow_id}")\` 核查，并可向 ${b.branch_key} 追问状态、协助代取受限资源、改派其他备选执行器或调用 \`tuning_terminate_branch\` 止损。`,
-          ].join('\n');
-          await dispatchBranchFromMcp({ ...leadActor, source: 'worker' }, b.workflow_id, {
-            branch_key: 'lead',
-            run_label: `停摆预警：${b.branch_key} 超过20分钟无进展`,
-            prompt: stallPrompt,
-          }).then(async () => {
-            rt.stall_notified_at = new Date().toISOString();
-            await one(`UPDATE tuning_branches SET runtime_context_json=$2 WHERE id=$1 RETURNING id`, [b.id, JSON.stringify(rt)]).catch(() => {});
-          }).catch(() => {});
+          if (b.role === 'master') {
+            await transaction(async cx => {
+              const leadMsg = `主控 ${b.branch_key} (${String(b.harness || 'codex').toUpperCase()}) 已超过 20 分钟处于运行态但无新输出与 Token 变化，请核查原生会话状态（未强杀以避免打断在途长操作）。`;
+              await cx.query(
+                `INSERT INTO tuning_events(workflow_id, branch_key, kind, actor_id, title, detail_json)
+                 VALUES($1, $2, 'lead_stall_detected', $3, $4, $5)`,
+                [b.workflow_id, b.branch_key, b.wf_created_by || null, leadMsg, JSON.stringify({ session_id: b.session_id, updated_at: b.updated_at })],
+              );
+              await notify(cx, b.task_id, b.wf_created_by, 'tuning_human_escalation', `tuning:lead_stall:${b.id}:${Math.floor(nowMs / (30 * 60 * 1000))}`, {
+                workflow_id: b.workflow_id,
+                task_number: b.task_number,
+                branch_key: b.branch_key,
+                summary: leadMsg,
+                message: leadMsg,
+                url: `/tuning/${b.workflow_id}?focus=${encodeURIComponent(b.branch_key)}`,
+              });
+              rt.stall_notified_at = new Date().toISOString();
+              await cx.query(`UPDATE tuning_branches SET runtime_context_json=$2 WHERE id=$1`, [b.id, JSON.stringify(rt)]);
+            }).catch(() => {});
+          } else {
+            const stallPrompt = [
+              `[AM·TASK-${b.task_number} · 子任务长时间静默/疑似停摆预警]`,
+              `子任务 ${b.branch_key}（${b.title}${b.assignee_member_id ? ` · @${b.assignee_member_id}` : ''}）已超过 20 分钟无新回复摘要与 Token 变化（可能因容器网络受阻、等待命令或陷入低效循环）。`,
+              `请主控调用 \`tuning_status(workflow_id="${b.workflow_id}")\` 核查，并可向 ${b.branch_key} 追问状态、协助代取受限资源、改派其他备选执行器或调用 \`tuning_terminate_branch\` 止损。`,
+            ].join('\n');
+            await dispatchBranchFromMcp({ ...leadActor, source: 'worker' }, b.workflow_id, {
+              branch_key: 'lead',
+              run_label: `停摆预警：${b.branch_key} 超过20分钟无进展`,
+              prompt: stallPrompt,
+            }).then(async () => {
+              rt.stall_notified_at = new Date().toISOString();
+              await one(`UPDATE tuning_branches SET runtime_context_json=$2 WHERE id=$1 RETURNING id`, [b.id, JSON.stringify(rt)]).catch(() => {});
+            }).catch(() => {});
+          }
         }
       }
       synced += 1;
     } catch { /* best-effort read-only sync, never breaks dispatch loop */ }
   }
 
-  // Anti-Silent-Stall Watchdog #3: Whole-Workflow Silence Guard (running workflow where lead & all active workers stay idle > 4 min with no open waits/dispatches)
+  // Dual-Core Adversarial Audit Loop Sweep: guarantee any active dual_audit workflow with ready dev/audit reply advances automatically!
   try {
-    const silentWfs = await many(
-      `SELECT w.id, w.created_by, t.number AS task_number, lb.id AS lead_id, lb.runtime_context_json AS lead_rt
-       FROM tuning_workflows w
-       JOIN tasks t ON t.id = w.task_id
-       JOIN tuning_branches lb ON lb.workflow_id = w.id AND lb.branch_key = 'lead'
-       WHERE w.status = 'running'
-         AND lb.status = 'idle'
-         AND lb.session_id IS NOT NULL AND lb.session_id <> ''
-         AND COALESCE(w.target_agent_id, '') <> 'managed-default'
-         AND EXISTS (SELECT 1 FROM tuning_branches wb WHERE wb.workflow_id = w.id AND wb.role <> 'master' AND wb.status = 'idle' AND wb.delegation_status <> 'pending_acceptance')
-         AND NOT EXISTS (SELECT 1 FROM tuning_branches rb WHERE rb.workflow_id = w.id AND rb.status IN ('running', 'waiting_answer', 'quarantined'))
-         AND NOT EXISTS (SELECT 1 FROM tuning_dispatches d WHERE d.workflow_id = w.id AND d.status IN ('pending', 'claimed'))
-         AND NOT EXISTS (SELECT 1 FROM tuning_waits tw WHERE tw.workflow_id = w.id AND tw.status = 'open')
-         AND (SELECT MAX(updated_at) FROM tuning_branches ab WHERE ab.workflow_id = w.id) < now() - interval '4 minutes'
-       LIMIT 4`,
+    const dualWfs = await many(
+      `SELECT id FROM tuning_workflows
+       WHERE status = 'running'
+         AND objective_json->>'workflow_mode' = 'dual_audit'
+         AND COALESCE((objective_json->'dual_loop'->>'enabled')::boolean, false) = true
+       ORDER BY updated_at ASC
+       LIMIT 12`,
     );
-    const nowMs = Date.now();
-    for (const sw of silentWfs) {
-      const lrt = (sw.lead_rt && typeof sw.lead_rt === 'object') ? { ...sw.lead_rt } : {};
-      const lastPulseMs = lrt.workflow_silence_pulse_at ? Date.parse(String(lrt.workflow_silence_pulse_at)) : 0;
-      if (lastPulseMs && nowMs - lastPulseMs < 12 * 60 * 1000) continue;
-      const leadActor = await one(`SELECT id, name, role FROM members WHERE id=$1`, [sw.created_by]).catch(() => null)
-        || { id: sw.created_by, name: sw.created_by, role: 'member' };
-      const pulsePrompt = [
-        `[AM·TASK-${sw.task_number} · 全线静默防假死唤醒]`,
-        `系统巡检发现当前工作流处于运行中，但主控与全部活跃子任务均已待命静默超过 4 分钟（且无未决提问或待执行派单）。`,
-        `请主控立即调用 \`tuning_status(workflow_id="${sw.id}")\` 汇总各分支最新成果：若仍有未完成的子目标，请立即通过 \`tuning_dispatch_branch\` 或 \`tuning_split_branch\` 推进；若目标已达成，请及时收束进入交付收尾与验收，防止任务无故空置。`,
-      ].join('\n');
-      await dispatchBranchFromMcp({ ...leadActor, source: 'worker' }, sw.id, {
-        branch_key: 'lead',
-        run_label: '防假死巡检唤醒主控',
-        prompt: pulsePrompt,
-      }).then(async () => {
-        lrt.workflow_silence_pulse_at = new Date().toISOString();
-        await one(`UPDATE tuning_branches SET runtime_context_json=$2 WHERE id=$1 RETURNING id`, [sw.lead_id, JSON.stringify(lrt)]).catch(() => {});
-      }).catch(() => {});
+    for (const dw of dualWfs) {
+      await runDualAuditTickForWorkflow(dw.id).catch(() => {});
     }
-  } catch { /* best-effort silence guard */ }
+  } catch { /* best-effort dual-audit sweep */ }
+
+  // Anti-Silent-Stall Watchdog #3: Whole-Workflow Silence Guard with 2-Pulse No-Progress Circuit Breaker
+  await runWholeWorkflowSilenceGuard();
   // Reconcile once for completed/paused branches lacking cumulative breakdown & active overseers (DSH/Codex/AGY)
   try {
     const backfillBranches = await many(
@@ -1484,55 +1701,493 @@ export async function syncLiveAsyncSessionsCycle() {
     }
 
     const activeOverseers = await many(
-      `SELECT o.id, o.workflow_id, o.harness, o.session_id, o.codexweb_grant_id, o.auto_state_json
+      `SELECT o.id, o.workflow_id, o.overseer_member_id, o.harness, o.session_id, o.codexweb_grant_id, o.auto_state_json
        FROM tuning_overseers o
        JOIN tuning_workflows w ON w.id = o.workflow_id
        WHERE w.status = 'running'
          AND o.status = 'active'
          AND o.session_id IS NOT NULL AND o.session_id <> ''
          AND o.codexweb_grant_id IS NOT NULL
-       LIMIT 8`,
+       LIMIT 12`,
     );
     const nowOvMs = Date.now();
     for (const ov of activeOverseers) {
       try {
         const autoSt = (ov.auto_state_json && typeof ov.auto_state_json === 'object') ? { ...ov.auto_state_json } : {};
+        const pendingAsync = autoSt.pending_async_review && autoSt.pending_async_review.dispatch_id ? autoSt.pending_async_review : null;
         const lastOvSyncMs = autoSt.live_tokens_synced_at ? Date.parse(String(autoSt.live_tokens_synced_at)) : 0;
-        if (lastOvSyncMs && nowOvMs - lastOvSyncMs < 25_000) continue;
+        if (!pendingAsync && lastOvSyncMs && nowOvMs - lastOvSyncMs < 25_000) continue;
         const grant = await one(`SELECT * FROM tuning_codexweb_grants WHERE id=$1 AND status='active'`, [ov.codexweb_grant_id]);
         if (!grant) continue;
         const target = await resolveAuthorizedCodexWebTarget(grant);
         const client = await openCodexWebSession(target);
         if (!client.authenticated) continue;
         let bd = null;
+        let asyncDone = false;
+        let asyncRawText = '';
         if (ov.harness === 'dsh') {
           const dshRpc = await createDshProxyCaller(client);
           const proj = await dshRpc('session/projections', { request: { sessionId: ov.session_id } }, 6000).catch(() => null);
           bd = parseDshTokenBreakdown(proj?.values?.tokenUsage);
         } else if (ov.harness === 'codex') {
-          const stRes = await client.req(`/api/sessions/${encodeURIComponent(ov.session_id)}/status`, { method: 'GET', timeoutMs: 4000 }).catch(() => ({ ok: false, json: null }));
-          bd = parseCodexStatusTokens(stRes.ok ? stRes.json : null, null);
+          const [stRes, viewRes] = await Promise.all([
+            client.req(`/api/sessions/${encodeURIComponent(ov.session_id)}/status`, { method: 'GET', timeoutMs: 4000 }).catch(() => ({ ok: false, json: null })),
+            pendingAsync ? client.req(`/api/sessions/${encodeURIComponent(ov.session_id)}`, { method: 'GET', timeoutMs: 4000 }).catch(() => ({ ok: false, json: null })) : Promise.resolve({ ok: false, json: null }),
+          ]);
+          bd = parseCodexStatusTokens(stRes.ok ? stRes.json : null, viewRes.ok ? viewRes.json : null);
+          if (pendingAsync && viewRes.ok && viewRes.json?.session) {
+            const isRun = Boolean(viewRes.json.session.running || viewRes.json.turn?.running);
+            if (!isRun) {
+              const hist = await client.req(`/api/sessions/${encodeURIComponent(ov.session_id)}/history?limit=60`, { method: 'GET', timeoutMs: 5000 }).catch(() => ({ ok: false, json: null }));
+              const entries = Array.isArray(hist.json?.entries) ? hist.json.entries : [];
+              let lastUserIdx = -1;
+              for (let i = entries.length - 1; i >= 0; i--) {
+                if (String(entries[i]?.kind || '').toLowerCase() === 'usermessage') { lastUserIdx = i; break; }
+              }
+              const parts = [];
+              for (let i = lastUserIdx + 1; i < entries.length; i++) {
+                const e = entries[i];
+                const inner = e?.data?.item && typeof e.data.item === 'object' ? e.data.item : e?.data;
+                const k = String(e?.kind || inner?.type || '').toLowerCase();
+                if (k === 'agentmessage' || k === 'assistantmessage' || k === 'message') {
+                  const txt = typeof inner?.text === 'string' ? inner.text : (Array.isArray(inner?.content) ? inner.content.map(c => c?.text || '').filter(Boolean).join('\n') : '');
+                  if (txt.trim()) parts.push(txt.trim());
+                }
+              }
+              asyncRawText = parts.join('\n\n').trim() || String(viewRes.json.session.lastMessagePreview || '').trim();
+              const startedMs = pendingAsync.started_at ? Date.parse(String(pendingAsync.started_at)) : 0;
+              if (asyncRawText || (startedMs && nowOvMs - startedMs > 15_000)) {
+                asyncDone = true;
+              }
+            }
+          }
         } else if (ov.harness === 'agy') {
           bd = await readAgyTranscriptTokens(ov.session_id);
+          if (pendingAsync) {
+            const viewRes = await client.req(`/integrations/agy/api/sessions/${encodeURIComponent(ov.session_id)}?slim=1`, { method: 'GET', timeoutMs: 4000 }).catch(() => ({ ok: false, json: null }));
+            if (viewRes.ok && viewRes.json) {
+              const snap = viewRes.json;
+              const isRun = Boolean(snap.busy || snap.running);
+              if (!isRun) {
+                const msgs = Array.isArray(snap.messages) ? snap.messages : [];
+                let lastUserIdx = -1;
+                for (let i = msgs.length - 1; i >= 0; i--) {
+                  if (msgs[i]?.role === 'user') { lastUserIdx = i; break; }
+                }
+                const parts = [];
+                for (let i = lastUserIdx + 1; i < msgs.length; i++) {
+                  if (msgs[i]?.role === 'assistant' && typeof msgs[i].text === 'string' && msgs[i].text.trim()) {
+                    parts.push(msgs[i].text.trim());
+                  }
+                }
+                asyncRawText = parts.join('\n\n').trim();
+                const startedMs = pendingAsync.started_at ? Date.parse(String(pendingAsync.started_at)) : 0;
+                if (asyncRawText || (startedMs && nowOvMs - startedMs > 15_000)) {
+                  asyncDone = true;
+                }
+              }
+            }
+          }
         }
+        const prevLiveTok = Math.max(0, Number(autoSt.live_tokens_used || 0));
+        const deltaTok = bd && bd.total > prevLiveTok ? Math.round(bd.total - prevLiveTok) : 0;
         autoSt.live_tokens_synced_at = new Date().toISOString();
         if (bd && bd.total > 0) {
-          autoSt.live_tokens_used = Math.max(Number(autoSt.live_tokens_used || 0), bd.total);
+          autoSt.live_tokens_used = Math.max(prevLiveTok, bd.total);
           autoSt.token_breakdown = bd;
-          await one(`UPDATE tuning_overseers SET auto_state_json=$2 WHERE id=$1 RETURNING id`, [ov.id, JSON.stringify(autoSt)]);
-        } else {
-          await one(`UPDATE tuning_overseers SET auto_state_json=$2 WHERE id=$1 RETURNING id`, [ov.id, JSON.stringify(autoSt)]);
         }
-      } catch { /* best-effort overseer token sync */ }
+        await one(`UPDATE tuning_overseers SET auto_state_json=$2 WHERE id=$1 RETURNING id`, [ov.id, JSON.stringify(autoSt)]);
+        if (pendingAsync && asyncDone) {
+          const ovActor = await one(`SELECT id, name, role FROM members WHERE id=$1`, [ov.overseer_member_id]).catch(() => null)
+            || { id: ov.overseer_member_id || 'system', name: ov.overseer_member_id || 'overseer', role: 'member' };
+          const extractedVerdict = extractStructuredBlock(asyncRawText, 'am-oversight-verdict');
+          await runnerAckDispatch(ovActor, pendingAsync.dispatch_id, {
+            ok: true,
+            ack_epoch: 1,
+            session_id: ov.session_id,
+            model_turn_executed: true,
+            async_finalized: true,
+            live_running: false,
+            raw_output: asyncRawText.slice(0, 60000),
+            ...(extractedVerdict ? { oversight_verdict: extractedVerdict } : {}),
+            summary: summarizeLatestText(asyncRawText, 500) || `${String(ov.harness).toUpperCase()} 独立监管已完成审查`,
+            tokens_delta: deltaTok,
+          }).catch(() => {});
+          synced += 1;
+        }
+      } catch { /* best-effort overseer token & async review sync */ }
     }
   } catch { /* best-effort token reconciliation */ }
 
   return synced;
 }
 
+const SILENCE_NO_PROGRESS_MAX_PULSES = 3;
+
+function buildProgressiveSelfHealPulsePrompt(sw, pulseStage, maxPulses) {
+  if (pulseStage === 1) {
+    return {
+      runLabel: `自主推进与根因自愈巡检 (1/${maxPulses})`,
+      prompt: [
+        `[AM·TASK-${sw.task_number} · 阶段 1/${maxPulses}：自主推进与工程自愈唤醒]`,
+        `系统巡检发现当前工作流全员已静默待命超过 4 分钟（且无未决提问或待执行派单）。`,
+        `请主控立即调用 \`tuning_status(workflow_id="${sw.id}")\` 核对最新进展并主动推进（默认规则是安全红线而非死板流程图，红线内一切工程手段完全自主）：`,
+        `1) 若子任务遇到环境/容器/依赖/编译/代码/精度/性能问题，请驱动其按「一手取证 → 对照同机正常样本 Diff → 自主修配置/打补丁/换参数/换镜像实测」亲手修通；`,
+        `2) 若完整整机暂忙，优先通过 \`tuning_split_branch\` 推进不占卡（源码分析、离线编译、补丁准备、测试脚本）或少卡（4/8-Die）高价值并行工作，切勿整条工作流干等；`,
+        `3) 若目标已达成，及时推进交付收尾。`,
+      ].join('\n'),
+    };
+  }
+  if (pulseStage === 2) {
+    return {
+      runLabel: `强制破局·推翻旧假设攻关 (2/${maxPulses})`,
+      prompt: [
+        `[AM·TASK-${sw.task_number} · 阶段 2/${maxPulses}：强制破局·推翻旧假设与洁净视角攻关]`,
+        `⚠️ 上一轮自主唤醒后仍未产生新实测实验且再次全员静默——这说明团队大概率陷入了**错误前提假设、旧上下文定势或单一失败路径**！`,
+        `本轮强制破局指令（**严禁再重复前两轮的相同命令或同维度排查**）：`,
+        `1) 立刻质疑并推翻此前的阻塞假设：要求子任务提供原始报错日志与同机/同环境正常样本的逐项 Diff，从**本质不同的新维度**做最小隔离验证（如容器权限/namespace、基础镜像、依赖版本、源码补丁、替代运行路径）；`,
+        `2) 若原分支上下文已陷入死胡同，请果断调用 \`tuning_split_branch\` 派发一个**全新洁净上下文分片（Clean-Room Probe）**独立验真，或先并行推进不依赖受阻资源的离线分析/算子/补丁工作；`,
+        `3) 绝不允许把「第一种做法不行」当作无法推进的理由，请立即下发破局指令！`,
+      ].join('\n'),
+    };
+  }
+  return {
+    runLabel: `最终自主挽救审查 (${pulseStage}/${maxPulses})`,
+    prompt: [
+      `[AM·TASK-${sw.task_number} · 阶段 ${pulseStage}/${maxPulses}：自动熔断前最终自主挽救审查]`,
+      `⚠️ 工作流已连续 ${pulseStage - 1} 轮无新实测产出；若本轮后仍再次全员静默，系统将触发防空烧 Token 兜底熔断并挂起等待人工确认。`,
+      `请主控严格区分当前卡点并做最后一次自主决断：`,
+      `1) 若属于**工程/环境/容器/依赖/代码/脚本问题** → 绝不甩锅人工！请立即拿出具体修复或替代绕行方案派发子任务修通，让任务恢复实测进展；`,
+      `2) 仅当已穷尽 ≥ 2 种本质不同自主修复/绕行方案，仍确属**物理全池满载无可用资源 / 外部私有权限缺失 / 需求目标拍板**等绝对无法自主越过的外部边界时，请调用 \`tuning_ask(workflow_id="${sw.id}", from_branch="lead", to_branch="human", kind="escalation", attempted_fixes=["已尝试方案1及原始报错","已尝试方案2及原始报错"], question="<事实+根因+2-3个供负责人拍板的选项>")\` 清晰挂起等待负责人确认。`,
+    ].join('\n'),
+  };
+}
+
+export async function runWholeWorkflowSilenceGuard({ workflowId = null, allowManagedDefault = false, cooldownMs = 12 * 60 * 1000 } = {}) {
+  const results = [];
+  try {
+    const params = [];
+    const extraFilters = [];
+    if (workflowId) {
+      params.push(workflowId);
+      extraFilters.push(`AND w.id = $${params.length}`);
+    }
+    if (!allowManagedDefault) {
+      extraFilters.push(`AND COALESCE(w.target_agent_id, '') <> 'managed-default'`);
+    }
+    const cooldownSec = Math.max(0, Math.floor(Number(cooldownMs || 0) / 1000));
+    params.push(cooldownSec);
+    const cooldownParamIdx = params.length;
+
+    // AR01 + AR11: Support lead-only workflows (when auto_kickoff != false) AND filter cooldown IN SQL BEFORE LIMIT so ready workflows are never starved!
+    const silentWfs = await many(
+      `SELECT w.id, w.task_id, w.title, w.created_by, w.epoch AS wf_epoch, w.objective_version,
+              COALESCE((w.objective_json->>'orchestration_rules_version')::int, 1) AS rules_version,
+              t.number AS task_number,
+              lb.id AS lead_id, lb.epoch AS lead_epoch, lb.last_summary AS lead_summary, lb.runtime_context_json AS lead_rt,
+              (SELECT count(*)::int FROM tuning_branches wb WHERE wb.workflow_id = w.id AND wb.role <> 'master') AS total_workers,
+              (SELECT string_agg(wb.branch_key || ': ' || COALESCE(LEFT(wb.last_summary, 110), '待命'), ' | ' ORDER BY wb.branch_key)
+               FROM tuning_branches wb
+               WHERE wb.workflow_id = w.id AND wb.role <> 'master' AND wb.status = 'idle') AS worker_summaries
+       FROM tuning_workflows w
+       JOIN tasks t ON t.id = w.task_id
+       JOIN tuning_branches lb ON lb.workflow_id = w.id AND lb.branch_key = 'lead'
+       WHERE w.status = 'running'
+         AND COALESCE(w.objective_json->>'workflow_mode', 'free_collab') <> 'dual_audit'
+         AND lb.status = 'idle'
+         AND lb.session_id IS NOT NULL AND lb.session_id <> ''
+         ${extraFilters.join('\n         ')}
+         AND (
+           EXISTS (SELECT 1 FROM tuning_branches wb WHERE wb.workflow_id = w.id AND wb.role <> 'master' AND wb.status = 'idle' AND wb.delegation_status <> 'pending_acceptance')
+           OR (
+             NOT EXISTS (SELECT 1 FROM tuning_branches wb WHERE wb.workflow_id = w.id AND wb.role <> 'master')
+             AND COALESCE((w.objective_json->>'auto_kickoff')::boolean, true) = true
+           )
+         )
+         AND NOT EXISTS (SELECT 1 FROM tuning_branches rb WHERE rb.workflow_id = w.id AND rb.status IN ('running', 'waiting_answer', 'quarantined'))
+         AND NOT EXISTS (SELECT 1 FROM tuning_dispatches d WHERE d.workflow_id = w.id AND d.status IN ('pending', 'claimed'))
+         AND NOT EXISTS (SELECT 1 FROM tuning_waits tw WHERE tw.workflow_id = w.id AND tw.status = 'open')
+         AND (SELECT MAX(updated_at) FROM tuning_branches ab WHERE ab.workflow_id = w.id) < now() - interval '4 minutes'
+         AND (
+           $${cooldownParamIdx}::int <= 0
+           OR COALESCE(lb.runtime_context_json->>'workflow_silence_pulse_at', '') = ''
+           OR (lb.runtime_context_json->>'workflow_silence_pulse_at')::timestamptz <= now() - ($${cooldownParamIdx}::int * interval '1 second')
+         )
+       ORDER BY COALESCE((lb.runtime_context_json->>'workflow_silence_pulse_at')::timestamptz, '1970-01-01'::timestamptz) ASC, w.updated_at ASC
+       LIMIT 8`,
+      params,
+    );
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    for (const sw of silentWfs) {
+      // AR07 + AR02 + AR03: Re-lock workflow & branches in canonical order inside a transaction to prevent stale overwrites, honor active external jobs, count ONLY real executed model pulses, and count real engineering evidence progress!
+      const decision = await transaction(async cx => {
+        const liveWf = await one(
+          `SELECT w.*, t.number AS task_number
+           FROM tuning_workflows w JOIN tasks t ON t.id = w.task_id
+           WHERE w.id=$1 FOR UPDATE OF w`,
+          [sw.id],
+          cx,
+        );
+        if (!liveWf || liveWf.status !== 'running') return { skip: 'workflow_not_running' };
+        const liveRulesVer = Number(liveWf.objective_json?.orchestration_rules_version || 1);
+        if (
+          Number(liveWf.epoch) !== Number(sw.wf_epoch)
+          || Number(liveWf.objective_version) !== Number(sw.objective_version)
+          || liveRulesVer !== Number(sw.rules_version)
+        ) {
+          return { skip: 'workflow_mutated_concurrently' };
+        }
+        const liveBranches = await many(
+          `SELECT * FROM tuning_branches WHERE workflow_id=$1 ORDER BY id FOR UPDATE`,
+          [sw.id],
+          cx,
+        );
+        const liveLead = liveBranches.find(b => b.branch_key === 'lead');
+        if (!liveLead || liveLead.status !== 'idle' || Number(liveLead.epoch) !== Number(sw.lead_epoch)) {
+          return { skip: 'lead_state_changed' };
+        }
+        if (liveBranches.some(b => ['running', 'waiting_answer', 'quarantined'].includes(b.status))) {
+          return { skip: 'branch_active_or_waiting' };
+        }
+        // AR03: Respect any active non-expired external long-running job!
+        const activeExtJobBranch = liveBranches.find(b => {
+          const ej = inspectExternalJobState(b, nowMs);
+          return ej.active && !ej.stale;
+        });
+        if (activeExtJobBranch) {
+          return { skip: 'active_external_job', branch_key: activeExtJobBranch.branch_key };
+        }
+        const openWait = await one(`SELECT id FROM tuning_waits WHERE workflow_id=$1 AND status='open' LIMIT 1`, [sw.id], cx);
+        if (openWait) return { skip: 'open_wait_exists' };
+        const activeDisp = await one(`SELECT id FROM tuning_dispatches WHERE workflow_id=$1 AND status IN ('pending','claimed') LIMIT 1`, [sw.id], cx);
+        if (activeDisp) return { skip: 'active_dispatch_exists' };
+
+        const lrt = (liveLead.runtime_context_json && typeof liveLead.runtime_context_json === 'object') ? { ...liveLead.runtime_context_json } : {};
+        const lastPulseMs = lrt.workflow_silence_pulse_at ? Date.parse(String(lrt.workflow_silence_pulse_at)) : 0;
+        if (cooldownMs > 0 && lastPulseMs && nowMs - lastPulseMs < cooldownMs) {
+          return { skip: 'cooldown' };
+        }
+
+        // AR02: Check if previous pending_silence_pulse ACTUALLY executed a model turn (503 / superseded MUST NOT consume a self-healing attempt!)
+        let confirmedPulses = Number(lrt.consecutive_no_progress_pulses || 0);
+        let gatewayFailures = Number(lrt.consecutive_silence_gateway_failures || 0);
+        if (lrt.pending_silence_pulse?.dispatch_id) {
+          const prevDisp = await one(
+            `SELECT status, result_json FROM tuning_dispatches WHERE id=$1`,
+            [lrt.pending_silence_pulse.dispatch_id],
+            cx,
+          );
+          if (prevDisp) {
+            const didExec = prevDisp.status === 'acked'
+              && prevDisp.result_json?.ok === true
+              && prevDisp.result_json?.model_turn_executed === true;
+            if (didExec) {
+              confirmedPulses = Math.max(confirmedPulses, Number(lrt.pending_silence_pulse.stage || 1));
+              gatewayFailures = 0;
+            } else if (prevDisp.status === 'failed' || prevDisp.result_json?.transient_gateway_error === true || prevDisp.result_json?.ok === false) {
+              gatewayFailures += 1;
+            }
+          }
+        }
+
+        // AR03: Use authoritative distinct verified progress count (eligible experiments + distinct non-duplicate engineering milestones)!
+        const prog = await computeWorkflowProgressCountTx(cx, sw.id, liveWf.objective_version);
+        const curProgCount = prog.total_progress;
+        const prevProgCount = lrt.last_pulse_progress_count != null ? Number(lrt.last_pulse_progress_count) : null;
+        const hadNewProgress = prevProgCount !== null && curProgCount > prevProgCount;
+        if (hadNewProgress) {
+          confirmedPulses = 0;
+          gatewayFailures = 0;
+        }
+        const nextStage = confirmedPulses + 1;
+
+        // AR02: If gateway/startup itself failed 3 consecutive times with 0 model executions, alert transport/gateway error — NEVER blame model for giving up!
+        if (gatewayFailures >= 3 && confirmedPulses === 0) {
+          const gwMsg = `执行器/网关连续 ${gatewayFailures} 次启动主控失败（模型实际执行 0 次，未消耗工程自救机会）。请检查 CodexWeb / AGY / DSH 网关连通性后点击恢复或重新唤醒。`;
+          await cx.query(
+            `UPDATE tuning_branches
+             SET runtime_context_json = COALESCE(runtime_context_json, '{}'::jsonb) || $2::jsonb
+             WHERE id=$1`,
+            [liveLead.id, JSON.stringify({
+              workflow_silence_pulse_at: nowIso,
+              consecutive_silence_gateway_failures: gatewayFailures,
+              last_gateway_alert_at: nowIso,
+              pending_silence_pulse: null,
+            })],
+          );
+          await cx.query(
+            `INSERT INTO tuning_events(workflow_id, branch_key, kind, actor_id, title, detail_json)
+             VALUES($1, 'lead', 'gateway_delivery_failed', $2, $3, $4)`,
+            [sw.id, liveWf.created_by || null, gwMsg, JSON.stringify({ gateway_failures: gatewayFailures, model_executions: 0 })],
+          );
+          await notify(cx, liveWf.task_id, liveWf.created_by, 'tuning_human_escalation', `tuning:gw_fail:${sw.id}:${Math.floor(nowMs / (30 * 60 * 1000))}`, {
+            workflow_id: sw.id,
+            task_number: liveWf.task_number,
+            summary: gwMsg,
+            message: gwMsg,
+            url: `/tuning/${sw.id}`,
+          });
+          return { action: 'gateway_alerted', gateway_failures: gatewayFailures };
+        }
+
+        if (nextStage > SILENCE_NO_PROGRESS_MAX_PULSES) {
+          // Circuit Breaker: ONLY triggers after 3 REAL executed model self-healing cycles with 0 new verified progress!
+          const escQuestion = [
+            `系统防空转熔断：工作流已历经 ${SILENCE_NO_PROGRESS_MAX_PULSES} 轮真实模型自救唤醒，仍无新增可验证工程进展或实测实验（当前有效进度 ${curProgCount} 项：实验 ${prog.eligible_experiments} / 工程证据 ${prog.engineering_milestones}）且全员再次静默回 idle。为避免继续无效消耗 Token，已自动暂停唤醒并升级请求负责人 (@${liveWf.created_by}) 人工确认决策：`,
+            `- 主控最近摘要：${String(liveLead.last_summary || '无').slice(0, 260)}`,
+            ...(sw.worker_summaries ? [`- 活跃子任务状态：${String(sw.worker_summaries).slice(0, 320)}`] : []),
+            `- 请在下方直接回复指示；回复提交后熔断计数自动清零并立刻唤醒主控继续推进。`,
+          ].join('\n');
+          const waitRow = await one(
+            `INSERT INTO tuning_waits(workflow_id, from_branch, to_branch, kind, metadata_json, question, created_by)
+             VALUES($1, 'lead', 'human', 'auto_stall_escalation', $2, $3, $4) RETURNING *`,
+            [
+              sw.id,
+              JSON.stringify({
+                escalation_target: 'human',
+                owner_member_id: liveWf.created_by,
+                consecutive_no_progress_pulses: nextStage,
+                progress_count_at_escalation: curProgCount,
+                eligible_experiments: prog.eligible_experiments,
+                engineering_milestones: prog.engineering_milestones,
+                triggered_at: nowIso,
+              }),
+              escQuestion,
+              liveWf.created_by,
+            ],
+            cx,
+          );
+          const escSummary = `[防空转自动熔断·待人工确认] 连续 ${SILENCE_NO_PROGRESS_MAX_PULSES} 轮真实模型唤醒无新可验证进展，已停止自动唤醒等待负责人 (@${liveWf.created_by}) 确认指示`;
+          await cx.query(
+            `UPDATE tuning_branches
+             SET status='waiting_answer',
+                 last_summary=$2,
+                 runtime_context_json = COALESCE(runtime_context_json, '{}'::jsonb) || $3::jsonb,
+                 updated_at=now()
+             WHERE id=$1`,
+            [
+              liveLead.id,
+              escSummary,
+              JSON.stringify({
+                consecutive_no_progress_pulses: nextStage,
+                last_pulse_progress_count: curProgCount,
+                last_pulse_exp_count: prog.eligible_experiments,
+                auto_escalated_at: nowIso,
+                auto_escalated_wait_id: waitRow.id,
+                pending_silence_pulse: null,
+              }),
+            ],
+          );
+          await cx.query(
+            `INSERT INTO tuning_events(workflow_id, branch_key, kind, actor_id, title, detail_json)
+             VALUES($1, 'lead', 'stall_auto_escalated', $2, $3, $4)`,
+            [
+              sw.id,
+              liveWf.created_by,
+              `防空转自动熔断：连续 ${SILENCE_NO_PROGRESS_MAX_PULSES} 轮真实唤醒无新可验证进展，已升级待人工确认`,
+              JSON.stringify({
+                wait_id: waitRow.id,
+                consecutive_no_progress_pulses: nextStage,
+                progress_count: curProgCount,
+                eligible_experiments: prog.eligible_experiments,
+                engineering_milestones: prog.engineering_milestones,
+                lead_summary: String(liveLead.last_summary || '').slice(0, 260),
+              }),
+            ],
+          );
+          await notify(cx, liveWf.task_id, liveWf.created_by, 'tuning_human_escalation', `tuning:stall_esc:${waitRow.id}`, {
+            workflow_id: sw.id,
+            task_number: liveWf.task_number,
+            wait_id: waitRow.id,
+            from_branch: 'lead',
+            kind: 'auto_stall_escalation',
+            summary: escSummary,
+            message: escSummary,
+            url: `/tuning/${sw.id}?tab=waits`,
+          });
+          return { action: 'circuit_breaker_escalated', wait_id: waitRow.id, pulses: nextStage };
+        }
+
+        // Still inside tx lock: stamp cooldown & baseline progress_count atomically BEFORE dispatching (actual consecutive_no_progress_pulses advances ONLY when dispatch acks model_turn_executed=true!)
+        await cx.query(
+          `UPDATE tuning_branches
+           SET runtime_context_json = COALESCE(runtime_context_json, '{}'::jsonb) || $2::jsonb
+           WHERE id=$1`,
+          [
+            liveLead.id,
+            JSON.stringify({
+              workflow_silence_pulse_at: nowIso,
+              consecutive_no_progress_pulses: confirmedPulses,
+              consecutive_silence_gateway_failures: gatewayFailures,
+              last_pulse_progress_count: curProgCount,
+              last_pulse_exp_count: prog.eligible_experiments,
+            }),
+          ],
+        );
+        const leadOnlyHint = Number(sw.total_workers || 0) === 0
+          ? '\n> 当前工作流仅组装了主控节点：请直接自主执行诊断/修复/验证，或调用 `tuning_decide(action="add_branch", ...)` 创建独立执行分支推进，严禁只写计划后再次静默。'
+          : '';
+        const pulsePack = buildProgressiveSelfHealPulsePrompt(sw, nextStage, SILENCE_NO_PROGRESS_MAX_PULSES);
+        return {
+          action: 'ready_to_dispatch',
+          stage: nextStage,
+          runLabel: pulsePack.runLabel,
+          prompt: `${pulsePack.prompt}${leadOnlyHint}`,
+          leadId: liveLead.id,
+          createdBy: liveWf.created_by,
+        };
+      }).catch(() => null);
+
+      if (!decision || decision.skip) continue;
+      if (decision.action === 'circuit_breaker_escalated') {
+        results.push({ workflow_id: sw.id, action: 'circuit_breaker_escalated', wait_id: decision.wait_id, pulses: decision.pulses });
+        continue;
+      }
+      if (decision.action === 'gateway_alerted') {
+        results.push({ workflow_id: sw.id, action: 'gateway_alerted', gateway_failures: decision.gateway_failures });
+        continue;
+      }
+      if (decision.action === 'ready_to_dispatch') {
+        const leadActor = await one(`SELECT id, name, role FROM members WHERE id=$1`, [decision.createdBy]).catch(() => null)
+          || { id: decision.createdBy, name: decision.createdBy, role: 'member' };
+        await dispatchBranchFromMcp({ ...leadActor, source: 'worker' }, sw.id, {
+          branch_key: 'lead',
+          run_label: decision.runLabel,
+          prompt: decision.prompt,
+          silence_pulse_stage: decision.stage,
+        }).then(async dispRes => {
+          const dispId = dispRes?.dispatch?.id || null;
+          if (dispId) {
+            await one(
+              `UPDATE tuning_branches
+               SET runtime_context_json = COALESCE(runtime_context_json, '{}'::jsonb) || $2::jsonb
+               WHERE id=$1 RETURNING id`,
+              [
+                decision.leadId,
+                JSON.stringify({
+                  pending_silence_pulse: {
+                    dispatch_id: dispId,
+                    stage: decision.stage,
+                    dispatched_at: nowIso,
+                  },
+                }),
+              ],
+            ).catch(() => {});
+          }
+          results.push({ workflow_id: sw.id, action: 'pulsed_lead', pulses: decision.stage, stage: decision.stage, dispatch_id: dispId });
+        }).catch(() => {});
+      }
+    }
+  } catch { /* best-effort silence guard */ }
+  return results;
+}
+
 export {
   AM_CODEX_QUEUE_MARKER_RE,
   buildEffectivePrompt,
+  claimNextNativeDispatch,
+  executeAgyDispatch,
   executeCodexDispatch,
   parseCodexStatusTokens,
   parseDshTokenBreakdown,

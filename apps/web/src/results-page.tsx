@@ -1,5 +1,5 @@
 import {useState,type ReactNode} from 'react';
-import {ReadingHeader} from './reading-workspace';
+import {ReaderSplit,ReadingHeader,ReadingPager} from './reading-workspace';
 import {useQueryClient} from '@tanstack/react-query';
 import {ActionForm,ApiError,Empty,ErrorMessage,Field,Icon,Link,Loading,Panel,api,bytes,chineseDate,go,uid,useData,val,write,type Identity} from './core';
 import {MarkdownDocument} from './markdown-document';
@@ -28,7 +28,7 @@ const errors:Record<string,string>={
   HERMES_TIMEOUT:'Hermes 整理超时，请稍后重试。',
   HERMES_INVALID_JSON:'Hermes 返回格式无效，请重试。',
 };
-export const resultsTabPath='/task-logs?view=results';
+export const resultsTabPath='/task-logs';
 const basePath='/results/';
 
 function StateLabel({state}:{state:State}){
@@ -66,7 +66,7 @@ async function uploadResult(id:string,file:ResultFile,content:File){
   }
 }
 
-export function CreateResult({me,close}:{me:Identity;close:()=>void}){
+export function CreateResult({me,close,onCreated}:{me:Identity;close:()=>void;onCreated?:(id:string)=>void}){
   const [kind,setKind]=useState<SourceKind>('task'),[files,setFiles]=useState<File[]>([]);
   const [fileKey,setFileKey]=useState(''),[term,setTerm]=useState(''),[choice,setChoice]=useState('');
   const tasks=useData<{items:{id:string;number:string;title:string}[]}>('/tasks?limit=40&q='+encodeURIComponent(term),kind==='task');
@@ -80,7 +80,8 @@ export function CreateResult({me,close}:{me:Identity;close:()=>void}){
     });
     for(const file of result.files)if(!file.uploaded)await uploadResult(result.id,file,files[file.position]);
     await write(basePath+result.id+'/compile',{},'POST',key);
-    go(basePath+result.id);
+    if(onCreated)onCreated(result.id);
+    else go(basePath+result.id);
   }}>
     <div className="result-form-grid">
       <Field label="项目名称"><input name="project_name" required maxLength={160} autoFocus/></Field>
@@ -112,30 +113,36 @@ export function CreateResult({me,close}:{me:Identity;close:()=>void}){
 
 export function ResultsPage({me,tabs}:{me:Identity;tabs:ReactNode}){
   const [creating,setCreating]=useState(false),[query,setQuery]=useState(''),[offset,setOffset]=useState(0);
+  const [current,setCurrent]=useState('');
   const data=useData<{items:(Card&{summary:string;missing:number})[];next_offset:number|null}>(
     '/results?query='+encodeURIComponent(query)+'&offset='+offset,true,5000);
   const writable=me.member.role!=='viewer';
+  const items=data.data?.items||[];
+  const selected=items.find(item=>item.id===current)||items[0];
   return <><ReadingHeader controls={<div className="filters">{tabs}
       <label className="search"><Icon name="search"/><input aria-label="搜索成果" placeholder="搜索项目名称或测试人" maxLength={160}
-        value={query} onChange={event=>{setQuery(event.target.value);setOffset(0);}}/></label>
+        value={query} onChange={event=>{setQuery(event.target.value);setOffset(0);setCurrent('');}}/></label>
     </div>} actions={writable&&<button className="button primary" onClick={()=>setCreating(true)}><Icon name="plus"/> 新建成果</button>}/>
-    <section className="results-page" aria-label="验收成果">
-    {data.isPending?<Loading/>:data.error?<ErrorMessage error={data.error}/>:data.data?.items.length?
-      <div className="result-grid">{data.data.items.map(card=><Link className="panel result-card" to={basePath+card.id} key={card.id}>
-        <div className="result-card-heading"><strong>{card.project_name}</strong>
-          <div className="result-badges"><StateLabel state={card.state}/><ResultVisibility card={card}/></div></div>
-        <span className="result-card-meta">{card.testers} · {sourceNames[card.source_kind]}</span>
-        {card.summary&&<p>{card.summary}</p>}
-        <div className="result-card-foot"><time>{chineseDate(card.updated_at,true)}</time>
-          {card.state==='ready'&&card.missing>0&&<span>{card.missing} 项环境待补充</span>}</div>
-      </Link>)}</div>:<Empty title={query?'没有匹配的成果':'还没有成果'}/>}
-    {(offset>0||data.data?.next_offset!=null)&&<nav className="result-pager" aria-label="成果分页">
-      <button className="button small" disabled={offset<=0} onClick={()=>setOffset(Math.max(0,offset-24))}>上一页</button>
-      <button className="button small" disabled={data.data?.next_offset==null}
-        onClick={()=>setOffset(data.data?.next_offset??offset)}>下一页</button>
-    </nav>}
-    </section>
-    {creating&&<CreateResult me={me} close={()=>setCreating(false)}/>}
+    <ErrorMessage error={data.error}/>
+    <ReaderSplit
+      label="成果目录"
+      entries={items.map(card=>({
+        id:card.id,
+        title:card.project_name,
+        meta:[card.testers,chineseDate(card.updated_at,true)].filter(Boolean).join(' · '),
+        mark:<StateLabel state={card.state}/>,
+      }))}
+      active={selected?.id}
+      onSelect={setCurrent}
+      emptyTitle={query?'没有匹配的成果':'还没有成果'}
+      footer={<ReadingPager
+        previous={offset>0?()=>{setOffset(Math.max(0,offset-24));setCurrent('');}:undefined}
+        next={data.data?.next_offset!=null?()=>{setOffset(data.data?.next_offset??offset);setCurrent('');}:undefined}
+      />}
+    >
+      {data.isPending?<Loading/>:selected?<ResultDetailContent key={selected.id} me={me} id={selected.id} embedded/>:null}
+    </ReaderSplit>
+    {creating&&<CreateResult me={me} close={()=>setCreating(false)} onCreated={id=>{setOffset(0);setQuery('');setCurrent(id);}}/>}
   </>;
 }
 
@@ -160,7 +167,7 @@ function EditResult({card:current,close}:{card:Result;close:()=>void}){
   </ActionForm>;
 }
 
-export function ResultDetailPage({me,id}:{me:Identity;id:string}){
+function ResultDetailContent({me,id,embedded=false}:{me:Identity;id:string;embedded?:boolean}){
   const data=useData<{card:Omit<Result,'files'>;files:ResultFile[]}>(basePath+id,true,3800);
   const [editing,setEditing]=useState(false),[visibility,setVisibility]=useState(false);
   const [error,setError]=useState<unknown>(null),[busy,setBusy]=useState(false);
@@ -177,15 +184,16 @@ export function ResultDetailPage({me,id}:{me:Identity;id:string}){
   const writable=owner&&me.member.role!=='viewer';
   const canCompile=writable&&['draft','failed'].includes(card.state)&&card.files.every(file=>file.uploaded);
   const sources=new Map(card.sources.map(source=>[source.id,source]));
-  return <section className="results-page result-detail">
+  return <article className={embedded?'result-detail result-detail-embedded':'results-page result-detail'} data-testid="result-detail-content">
     <header className="result-detail-heading">
       <div><h2>{card.project_name}</h2><p>{card.testers} · {sourceNames[card.source_kind]} · {chineseDate(card.updated_at,true)}</p></div>
       <div className="result-badges"><StateLabel state={card.state}/><ResultVisibility card={card}/></div>
       <div className="row-actions">
-        {writable&&<button className="button" onClick={()=>setVisibility(true)}>可见范围</button>}
-        {canCompile&&<button className="button" disabled={busy} onClick={()=>void action(()=>write(basePath+id+'/compile',{}))}>
+        {embedded&&<Link className="button small" to={basePath+id}>独立页打开</Link>}
+        {writable&&<button className="button small" onClick={()=>setVisibility(true)}>可见范围</button>}
+        {canCompile&&<button className="button small" disabled={busy} onClick={()=>void action(()=>write(basePath+id+'/compile',{}))}>
           {card.state==='failed'?'重新整理':'提交整理'}</button>}
-        {writable&&<button className="button primary" onClick={()=>setEditing(true)}>编辑与补充</button>}
+        {writable&&<button className="button small primary" onClick={()=>setEditing(true)}>编辑与补充</button>}
       </div>
     </header>
     <ErrorMessage error={error}/>
@@ -216,5 +224,9 @@ export function ResultDetailPage({me,id}:{me:Identity;id:string}){
     </Panel>}
     {editing&&<EditResult card={card} close={()=>setEditing(false)}/>}
     {visibility&&<VisibilityForm card={card} close={()=>setVisibility(false)}/>}
-  </section>;
+  </article>;
+}
+
+export function ResultDetailPage({me,id}:{me:Identity;id:string}){
+  return <ResultDetailContent me={me} id={id}/>;
 }

@@ -10,6 +10,7 @@ import { BackupDelegateInviteBanner, BackupDelegatePoolSection, OversightPanel, 
 import { AgentsCompactSection } from './agents';
 import { CreateCustomTemplateModal, type TaskTemplate } from './tuning-templates';
 import { MarkdownDocument } from './markdown-document';
+import { DEFAULT_DUAL_AUDIT_PROMPT, DEFAULT_DUAL_FIX_PROMPT, DualAuditWorkbench } from './tuning-dual-audit';
 
 const STAGE_LABELS: Record<string, string> = {
   single_boot_baseline: '阶段 1 · 单次拉起基线',
@@ -1154,6 +1155,36 @@ function LaunchWorkflowWizard({
   const [reserveOnLaunch, setReserveOnLaunch] = useState<boolean>(false);
   const [drafts, setDrafts] = useState<DraftBranch[]>(defaultMasterOnlyBranches);
   const [wizardTitle, setWizardTitle] = useState<string>('');
+  const [wizardMode, setWizardMode] = useState<'free_collab' | 'dual_audit'>('free_collab');
+  const [dualDevHarness, setDualDevHarness] = useState<'agy' | 'codex' | 'dsh'>('agy');
+  const [dualDevProvider, setDualDevProvider] = useState<string>('');
+  const [dualDevModel, setDualDevModel] = useState<string>('');
+  const [dualDevEffort, setDualDevEffort] = useState<string>('');
+  const [dualDevProject, setDualDevProject] = useState<string>('projects/AM-双核开发');
+  const [dualAuditMode, setDualAuditMode] = useState<'colleague' | 'self'>('colleague');
+  const [dualAuditMemberId, setDualAuditMemberId] = useState<string>('');
+  const [dualAuditNote, setDualAuditNote] = useState<string>('');
+  const [dualAuditAgentId, setDualAuditAgentId] = useState<string>('');
+  const [dualAuditHarness, setDualAuditHarness] = useState<'agy' | 'codex' | 'dsh'>('codex');
+  const [dualAuditProvider, setDualAuditProvider] = useState<string>('');
+  const [dualAuditModel, setDualAuditModel] = useState<string>('');
+  const [dualAuditEffort, setDualAuditEffort] = useState<string>('');
+  const [dualAuditProject, setDualAuditProject] = useState<string>('projects/AM-独立监管审计');
+  const [dualMaxRounds, setDualMaxRounds] = useState<number>(5);
+  const [dualAuditPrompt, setDualAuditPrompt] = useState<string>(DEFAULT_DUAL_AUDIT_PROMPT);
+  const [dualFixPrompt, setDualFixPrompt] = useState<string>(DEFAULT_DUAL_FIX_PROMPT);
+  const [dualPassMarker, setDualPassMarker] = useState<string>('[AUDIT_PASS]');
+  const [dualBlockedMarker, setDualBlockedMarker] = useState<string>('[AUDIT_BLOCKED]');
+  const [dualAdvancedOpen, setDualAdvancedOpen] = useState<boolean>(false);
+  const [dualBindPool, setDualBindPool] = useState<boolean>(false);
+  const dualAuditCatalogQ = useData(
+    `/tuning/codexweb/catalog?agent_id=${encodeURIComponent(dualAuditAgentId || targetAgentId)}&models_only=1`,
+    Boolean(wizardMode === 'dual_audit' && dualAuditMode === 'self' && (dualAuditAgentId || targetAgentId)),
+    0,
+  );
+  const dualAuditModels: ModelsByHarness = (dualAuditAgentId && dualAuditAgentId !== targetAgentId)
+    ? (dualAuditCatalogQ.data?.models_by_harness || {})
+    : modelsByHarness;
   const [rulesEditorOpen, setRulesEditorOpen] = useState<boolean>(false);
   const [rulesText, setRulesText] = useState<string>('');
   const [storageRootText, setStorageRootText] = useState<string>('');
@@ -1317,6 +1348,74 @@ function LaunchWorkflowWizard({
       if (derivedTitle.length < 2) {
         throw new Error('请填写任务标题或在自然语言目标中说明本次任务主题');
       }
+
+      if (wizardMode === 'dual_audit') {
+        const chosenColleagueId = dualAuditMode === 'colleague' ? (dualAuditMemberId || colleagues[0]?.id || '') : '';
+        if (dualAuditMode === 'colleague' && !chosenColleagueId) {
+          throw new Error('请选择一位同事成员担任对抗审计方，或切换为「自己双核互审」模式');
+        }
+        const autoKickDual = fd.get('dual_auto_kickoff') !== 'off';
+        const dualChosenRes = dualBindPool
+          ? resources
+              .filter(r => selectedResources.includes(String(r.node)))
+              .map(r => ({
+                resource_id: r.id,
+                label: r.label,
+                node: r.node,
+                chip: r.chip,
+                cards: Array.isArray(r.cards) ? r.cards : [],
+              }))
+          : [];
+        const dualPayload: Record<string, unknown> = {
+          project_id: String(fd.get('project_id') || defaultProject),
+          title: derivedTitle,
+          workflow_mode: 'dual_audit',
+          target_agent_id: targetAgentId,
+          hardware_profile: dualChosenRes.length
+            ? `候选共享池 (${dualChosenRes.length} 台): ${dualChosenRes.slice(0, 3).map(c => c.label).join(' / ')}`
+            : '双核对抗审计工作区（按需使用本地或授权环境）',
+          candidate_resources: dualChosenRes,
+          objective: {
+            goal_prompt: goalPrompt || derivedTitle,
+            workflow_mode: 'dual_audit',
+            auto_kickoff: autoKickDual,
+            delivery_kind: dualChosenRes.length > 0 ? 'auto' : 'file_artifact',
+          },
+          dual_config: {
+            max_rounds: Math.min(200, Math.max(1, Number(dualMaxRounds) || 5)),
+            audit_prompt: dualAuditPrompt.trim() || DEFAULT_DUAL_AUDIT_PROMPT,
+            fix_prompt: dualFixPrompt.trim() || DEFAULT_DUAL_FIX_PROMPT,
+            pass_marker: dualPassMarker.trim() || '[AUDIT_PASS]',
+            blocked_marker: dualBlockedMarker.trim() || '[AUDIT_BLOCKED]',
+            dev_harness: dualDevHarness,
+            dev_agent_id: targetAgentId,
+            dev_llm_provider: dualDevProvider,
+            dev_llm_model: dualDevModel,
+            dev_reasoning_effort: dualDevEffort,
+            dev_project_path: dualDevProject.trim() || 'projects/AM-双核开发',
+            dev_skills: [],
+            audit_mode: dualAuditMode,
+            ...(dualAuditMode === 'colleague' ? {
+              audit_member_id: chosenColleagueId,
+              audit_note: dualAuditNote.trim(),
+            } : {
+              audit_agent_id: dualAuditAgentId || targetAgentId,
+            }),
+            audit_harness: dualAuditHarness,
+            audit_llm_provider: dualAuditProvider,
+            audit_llm_model: dualAuditModel,
+            audit_reasoning_effort: dualAuditEffort,
+            audit_project_path: dualAuditProject.trim() || 'projects/AM-独立监管审计',
+            audit_skills: [],
+          },
+        };
+        const resDual = await api('/tuning/workflows', 'POST', dualPayload);
+        await cache.invalidateQueries({ queryKey: ['hub'] });
+        onClose();
+        if (resDual.workflow?.id) go(`/tuning/${resDual.workflow.id}`);
+        return;
+      }
+
       const modelName = String(fd.get('model_name') || '').trim();
       const fwName = String(fd.get('framework_name') || '').trim();
       const customNotes = String(fd.get('custom_notes') || '').trim();
@@ -1401,6 +1500,16 @@ function LaunchWorkflowWizard({
       const bTps = String(fd.get('base_tps') || '').trim();
       const hasBaseline = Boolean(bTtft || bTpot || bTps);
 
+      const offlineGoalHint = /(?:禁止联网|禁止登录|不要登录|不得联网|不得登录|本地目录|离线|不依赖远端|只读当前目录|CSV)/i.test(`${goalPrompt}\n${customNotes}`);
+      const isInferenceGoal = Boolean(
+        chosenResObjs.length > 0
+        || optTtft != null
+        || optTpot != null
+        || optTps != null
+        || /(?:910[bc]|npu|gpu|vllm|sglang|deepinfer|triton|ascend|推理框架|镜像|docker|吞吐|ttft|tpot)/i.test(`${goalPrompt}\n${modelName}\n${fwName}`),
+      );
+      const isOfflineLocalTask = chosenResObjs.length === 0 && (offlineGoalHint || !isInferenceGoal);
+
       const objectivePayload: Record<string, unknown> = {
         goal_prompt: goalPrompt,
         ...(optTtft != null ? { ttft_ms: optTtft } : {}),
@@ -1408,6 +1517,8 @@ function LaunchWorkflowWizard({
         ...(optTps != null ? { throughput_tps: optTps } : {}),
         ...(accuracyGate ? { accuracy_gate: accuracyGate } : {}),
         custom_notes: customNotes,
+        auto_kickoff: Boolean(autoKickoff),
+        delivery_kind: isOfflineLocalTask ? 'file_artifact' : 'auto',
       };
 
       const payload: Record<string, unknown> = {
@@ -1421,7 +1532,7 @@ function LaunchWorkflowWizard({
           ? (chosenResObjs.length <= 3
               ? `候选共享池: ${chosenResObjs.map(c => `${c.label}(${c.node})`).join(' / ')}`.slice(0, 500)
               : `候选共享池 (${chosenResObjs.length} 台): ${chosenResObjs.slice(0, 3).map(c => c.label).join(' / ')} 等`.slice(0, 500))
-          : '通用协作（按需动态借用算力）',
+          : (isOfflineLocalTask ? '本地离线工作区（不占用远端算力）' : '通用协作（按需动态借用算力）'),
         target_agent_id: targetAgentId,
         candidate_resources: chosenResObjs,
         objective: objectivePayload,
@@ -1454,25 +1565,46 @@ function LaunchWorkflowWizard({
           optTpot != null ? `TPOT <= ${optTpot}ms` : '',
           optTps != null ? `TPS >= ${optTps}` : '',
         ].filter(Boolean).join('，');
+        const hasSubBranches = activeDrafts.some(d => d.branch_key !== 'lead');
+        const envLine = isOfflineLocalTask
+          ? '- 执行边界：本地离线工作区任务，严格在允许的本地目录内完成读写与验证，严禁擅自联网或登录外部机器'
+          : (modelName || fwName
+              ? `- 指定模型/框架提示：${modelName || '自动探测'} / ${fwName || '自动识别'}`
+              : '- 环境与技术栈：未写死，请结合目标机器架构、权重与现有工具链自主选型');
+        const actionDirective = hasSubBranches
+          ? '请立即拆解方案并通过 `tuning_dispatch_branch` 向对应子任务下发首轮可执行指令（切勿仅输出口头规划就停在待命态）'
+          : '当前仅组装了主控节点，请直接自主开始诊断、修复与验证，或按需调用 `tuning_decide(action="add_branch", ...)` 创建独立执行分支推进，务必产生实质下一步动作与可复验证据';
         const prompt = [
-          `你是 AgentMesh A2A 协作主控（Harness=DSH）。新任务「${payload.title}」已启动，请用简洁中文（200字内，首轮仅输出文字规划、暂不调用外部工具）直接给出首轮执行与探测方案：`,
+          `你是 AgentMesh A2A 协作主控（Harness=DSH）。新任务「${payload.title}」已启动，${actionDirective}：`,
           `- 用户自然语言目标与指令：${goalPrompt || derivedTitle}`,
-          ...(modelName || fwName ? [`- 指定模型/框架提示：${modelName || '自动探测'} / ${fwName || '自动识别'}`] : ['- 环境与技术栈：未写死，请优先登录目标机器探测架构、权重与现有工具链后自主选型']),
-          `- 候选共享算力池：${payload.hardware_profile}`,
+          envLine,
+          ...(!isOfflineLocalTask ? [`- 候选共享算力池：${payload.hardware_profile}`] : []),
           `- 已组装模块：${activeDrafts.map(d => `${d.branch_key}[${d.title}·${d.harness.toUpperCase()}·skills:${d.skills.join('+')}]`).join(' | ')}`,
           ...(numericSummary ? [`- 附加量化目标：${numericSummary}`] : []),
           ...(accuracyGate ? [`- 质量/精度要求：${accuracyGate}`] : []),
           ...(customNotes ? [`- 补充约束：${customNotes}`] : []),
         ].join('\n');
         const createdLead = Array.isArray(res.branches) ? res.branches.find((b: Row) => b.branch_key === 'lead') : null;
-        await api(`/tuning/workflows/${res.workflow.id}/control`, 'POST', {
-          action: 'dispatch_dsh',
-          branch_key: 'lead',
-          expected_objective_version: Number(res.workflow?.objective_version || 1),
-          expected_branch_epoch: Number(createdLead?.epoch || 1),
-          run_label: '主控首轮规划 · DSH',
-          prompt,
-        }).catch(() => {});
+        try {
+          await api(`/tuning/workflows/${res.workflow.id}/control`, 'POST', {
+            action: 'dispatch_dsh',
+            branch_key: 'lead',
+            expected_objective_version: Number(res.workflow?.objective_version || 1),
+            expected_branch_epoch: Number(createdLead?.epoch || 1),
+            run_label: '主控首轮启动与推进 · DSH',
+            prompt,
+          });
+        } catch (kickoffErr: any) {
+          try {
+            sessionStorage.setItem(`am_kickoff_err_${res.workflow.id}`, JSON.stringify({
+              message: String(kickoffErr?.message || kickoffErr || '首轮自动派发失败'),
+              prompt,
+              expected_objective_version: Number(res.workflow?.objective_version || 1),
+              expected_branch_epoch: Number(createdLead?.epoch || 1),
+              at: new Date().toISOString(),
+            }));
+          } catch { /* ignore storage quota */ }
+        }
       }
       await cache.invalidateQueries({ queryKey: ['hub'] });
       onClose();
@@ -1486,9 +1618,327 @@ function LaunchWorkflowWizard({
 
   return (
     <>
-      <TuningModal title="发起协作任务（A2A 多智能体编排）" ariaLabel="发起任务" wide busy={busy} onClose={onClose}>
+      <TuningModal title={wizardMode === 'dual_audit' ? '发起双核对抗审计任务（开发 ⇄ 审计）' : '发起协作任务（A2A 多智能体编排）'} ariaLabel="发起任务" wide busy={busy} onClose={onClose}>
         <form onSubmit={onCreate}>
           <div className="dialog-body">
+            {/* Mode Switcher: Free Collab vs Dual-Core Adversarial Audit */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: 10, marginBottom: 14 }} data-testid="wizard-mode-switcher">
+              <button
+                type="button"
+                data-testid="mode-free-collab"
+                onClick={() => setWizardMode('free_collab')}
+                style={{
+                  textAlign: 'left',
+                  padding: '10px 12px',
+                  borderRadius: 10,
+                  border: wizardMode === 'free_collab' ? '2px solid #4f46e5' : '1px solid #d9d9e6',
+                  background: wizardMode === 'free_collab' ? '#f5f3ff' : '#fff',
+                  cursor: 'pointer',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 4,
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <strong style={{ fontSize: '.88rem', color: '#1e1b4b' }}>🤖 自由协作（主控 + 多子任务）</strong>
+                  {wizardMode === 'free_collab' && <span className="tuning-pill formal">当前已选</span>}
+                </div>
+                <span className="muted" style={{ fontSize: '.75rem', lineHeight: 1.4 }}>
+                  主控 Lead 统筹拆解 + 自由增删多路并行子任务 + 可选独立监管，适合复杂长程工程与算力编排。
+                </span>
+              </button>
+              <button
+                type="button"
+                data-testid="mode-dual-audit"
+                onClick={() => setWizardMode('dual_audit')}
+                style={{
+                  textAlign: 'left',
+                  padding: '10px 12px',
+                  borderRadius: 10,
+                  border: wizardMode === 'dual_audit' ? '2px solid #7c3aed' : '1px solid #d9d9e6',
+                  background: wizardMode === 'dual_audit' ? '#faf5ff' : '#fff',
+                  cursor: 'pointer',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 4,
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <strong style={{ fontSize: '.88rem', color: '#4c1d95' }}>⚔️ 双核对抗审计（开发 ⇄ 审计）</strong>
+                  {wizardMode === 'dual_audit' && <span className="tuning-pill overlay">当前已选</span>}
+                </div>
+                <span className="muted" style={{ fontSize: '.75rem', lineHeight: 1.4 }}>
+                  类 CodexWeb 双核闭环，无需主控与子任务：自己负责开发，邀请同事（或另一核）负责独立对抗审计，逐轮交替直至通过。
+                </span>
+              </button>
+            </div>
+
+            {wizardMode === 'dual_audit' ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }} data-testid="dual-audit-wizard-body">
+                {/* Dual Section 1: Project + Goal */}
+                <div className="tuning-form-section">
+                  <div className="tuning-form-section-title">
+                    <span>1. 任务目标与归属项目</span>
+                  </div>
+                  <div className="tuning-form-grid">
+                    <Field label="任务标题（留空则自动取目标首句）">
+                      <input
+                        name="title"
+                        value={wizardTitle}
+                        onChange={e => setWizardTitle(e.target.value)}
+                        placeholder="例如：修复 CSV 导出脚本并通过严格边界对抗验收"
+                        data-testid="dual-wizard-title"
+                      />
+                    </Field>
+                    <Field label="归属 AgentMesh 项目">
+                      <select name="project_id" defaultValue={defaultProject} required>
+                        {me.projects.map(p => <option value={p.id} key={p.id}>{p.name}</option>)}
+                      </select>
+                    </Field>
+                  </div>
+                  <Field
+                    label="自然语言任务目标与交付要求"
+                    hint="第 1 轮开发方将按此目标完成实现与自测，随后系统自动转交审计方逐项对抗验收"
+                  >
+                    <textarea
+                      name="goal_prompt"
+                      rows={4}
+                      placeholder="清晰描述你要开发或调优的目标、约束、验收标准与证据要求…"
+                      required
+                      data-testid="dual-wizard-goal"
+                    />
+                  </Field>
+                </div>
+
+                {/* Dual Section 2: Developer & Auditor Dual Cards */}
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: 12 }}>
+                  {/* Dev Role */}
+                  <div className="tuning-form-section" style={{ margin: 0, borderColor: '#c7d2fe', background: '#fafbff' }}>
+                    <div className="tuning-form-section-title">
+                      <span>💻 2A. 开发方（由您 @{me.member?.id} 负责开发）</span>
+                    </div>
+                    <Field label="开发方 CodexWeb 实例">
+                      {instances.length > 0 ? (
+                        <select value={targetAgentId} onChange={e => { setTargetAgentId(e.target.value); setDualDevModel(''); setDualDevEffort(''); }} required data-testid="dual-dev-agent">
+                          {instances.map(inst => (
+                            <option value={inst.id} key={inst.id}>
+                              [{inst.kind === 'external' ? '外部' : '托管'}] {inst.name}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <div className="tuning-pill warn">暂无可用 CodexWeb 实例，请先前往「智能体」页添加</div>
+                      )}
+                    </Field>
+                    <Field label="开发方 Harness">
+                      <select
+                        value={dualDevHarness}
+                        onChange={e => {
+                          const nextH = e.target.value as 'agy' | 'codex' | 'dsh';
+                          setDualDevHarness(nextH);
+                          setDualDevProvider('');
+                          setDualDevModel('');
+                          setDualDevEffort('');
+                          if (dualAuditMode === 'self' && dualAuditHarness === nextH) {
+                            setDualAuditHarness(nextH === 'agy' ? 'codex' : 'agy');
+                          }
+                        }}
+                        data-testid="dual-dev-harness"
+                      >
+                        <option value="agy">Antigravity (AGY · 推荐开发核)</option>
+                        <option value="codex">Codex (GPT)</option>
+                        <option value="dsh">DSH (DeepSeek)</option>
+                      </select>
+                    </Field>
+                    <HarnessModelEffortPicker
+                      harness={dualDevHarness}
+                      modelsByHarness={modelsByHarness}
+                      model={dualDevModel}
+                      effort={dualDevEffort}
+                      loading={catalogQ.isLoading}
+                      disabled={busy}
+                      testIdPrefix="dual-dev-picker"
+                      onChange={next => {
+                        setDualDevProvider(next.llm_provider);
+                        setDualDevModel(next.llm_model);
+                        setDualDevEffort(next.reasoning_effort);
+                      }}
+                    />
+                    <Field label="开发工作区 Project 目录（AM- 规范复用）">
+                      <input value={dualDevProject} onChange={e => setDualDevProject(e.target.value)} placeholder="projects/AM-双核开发" />
+                    </Field>
+                  </div>
+
+                  {/* Audit Role */}
+                  <div className="tuning-form-section" style={{ margin: 0, borderColor: '#ddd6fe', background: '#fcfaff' }}>
+                    <div className="tuning-form-section-title">
+                      <span>🛡️ 2B. 对抗审计方（独立验收、挑刺、打回整改）</span>
+                    </div>
+                    <div style={{ display: 'flex', gap: 6, marginBottom: 8 }}>
+                      <button
+                        type="button"
+                        className={`dag-mini-btn ${dualAuditMode === 'colleague' ? 'primary' : ''}`}
+                        onClick={() => setDualAuditMode('colleague')}
+                        data-testid="dual-audit-mode-colleague"
+                      >
+                        👥 邀请同事负责审计（推荐）
+                      </button>
+                      <button
+                        type="button"
+                        className={`dag-mini-btn ${dualAuditMode === 'self' ? 'primary' : ''}`}
+                        onClick={() => setDualAuditMode('self')}
+                        data-testid="dual-audit-mode-self"
+                      >
+                        ⚡ 自己双核互审
+                      </button>
+                    </div>
+
+                    {dualAuditMode === 'colleague' ? (
+                      <>
+                        <Field
+                          label="邀请同事成员担任审计方"
+                          hint="系统将向该同事发送站内通知与邮件邀请；同事接收时自选其托管/外部 CodexWeb 与模型（隐私完全隔离），第 1 轮开发不阻塞立即开工"
+                        >
+                          <select
+                            value={dualAuditMemberId || colleagues[0]?.id || ''}
+                            onChange={e => setDualAuditMemberId(e.target.value)}
+                            data-testid="dual-audit-colleague-select"
+                          >
+                            {colleagues.length === 0 ? (
+                              <option value="">当前组织暂无其他同事成员（请切为「自己双核互审」）</option>
+                            ) : (
+                              colleagues.map(m => (
+                                <option key={m.id} value={m.id}>{m.name} (@{m.id})</option>
+                              ))
+                            )}
+                          </select>
+                        </Field>
+                        <Field label="给审计同事的邀请说明（可选）">
+                          <input
+                            value={dualAuditNote}
+                            onChange={e => setDualAuditNote(e.target.value)}
+                            placeholder="例如：请严格做边界用例对抗测试与数据复算，发现问题直接打回"
+                            data-testid="dual-audit-colleague-note"
+                          />
+                        </Field>
+                        <Field label="建议同事使用的审计 Harness（同事接收时可自由调整）">
+                          <select value={dualAuditHarness} onChange={e => setDualAuditHarness(e.target.value as 'agy' | 'codex' | 'dsh')}>
+                            <option value="codex">Codex (GPT · 推荐审计核)</option>
+                            <option value="agy">Antigravity (AGY)</option>
+                            <option value="dsh">DSH (DeepSeek)</option>
+                          </select>
+                        </Field>
+                      </>
+                    ) : (
+                      <>
+                        <Field label="审计方 CodexWeb 实例">
+                          <select
+                            value={dualAuditAgentId || targetAgentId}
+                            onChange={e => { setDualAuditAgentId(e.target.value); setDualAuditModel(''); setDualAuditEffort(''); }}
+                            data-testid="dual-audit-self-agent"
+                          >
+                            {instances.map(inst => (
+                              <option value={inst.id} key={inst.id}>
+                                [{inst.kind === 'external' ? '外部' : '托管'}] {inst.name}
+                              </option>
+                            ))}
+                          </select>
+                        </Field>
+                        <Field label="审计方 Harness（建议与开发方异构）">
+                          <select
+                            value={dualAuditHarness}
+                            onChange={e => {
+                              setDualAuditHarness(e.target.value as 'agy' | 'codex' | 'dsh');
+                              setDualAuditProvider('');
+                              setDualAuditModel('');
+                              setDualAuditEffort('');
+                            }}
+                            data-testid="dual-audit-self-harness"
+                          >
+                            <option value="codex">Codex (GPT · 推荐审计核)</option>
+                            <option value="agy">Antigravity (AGY)</option>
+                            <option value="dsh">DSH (DeepSeek)</option>
+                          </select>
+                        </Field>
+                        <HarnessModelEffortPicker
+                          harness={dualAuditHarness}
+                          modelsByHarness={dualAuditModels}
+                          model={dualAuditModel}
+                          effort={dualAuditEffort}
+                          loading={dualAuditCatalogQ.isLoading}
+                          disabled={busy}
+                          testIdPrefix="dual-audit-picker"
+                          onChange={next => {
+                            setDualAuditProvider(next.llm_provider);
+                            setDualAuditModel(next.llm_model);
+                            setDualAuditEffort(next.reasoning_effort);
+                          }}
+                        />
+                        <Field label="审计工作区 Project 目录">
+                          <input value={dualAuditProject} onChange={e => setDualAuditProject(e.target.value)} placeholder="projects/AM-独立监管审计" />
+                        </Field>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {/* Dual Section 3: Alternation Rounds & Protocol */}
+                <div className="tuning-form-section">
+                  <div className="tuning-form-section-title">
+                    <span>3. 交替闭环轮次与自动验收协议</span>
+                    <button type="button" className="dag-mini-btn" onClick={() => setDualAdvancedOpen(v => !v)}>
+                      {dualAdvancedOpen ? '收起高级协议' : '自定义审计/整改提示词与标记'}
+                    </button>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <span style={{ fontSize: '.82rem', fontWeight: 600 }}>最大交替轮次：</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={200}
+                      value={dualMaxRounds}
+                      onChange={e => setDualMaxRounds(Math.max(1, Math.min(200, Number(e.target.value) || 5)))}
+                      style={{ width: 80 }}
+                      data-testid="dual-wizard-max-rounds"
+                    />
+                    {[3, 5, 10, 20, 50].map(n => (
+                      <button key={n} type="button" className={`dag-mini-btn ${dualMaxRounds === n ? 'primary' : ''}`} onClick={() => setDualMaxRounds(n)}>
+                        {n} 轮
+                      </button>
+                    ))}
+                    <span className="muted" style={{ fontSize: '.76rem' }}>
+                      通过标记 <code>{dualPassMarker}</code> · 阻塞标记 <code>{dualBlockedMarker}</code>
+                    </span>
+                  </div>
+                  {dualAdvancedOpen && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 }}>
+                      <div className="tuning-form-grid">
+                        <Field label="审计通过标记（单独一行即闭环通过）">
+                          <input value={dualPassMarker} onChange={e => setDualPassMarker(e.target.value)} />
+                        </Field>
+                        <Field label="硬阻塞标记（单独一行即暂停待拍板）">
+                          <input value={dualBlockedMarker} onChange={e => setDualBlockedMarker(e.target.value)} />
+                        </Field>
+                      </div>
+                      <Field label="对抗审计提示词（开发 → 审计时自动附带）">
+                        <textarea rows={4} value={dualAuditPrompt} onChange={e => setDualAuditPrompt(e.target.value)} />
+                      </Field>
+                      <Field label="开发整改提示词（审计 → 开发时自动附带）">
+                        <textarea rows={2} value={dualFixPrompt} onChange={e => setDualFixPrompt(e.target.value)} />
+                      </Field>
+                    </div>
+                  )}
+                  {resources.length > 0 && (
+                    <label className="checkline" style={{ marginTop: 8 }}>
+                      <input type="checkbox" checked={dualBindPool} onChange={e => setDualBindPool(e.target.checked)} />
+                      <span>需要绑定远端共享算力池（默认纯本地/工作区执行；勾选后可使用候选池 {selectedResources.length}/{resources.length} 台算力机）</span>
+                    </label>
+                  )}
+                </div>
+                <ErrorMessage error={err} />
+              </div>
+            ) : (
+            <>
             {/* Section 1: Target CodexWeb (Managed OR External) + Live Skills Discovery */}
             <div className="tuning-form-section">
               <div className="tuning-form-section-title">
@@ -2161,11 +2611,17 @@ function LaunchWorkflowWizard({
               )}
             </div>
             <ErrorMessage error={err} />
+            </>
+            )}
           </div>
           <div className="dialog-foot">
             <button type="button" className="button" onClick={onClose} disabled={busy}>取消</button>
             <button type="submit" className="button primary" data-testid="wizard-submit-btn" disabled={busy}>
-              {busy ? '正在编排并下发…' : '发起任务并按 Harness 下发'}
+              {busy
+                ? '正在启动…'
+                : wizardMode === 'dual_audit'
+                  ? (dualAuditMode === 'colleague' ? '发起双核对抗审计并邀请同事' : '立即启动双核对抗审计')
+                  : '发起任务并按 Harness 下发'}
             </button>
           </div>
         </form>
@@ -2605,16 +3061,60 @@ export function TuningListPage({ me }: { me: Identity }) {
         });
       }
     }
-    if (wf.status === 'running' && wf.closeout_state?.oversight_hold && (wfCanManage || wfPerms.can_submit_oversight_message)) {
+    const coSt = wf.closeout_state;
+    const coStatus = String(coSt?.status || 'not_started');
+    const coReceipt: Row | null = coSt?.last_dispatch_receipt || null;
+    const coOwnerKey = String(coSt?.owner_branch_key || coReceipt?.branch_key || '');
+    const coOwnerBranch = coOwnerKey ? branches.find(b => String(b.branch_key) === coOwnerKey) : null;
+    const coBindOnly = String(coReceipt?.dispatch_capability || '') === 'bind_only_manual_start';
+    const coDispatched = Boolean(coReceipt && (coReceipt.dispatch_id || coReceipt.acked_at || coReceipt.attempt));
+    const coInProgressDispatched = coStatus === 'in_progress' && coDispatched && !coBindOnly;
+    const coOwnerActiveOrQueued = Boolean(
+      coOwnerBranch && (
+        ['running', 'waiting_answer'].includes(String(coOwnerBranch.status || ''))
+        || coOwnerBranch.session_active === true
+      ),
+    ) || Boolean(wf.liveness?.state === 'active' && Number(wf.liveness?.pending_dispatches || 0) > 0);
+    const coNeedsHumanDispatch = !coInProgressDispatched || (
+      wf.liveness?.state === 'stalled_no_workers'
+      || (wf.liveness?.state === 'idle_no_sessions' && !coOwnerActiveOrQueued)
+    );
+
+    if (wf.status === 'running' && coSt?.oversight_hold && (wfCanManage || wfPerms.can_submit_oversight_message)) {
       pendingActions.push({
         key: `co-review-${wf.id}`, severity: 'formal', label: `TASK-${wf.task_number} 收尾待复核`,
         to: `/tuning/${wf.id}?tab=oversight`,
       });
-    } else if (wfCanManage && wf.status === 'running' && wf.goal_evaluation?.met && wf.closeout_state?.required_for_delivery && !wf.closeout_state?.ready_for_delivery) {
+    } else if (wfCanManage && wf.status === 'running' && wf.goal_evaluation?.met && coSt?.required_for_delivery && !coSt?.ready_for_delivery) {
+      if (coBindOnly && coStatus === 'in_progress') {
+        pendingActions.push({
+          key: `co-${wf.id}`,
+          severity: 'warn',
+          label: `TASK-${wf.task_number} 收尾已绑定 ${coOwnerKey || '分支'}，待手动启动会话`,
+          to: `/tuning/${wf.id}?closeout=1`,
+        });
+      } else if (coStatus === 'invalidated') {
+        pendingActions.push({
+          key: `co-${wf.id}`,
+          severity: 'warn',
+          label: `TASK-${wf.task_number} 旧收尾已失效，待重新派发收尾`,
+          to: `/tuning/${wf.id}?closeout=1`,
+        });
+      } else if (coNeedsHumanDispatch) {
+        pendingActions.push({
+          key: `co-${wf.id}`,
+          severity: 'formal',
+          label: coStatus === 'in_progress'
+            ? `TASK-${wf.task_number} 交付收尾中断/未派发 (${coSt.completed_steps || 0}/3)，点此处理`
+            : `TASK-${wf.task_number} 目标已达标，待派发交付收尾`,
+          to: `/tuning/${wf.id}?closeout=1`,
+        });
+      }
+    } else if (wfCanManage && wf.status === 'running' && wf.goal_evaluation?.met && coSt?.status === 'completed' && !coSt?.oversight_hold && coSt?.ready_for_delivery) {
       pendingActions.push({
-        key: `co-${wf.id}`,
+        key: `co-ready-${wf.id}`,
         severity: 'formal',
-        label: `TASK-${wf.task_number} 目标已达标，待交付收尾`,
+        label: `TASK-${wf.task_number} 收尾已完成 (${coSt.rounds_count || 0}轮)，待人工审阅验收`,
         to: `/tuning/${wf.id}?closeout=1`,
       });
     }
@@ -2654,8 +3154,18 @@ export function TuningListPage({ me }: { me: Identity }) {
       });
     }
     const actionableWaits = openWaits.filter(w => wfCanManage || wfEditableSet.has(String(w.to_branch)));
-    if (actionableWaits.length > 0) {
-      pendingActions.push({ key: `w-${wf.id}`, severity: 'warn', label: `TASK-${wf.task_number} 有 ${actionableWaits.length} 条跨分支提问待回复`, to: `/tuning/${wf.id}?tab=waits` });
+    const humanEscalations = actionableWaits.filter(w => String(w.to_branch) === 'human');
+    const otherWaits = actionableWaits.filter(w => String(w.to_branch) !== 'human');
+    if (humanEscalations.length > 0) {
+      pendingActions.push({
+        key: `w-human-${wf.id}`,
+        severity: 'danger',
+        label: `🚨 TASK-${wf.task_number} 有 ${humanEscalations.length} 项阻塞/熔断待人工确认`,
+        to: `/tuning/${wf.id}?tab=waits`,
+      });
+    }
+    if (otherWaits.length > 0) {
+      pendingActions.push({ key: `w-${wf.id}`, severity: 'warn', label: `TASK-${wf.task_number} 有 ${otherWaits.length} 条跨分支提问待回复`, to: `/tuning/${wf.id}?tab=waits` });
     }
   }
 
@@ -2729,9 +3239,14 @@ export function TuningListPage({ me }: { me: Identity }) {
                     <div className="wf-list-main">
                       <div className="wf-list-title-line">
                         <span className="tuning-pill formal">AM·TASK-{wf.task_number}</span>
-                        {wf.status === 'running' && wf.liveness?.state === 'stalled_no_workers' ? (
+                        {obj.workflow_mode === 'dual_audit' && (
+                          <span className="tuning-pill overlay" data-testid={`wf-mode-${wf.task_number}`}>
+                            ⚔️ 双核对抗审计 · 第 {obj.dual_loop?.round || 1}/{obj.dual_loop?.max_rounds || 5} 轮
+                          </span>
+                        )}
+                        {wf.status === 'running' && obj.workflow_mode !== 'dual_audit' && wf.liveness?.state === 'stalled_no_workers' ? (
                           <span className="tuning-pill danger" data-testid={`wf-liveness-${wf.task_number}`}>⚠️ 无活跃分支·已停摆</span>
-                        ) : wf.status === 'running' && wf.liveness?.state === 'idle_no_sessions' ? (
+                        ) : wf.status === 'running' && obj.workflow_mode !== 'dual_audit' && wf.liveness?.state === 'idle_no_sessions' ? (
                           <span className="tuning-pill warn" data-testid={`wf-liveness-${wf.task_number}`}>⏸️ 全员待命·0 会话运行</span>
                         ) : (
                           <Badge value={wf.status === 'completed' ? 'accepted' : wf.status === 'waiting_review' ? 'in_review' : wf.status === 'paused' ? 'blocked' : 'in_progress'} />
@@ -2741,7 +3256,9 @@ export function TuningListPage({ me }: { me: Identity }) {
                         )}
                         {wfAccessRole === 'assignee' && (
                           <span className="tuning-pill formal" data-testid={`wf-role-${wf.task_number}`}>
-                            👤 子任务协作{(wfPerms.owned_branch_keys || []).length ? ` (${wfPerms.owned_branch_keys.join(',')})` : ' (待接收)'}
+                            {obj.workflow_mode === 'dual_audit'
+                              ? `⚔️ 双核审计方${(wfPerms.owned_branch_keys || []).includes('audit') ? '' : ' (待接收)'}`
+                              : `👤 子任务协作${(wfPerms.owned_branch_keys || []).length ? ` (${wfPerms.owned_branch_keys.join(',')})` : ' (待接收)'}`}
                           </span>
                         )}
                         {wfAccessRole === 'assignee_overseer' && (
@@ -2758,8 +3275,18 @@ export function TuningListPage({ me }: { me: Identity }) {
                           <span className="tuning-pill overlay">收尾完成 ({wf.closeout_state.rounds_count}轮)</span>
                         )}
                         {wf.status === 'running' && wf.goal_evaluation?.met && wf.closeout_state?.required_for_delivery && !wf.closeout_state?.ready_for_delivery && (
-                          <span className="tuning-pill warn">
-                            {wf.closeout_state?.oversight_hold ? '收尾待复核' : wf.closeout_state?.status === 'in_progress' ? `收尾中 ${wf.closeout_state.completed_steps}/3` : '待交付收尾'}
+                          <span
+                            className={`tuning-pill ${wf.closeout_state?.oversight_hold ? 'warn' : wf.closeout_state?.status === 'in_progress' && wf.closeout_state?.last_dispatch_receipt ? 'formal' : 'warn'}`}
+                            data-testid={`wf-closeout-pill-${wf.task_number}`}
+                            title={String(wf.closeout_state?.last_dispatch_receipt?.summary || (wf.closeout_state?.status === 'in_progress' ? '交付收尾执行中' : '等待派发交付收尾'))}
+                          >
+                            {wf.closeout_state?.oversight_hold
+                              ? '收尾待复核'
+                              : wf.closeout_state?.status === 'in_progress'
+                                ? `收尾${wf.closeout_state?.last_dispatch_receipt ? '执行中' : '中'} ${wf.closeout_state.completed_steps}/3${wf.closeout_state?.owner_branch_key ? ` · ${wf.closeout_state.owner_branch_key}` : ''}`
+                                : wf.closeout_state?.status === 'invalidated'
+                                  ? '旧收尾已失效'
+                                  : '待交付收尾'}
                           </span>
                         )}
                         {qDies > 0 && <span className="tuning-pill danger">隔离冻结 {qDies} 卡</span>}
@@ -3393,6 +3920,38 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
     }
   }
 
+  if (obj.workflow_mode === 'dual_audit') {
+    return (
+      <DualAuditWorkbench
+        me={me}
+        wf={wf}
+        branches={branches}
+        events={events}
+        members={orgMembers}
+        pool={pool}
+        busy={busy}
+        notice={notice}
+        actionErr={actionErr}
+        canManageWorkflow={canManageWorkflow}
+        canDeleteWorkflow={perms.can_delete_workflow === true}
+        onRunControl={async (body, okMsg) => runControl(body, okMsg)}
+        onDeleteWorkflow={async () => {
+          if (!window.confirm(`确认删除双核对抗审计任务 AM·TASK-${wf.task_number}（${wf.title}）？`)) return;
+          setBusy(true);
+          try {
+            await api(`/tuning/workflows/${wf.id}`, 'DELETE');
+            await cache.invalidateQueries({ queryKey: ['hub'] });
+            go('/agents');
+          } catch (e) {
+            setActionErr(e);
+          } finally {
+            setBusy(false);
+          }
+        }}
+      />
+    );
+  }
+
   return (
     <section className="tuning-detail-page">
       <PageHead
@@ -3704,6 +4263,8 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
       {/* Prominent Top Alert Banner when workflow is paused, stalled (0 active workers/sessions), has open A2A waits/blockers, or quarantined dies */}
       {(() => {
         const openWaitsList = waits.filter(w => w.status === 'open');
+        const humanEscalationWaits = openWaitsList.filter(w => String(w.to_branch) === 'human');
+        const topHumanWait = humanEscalationWaits[0] || null;
         const quarantinedList = branches.filter(b => b.status === 'quarantined' || Number(b.quarantined_leases_count || 0) > 0);
         const latestPauseEv = events.find(ev => ev.kind === 'force_paused' || ev.kind === 'guardrail_review_requested') || null;
         const pauseReason = String(latestPauseEv?.detail_json?.reason || '').trim()
@@ -3712,15 +4273,24 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
         const isStalledNoWorkers = wf.status === 'running' && liveness.state === 'stalled_no_workers';
         const isIdleNoSessions = wf.status === 'running' && liveness.state === 'idle_no_sessions';
         const cancelledTrunks: Row[] = Array.isArray(liveness.cancelled_primary_trunks) ? liveness.cancelled_primary_trunks : [];
+        const recoverableTrunks: Row[] = Array.isArray(liveness.recoverable_primary_trunks) && liveness.recoverable_primary_trunks.length
+          ? liveness.recoverable_primary_trunks
+          : cancelledTrunks;
         const leadBranch = branches.find(b => b.role === 'master' || b.track === 'lead') || null;
+        let kickoffErrInfo: { message?: string; prompt?: string } | null = null;
+        try {
+          const rawKe = sessionStorage.getItem(`am_kickoff_err_${wf.id}`);
+          if (rawKe) kickoffErrInfo = JSON.parse(rawKe);
+        } catch { /* ignore */ }
         if (
           wf.status !== 'paused'
           && openWaitsList.length === 0
           && quarantinedList.length === 0
           && !isStalledNoWorkers
           && !isIdleNoSessions
+          && !kickoffErrInfo
         ) return null;
-        const tone = wf.status === 'paused' || quarantinedList.length > 0 || isStalledNoWorkers ? 'danger' : 'warn';
+        const tone = wf.status === 'paused' || quarantinedList.length > 0 || isStalledNoWorkers || Boolean(topHumanWait) || Boolean(kickoffErrInfo) ? 'danger' : 'warn';
         return (
           <div className={`wf-status-banner tone-${tone}`} data-testid="wf-status-banner" role="alert">
             <div className="wf-status-banner-main">
@@ -3748,6 +4318,15 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
                     {String(quarantinedList[0].quarantine_reason || quarantinedList[0].last_summary || '请点击对应节点完成远端核查并放卡')}
                   </div>
                 </>
+              ) : kickoffErrInfo ? (
+                <>
+                  <div className="wf-status-banner-head">
+                    <strong>⚠️ 首轮自动启动派发失败（仅建立了任务与会话，尚未执行）</strong>
+                  </div>
+                  <div className="wf-status-banner-body" data-testid="wf-kickoff-error">
+                    失败原因：{String(kickoffErrInfo.message || '首轮派发被拒绝或超时')}。请点击右侧立即重试首轮启动。
+                  </div>
+                </>
               ) : isStalledNoWorkers ? (
                 <>
                   <div className="wf-status-banner-head">
@@ -3757,8 +4336,69 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
                     )}
                   </div>
                   <div className="wf-status-banner-body" data-testid="wf-stall-reason">
-                    {String(cancelledTrunks[0]?.reason || leadBranch?.last_summary || '所有子任务执行分支已停止，请恢复主干执行分支或新增子任务后唤醒主控继续推进。').slice(0, 320)}
+                    {String(recoverableTrunks[0]?.reason || leadBranch?.last_summary || '所有子任务执行分支已停止，请恢复主干执行分支或新增子任务后唤醒主控继续推进。').slice(0, 320)}
                   </div>
+                </>
+              ) : topHumanWait ? (
+                <>
+                  <div className="wf-status-banner-head">
+                    <strong>
+                      {String(topHumanWait.kind) === 'auto_stall_escalation'
+                        ? '🛑 防空转自动熔断：连续多轮无新实验产出，已暂停自动唤醒并等待您确认决策'
+                        : '🚨 主控遇到外部硬阻塞，已暂停推进并等待您的人工确认与指示'}
+                    </strong>
+                    <small className="muted">
+                      {topHumanWait.from_branch} → 人工负责人 (Lead) · {chineseDate(topHumanWait.created_at)}
+                    </small>
+                  </div>
+                  <div className="wf-status-banner-body" data-testid="wf-human-escalation-reason" style={{ whiteSpace: 'pre-wrap' }}>
+                    {String(topHumanWait.question || '').slice(0, 420)}
+                  </div>
+                  {Array.isArray(topHumanWait.metadata_json?.attempted_fixes) && topHumanWait.metadata_json.attempted_fixes.length > 0 && (
+                    <div style={{ marginTop: 6, fontSize: '.78rem', opacity: 0.92 }} data-testid="wf-human-escalation-attempts">
+                      <strong>已尝试的自主修复方案（{topHumanWait.metadata_json.attempted_fixes.length} 项）：</strong>
+                      <ul style={{ margin: '3px 0 0 18px', padding: 0 }}>
+                        {topHumanWait.metadata_json.attempted_fixes.map((item: any, idx: number) => (
+                          <li key={idx}>{String(item)}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {canManageWorkflow && (
+                    <form
+                      style={{ display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap', alignItems: 'center' }}
+                      onSubmit={e => {
+                        e.preventDefault();
+                        const ans = String(waitDrafts[topHumanWait.id] || '').trim();
+                        if (ans.length < 2) return;
+                        void runControl(
+                          { action: 'answer_branch', wait_id: topHumanWait.id, answer: ans },
+                          `已提交人工确认指示并唤醒 ${topHumanWait.from_branch} 继续推进`,
+                        ).then(() => {
+                          setWaitDrafts(prev => { const n = { ...prev }; delete n[topHumanWait.id]; return n; });
+                        }).catch(() => {});
+                      }}
+                    >
+                      <input
+                        aria-label="直接回复人工确认指示"
+                        data-testid="human-escalation-inline-input"
+                        value={waitDrafts[topHumanWait.id] || ''}
+                        onChange={e => setWaitDrafts(prev => ({ ...prev, [topHumanWait.id]: e.target.value }))}
+                        placeholder="输入您的确认决策/指令（如：用 --privileged 切至 BAAI-166 开跑、调整目标等），提交后立即唤醒主控…"
+                        style={{ flex: '1 1 220px', minWidth: 0, maxWidth: '100%', height: 32 }}
+                        minLength={2}
+                        required
+                      />
+                      <button
+                        type="submit"
+                        className="button small primary"
+                        data-testid="human-escalation-inline-submit"
+                        disabled={busy || String(waitDrafts[topHumanWait.id] || '').trim().length < 2}
+                      >
+                        💬 回复并唤醒 {topHumanWait.from_branch}
+                      </button>
+                    </form>
+                  )}
                 </>
               ) : openWaitsList.length > 0 ? (
                 <>
@@ -3785,14 +4425,40 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
               )}
             </div>
             <div className="wf-status-banner-actions">
-              {isStalledNoWorkers && canManageWorkflow && cancelledTrunks.length > 0 && (
+              {kickoffErrInfo && canManageWorkflow && leadBranch && (
+                <button
+                  type="button"
+                  className="button small primary"
+                  disabled={busy}
+                  data-testid="btn-retry-kickoff"
+                  onClick={async () => {
+                    const ok = await runControl(
+                      {
+                        action: 'dispatch_dsh',
+                        branch_key: leadBranch.branch_key,
+                        expected_objective_version: Number(wf.objective_version || 1),
+                        expected_branch_epoch: Number(leadBranch.epoch || 1),
+                        prompt: kickoffErrInfo?.prompt || '请立即核对任务目标并开始首轮执行或拆分子任务推进。',
+                        run_label: '重试首轮启动 · DSH',
+                      },
+                      '已重新下发首轮启动指令',
+                    );
+                    if (ok) {
+                      try { sessionStorage.removeItem(`am_kickoff_err_${wf.id}`); } catch { /* ignore */ }
+                    }
+                  }}
+                >
+                  🔁 重试首轮启动
+                </button>
+              )}
+              {isStalledNoWorkers && canManageWorkflow && recoverableTrunks.length > 0 && (
                 <button
                   type="button"
                   className="button small primary"
                   disabled={busy}
                   data-testid="btn-recover-stalled-workflow"
                   onClick={async () => {
-                    const targetTrunk = cancelledTrunks[0];
+                    const targetTrunk = recoverableTrunks[0];
                     const ok = await runControl(
                       { action: 'update_branch_config', branch_key: targetTrunk.branch_key, reopen: true },
                       `已重新激活主干分支 ${targetTrunk.branch_key}`,
@@ -3804,7 +4470,7 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
                           branch_key: leadBranch.branch_key,
                           expected_objective_version: Number(wf.objective_version || 1),
                           expected_branch_epoch: Number(leadBranch.epoch || 1),
-                          prompt: `人工已恢复主干执行分支「${targetTrunk.branch_key}」为就绪待命态。请调用 tuning_status 确认最新状态，按当前算力规则核查可用节点并立即向 ${targetTrunk.branch_key} 派发下一步实验推进任务。`,
+                          prompt: `人工已恢复主干执行分支「${targetTrunk.branch_key}」为就绪待命态。请调用 tuning_status 确认最新状态，按当前规则立即向 ${targetTrunk.branch_key} 派发下一步推进任务。`,
                           run_label: `恢复主干 ${targetTrunk.branch_key} 并唤醒推进`,
                         },
                         `已恢复 ${targetTrunk.branch_key} 并唤醒主控继续推进`,
@@ -3812,7 +4478,7 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
                     }
                   }}
                 >
-                  🔄 恢复 {cancelledTrunks[0].branch_key} 并唤醒主控
+                  🔄 恢复 {recoverableTrunks[0].branch_key} 并唤醒主控
                 </button>
               )}
               {isIdleNoSessions && canManageWorkflow && leadBranch && (
@@ -4430,14 +5096,18 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
                 resource_fetch: { text: '🛰️ 容器受限·请求代取资源', cls: 'formal' },
                 network_blocked: { text: '🌐 网络受阻求助', cls: 'warn' },
                 conflict_arbitration: { text: '⚖️ 冲突仲裁', cls: 'danger' },
+                escalation: { text: '🚨 硬阻塞·升级人工确认', cls: 'danger' },
+                auto_stall_escalation: { text: '🛑 防空转自动熔断·待人工确认', cls: 'danger' },
+                session_input_required: { text: '💬 会话等待输入确认', cls: 'warn' },
               };
               const kBadge = kindBadgeMap[wKind] || kindBadgeMap.question;
+              const isHumanTarget = String(w.to_branch) === 'human';
               const artRefs: string[] = Array.isArray(wMeta.artifact_refs) ? wMeta.artifact_refs.map(String) : [];
               return (
                 <div className="tuning-wait-card" key={w.id} data-testid={`wait-card-${w.id}`}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                      <strong>{w.from_branch} → {w.to_branch}</strong>
+                      <strong>{w.from_branch} → {isHumanTarget ? '人工负责人 (Lead)' : w.to_branch}</strong>
                       <span className={`tuning-pill ${kBadge.cls}`}>{kBadge.text}</span>
                       {wMeta.resource_hint && (
                         <span className="tuning-pill mono" title="目标仓库/镜像/资源路径提示">{String(wMeta.resource_hint)}</span>
@@ -4453,6 +5123,16 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
                   <div className="tuning-md" style={{ fontSize: '.84rem' }}>
                     <div className="wb-qa-role-tag"><b>求助/提问：</b></div>
                     <MarkdownDocument source={String(w.question || '')} />
+                    {Array.isArray(wMeta.attempted_fixes) && wMeta.attempted_fixes.length > 0 && (
+                      <div style={{ marginTop: 6, padding: '6px 10px', borderRadius: 8, background: 'var(--surface-2, rgba(127,127,127,0.08))', fontSize: '.8rem' }}>
+                        <b>已尝试的自主修复方案（{wMeta.attempted_fixes.length} 项）：</b>
+                        <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>
+                          {wMeta.attempted_fixes.map((item: any, idx: number) => (
+                            <li key={idx}>{String(item)}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
                   </div>
                   {w.answer ? (
                     <div className="muted tuning-md" style={{ fontSize: '.82rem', display: 'grid', gap: 4 }}>
@@ -4513,7 +5193,9 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
                     </form>
                   ) : (
                     <div className="muted" style={{ fontSize: '.78rem' }} data-testid={`wait-readonly-${w.id}`}>
-                      ⏳ 等待 <code>{w.to_branch}</code> 归属成员或主控答复（当前为只读视图）
+                      {isHumanTarget
+                        ? <>⏳ 等待任务负责人 (Lead) 或管理员人工确认裁决（当前为只读视图）</>
+                        : <>⏳ 等待 <code>{w.to_branch}</code> 归属成员或主控答复（当前为只读视图）</>}
                     </div>
                   )}
                 </div>

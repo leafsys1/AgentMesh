@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { ErrorMessage, Field, api, useData, type Identity, type Row } from './core';
-import { HARNESS_LABELS } from './tuning-subtask';
+import { HARNESS_LABELS, HarnessModelEffortPicker, formatEffortLabel, type ModelsByHarness } from './tuning-subtask';
 import { MarkdownDocument } from './markdown-document';
 
 const AM_CATEGORY_PATHS = {
@@ -52,6 +52,180 @@ const FINDING_STATUS_LABELS: Record<string, string> = {
   resolved: '监管已闭环',
   dismissed: '监管已撤回',
 };
+
+const OVERSEER_SWITCH_REASONS = [
+  { value: 'quota_exhausted', label: '旧 Agent 额度 / 余额不足（无感续接上下文）' },
+  { value: 'breakthrough', label: '遇到瓶颈寻求突破（洁净视角交接，防旧定势污染）' },
+  { value: 'gateway_error', label: '原 Harness 连接或执行异常' },
+  { value: 'manual', label: '手动切换 Harness / 模型' },
+];
+
+function SwitchOverseerRuntimeBox({
+  wfId,
+  ov,
+  isOwnOverseer,
+  myAgents,
+  busy,
+  onSubmit,
+  onClose,
+}: {
+  wfId: string;
+  ov: Row;
+  isOwnOverseer: boolean;
+  myAgents: Row[];
+  busy: boolean;
+  onSubmit: (body: Record<string, unknown>, okMsg: string) => Promise<void>;
+  onClose: () => void;
+}) {
+  const autoState: Row = ov.auto_state_json || {};
+  const receipt: Row = ov.last_review_receipt_json || {};
+  const curHarness = (ov.harness === 'codex' || ov.harness === 'agy' || ov.harness === 'dsh') ? ov.harness : 'dsh';
+  const defaultNextHarness: 'dsh' | 'codex' | 'agy' = curHarness === 'dsh' ? 'codex' : curHarness;
+  const [agentId, setAgentId] = useState<string>(String(ov.agent_id || ''));
+  const [harness, setHarness] = useState<'dsh' | 'codex' | 'agy'>(defaultNextHarness);
+  const [llmProvider, setLlmProvider] = useState<string>(String(autoState.llm_provider || ''));
+  const [llmModel, setLlmModel] = useState<string>(String(autoState.llm_model || ''));
+  const [effort, setEffort] = useState<string>(String(autoState.reasoning_effort || ''));
+  const [reason, setReason] = useState<string>('quota_exhausted');
+  const [note, setNote] = useState<string>('');
+  const [triggerNow, setTriggerNow] = useState<boolean>(Boolean(receipt.verdict_missing || Number(receipt.tokens_delta || 0) === 0));
+
+  const targetAgentForModels = agentId || String(ov.agent_id || '');
+  const catalogQ = useData(
+    `/tuning/codexweb/catalog?agent_id=${encodeURIComponent(targetAgentForModels)}&workflow_id=${encodeURIComponent(wfId)}&overseer_id=${encodeURIComponent(String(ov.id))}&models_only=1`,
+    Boolean(targetAgentForModels),
+    0,
+  );
+  const modelsByHarness: ModelsByHarness = catalogQ.data?.models_by_harness || {};
+
+  return (
+    <div
+      className="reconcile-box"
+      style={{ background: '#f5f8ff', borderColor: '#bfd4fb', display: 'flex', flexDirection: 'column', gap: 8 }}
+      data-testid={`overseer-switch-panel-${ov.id}`}
+    >
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+        <strong style={{ fontSize: '.84rem', color: '#1e3a8a' }}>
+          🔀 无感切换监管 Harness / 模型 · @{ov.overseer_member_id}（免解绑，保留全部历史审查记录）
+        </strong>
+        <button type="button" className="dag-mini-btn" onClick={onClose}>收起</button>
+      </div>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 8 }}>
+        <Field
+          label="目标 CodexWeb 实例"
+          hint={isOwnOverseer ? '可切换您名下其他托管/外部 CodexWeb 实例' : `隐私授权边界：仅在 @${ov.overseer_member_id} 已授权的当前实例内切换 Harness/模型`}
+        >
+          {isOwnOverseer && myAgents.length > 0 ? (
+            <select
+              aria-label="目标 CodexWeb 实例"
+              data-testid={`overseer-switch-agent-${ov.id}`}
+              value={agentId}
+              onChange={e => {
+                setAgentId(e.target.value);
+                setLlmModel('');
+                setEffort('');
+              }}
+            >
+              {myAgents.map(a => (
+                <option key={a.id} value={a.id}>{a.name} ({a.kind === 'managed' ? '托管' : '外部'})</option>
+              ))}
+            </select>
+          ) : (
+            <input readOnly value={`${ov.agent_name}（${ov.agent_kind === 'managed' ? '托管' : '外部'} · 已授权）`} />
+          )}
+        </Field>
+        <Field label="切换至 Harness" hint={`当前：${HARNESS_LABELS[curHarness] || curHarness}`}>
+          <select
+            aria-label="切换至 Harness"
+            data-testid={`overseer-switch-harness-${ov.id}`}
+            value={harness}
+            onChange={e => {
+              const nextH = e.target.value as 'dsh' | 'codex' | 'agy';
+              setHarness(nextH);
+              setLlmProvider('');
+              setLlmModel('');
+              setEffort('');
+            }}
+          >
+            <option value="codex">Codex（推荐·独立代码与实测审计）</option>
+            <option value="agy">Antigravity (AGY)</option>
+            <option value="dsh">DSH (DeepSeek)</option>
+          </select>
+        </Field>
+      </div>
+
+      <HarnessModelEffortPicker
+        harness={harness}
+        modelsByHarness={modelsByHarness}
+        model={llmModel}
+        effort={effort}
+        loading={catalogQ.isLoading}
+        sourceNote={catalogQ.data?.instance?.name ? `来自「${catalogQ.data.instance.name}」` : ''}
+        disabled={busy}
+        testIdPrefix={`overseer-switch-picker-${ov.id}`}
+        onChange={next => {
+          setLlmProvider(next.llm_provider);
+          setLlmModel(next.llm_model);
+          setEffort(next.reasoning_effort);
+        }}
+      />
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 8 }}>
+        <Field label="切换原因（决定交接上下文策略）">
+          <select
+            aria-label="切换原因"
+            data-testid={`overseer-switch-reason-${ov.id}`}
+            value={reason}
+            onChange={e => setReason(e.target.value)}
+          >
+            {OVERSEER_SWITCH_REASONS.map(opt => (
+              <option key={opt.value} value={opt.value}>{opt.label}</option>
+            ))}
+          </select>
+        </Field>
+        <Field label="补充交接说明（可选）">
+          <input
+            value={note}
+            onChange={e => setNote(e.target.value)}
+            placeholder="例如：DSH 余额不足，切到 Codex 继续核查 64K 性能证据"
+          />
+        </Field>
+      </div>
+
+      <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '.79rem', color: '#1f2937' }}>
+        <input type="checkbox" checked={triggerNow} onChange={e => setTriggerNow(e.target.checked)} />
+        <span>切换完成后立即用新 Harness 补跑一轮独立审查</span>
+      </label>
+
+      <div className="row-actions">
+        <button
+          type="button"
+          className="button primary"
+          disabled={busy}
+          data-testid={`overseer-switch-submit-${ov.id}`}
+          onClick={() => void onSubmit(
+            {
+              action: 'switch_overseer_runtime',
+              overseer_id: ov.id,
+              harness,
+              ...(isOwnOverseer && agentId ? { agent_id: agentId } : {}),
+              llm_provider: llmProvider,
+              llm_model: llmModel,
+              reasoning_effort: effort,
+              switch_reason: reason,
+              switch_note: note.trim(),
+              trigger_review_now: triggerNow,
+            },
+            `已将 @${ov.overseer_member_id} 的监管通道切换为 ${HARNESS_LABELS[harness]}${llmModel ? ` (${llmModel})` : ''}${triggerNow ? ' 并已唤起新一轮审查' : ''}`,
+          )}
+        >
+          确认切换并交接
+        </button>
+        <button type="button" className="button" disabled={busy} onClick={onClose}>取消</button>
+      </div>
+    </div>
+  );
+}
 
 /**
  * Live CodexWeb Project selector + Skill freshness preflight checker for colleague acceptance.
@@ -655,6 +829,7 @@ export function OversightPanel({
   // Submit finding form (for active colleague overseer)
   const myActiveOverseer = overseers.find(o => o.status === 'active' && String(o.overseer_member_id) === myId) || null;
   const [findingOpen, setFindingOpen] = useState(false);
+  const [switchingOvId, setSwitchingOvId] = useState<string | null>(null);
   const [fScope, setFScope] = useState<string>('workflow');
   const [fCategory, setFCategory] = useState<string>('efficiency_correction');
   const [fSeverity, setFSeverity] = useState<string>('warning');
@@ -1073,7 +1248,15 @@ export function OversightPanel({
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                     <span className="tuning-pill overlay">🛡️ 活跃监管</span>
                     <strong>{ov.overseer_member_name || ov.overseer_member_id} (@{ov.overseer_member_id})</strong>
-                    <span className="tuning-pill formal">{ov.agent_name} · {ov.agent_kind === 'managed' ? '托管' : '外部'} · {HARNESS_LABELS[ov.harness] || ov.harness}</span>
+                    <span className="tuning-pill formal">
+                      {ov.agent_name} · {ov.agent_kind === 'managed' ? '托管' : '外部'} · {HARNESS_LABELS[ov.harness] || ov.harness}
+                      {autoState.llm_model ? ` · ${autoState.llm_model}${autoState.reasoning_effort ? ` (${formatEffortLabel(autoState.reasoning_effort)})` : ''}` : ''}
+                    </span>
+                    {receipt.in_flight === true && (
+                      <span className="tuning-pill warn" data-testid={`overseer-inflight-badge-${ov.id}`}>
+                        ⏳ {HARNESS_LABELS[ov.harness] || ov.harness} 异步审查执行中…
+                      </span>
+                    )}
                     <span className="tuning-pill">目录: {autoState.session_project_path || ov.project_path || defaultOvProj}</span>
                     <span className="tuning-pill">范围：{ov.scope === 'workflow' ? '整体工作流' : ov.scope}</span>
                     <span className={`tuning-pill ${autoEnabled ? 'overlay' : ''}`} data-testid={`overseer-automode-badge-${ov.id}`}>
@@ -1124,6 +1307,18 @@ export function OversightPanel({
                     )}
                   </div>
                   <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    {(canManage || isOwnOverseer) && wf.status !== 'completed' && (
+                      <button
+                        type="button"
+                        className="dag-mini-btn"
+                        disabled={busy || localBusy}
+                        data-testid={`overseer-switch-btn-${ov.id}`}
+                        title="免解绑直接切换 Codex / AGY / DSH 与模型（自动交接历史监管上下文）"
+                        onClick={() => setSwitchingOvId(prev => prev === ov.id ? null : ov.id)}
+                      >
+                        🔀 切换 Harness / 模型
+                      </button>
+                    )}
                     {(canManage || isOwnOverseer) && wf.status !== 'completed' && autoEnabled && (
                       <button
                         type="button"
@@ -1191,6 +1386,20 @@ export function OversightPanel({
                     )}
                   </div>
                 </div>
+
+                {switchingOvId === ov.id && (
+                  <SwitchOverseerRuntimeBox
+                    wfId={wf.id}
+                    ov={ov}
+                    isOwnOverseer={isOwnOverseer}
+                    myAgents={myAgents}
+                    busy={busy || localBusy}
+                    onSubmit={async (body, okMsg) => {
+                      await runAction(body, okMsg, () => setSwitchingOvId(null));
+                    }}
+                    onClose={() => setSwitchingOvId(null)}
+                  />
+                )}
 
                 {ovBootstrap && (
                   <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>

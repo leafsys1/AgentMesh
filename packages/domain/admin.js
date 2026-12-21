@@ -123,10 +123,33 @@ export async function taskEdit(cx,actor,params) {
 export async function question(cx,actor,params) {
   const task=await taskAccess(cx,actor,params.task_id,{write:true,lock:true});
   if(params.target_id) await targetFor(cx,task,params.target_id);
+  const cleanBody=credentialFree(params.body);
+  // Guard: A2A workflow agents must NOT bypass tuning_ask / self-healing gates by spamming legacy task_discuss(kind="question") emails!
+  if(actor.source==='mcp'&&params.kind==='question') {
+    const activeWf=await one(
+      `SELECT id FROM tuning_workflows WHERE task_id=$1 AND status NOT IN ('completed','cancelled') LIMIT 1`,
+      [task.id],
+      cx,
+    ).catch(()=>null);
+    ensure(
+      !activeWf,
+      'USE_TUNING_ASK_FOR_A2A',
+      `该任务属于运行中的 A2A 协作工作流（workflow_id=${activeWf?.id}），禁止通过旧版 task_discuss(kind="question") 向负责人邮箱群发「待回答问题」！请先按自主排障原则自行修复问题；分支间协作请调用 tuning_ask(to_branch="lead")；仅在穷尽至少 2 种本质不同自愈方案后仍确属外部物理/权限边界时，由主控调用 tuning_ask(from_branch="lead", to_branch="human", kind="escalation", attempted_fixes=[...]) 升级人工确认（若仅需留档记录请改用 kind="comment" 或 tuning_report_milestone）。`,
+      400,
+    );
+  }
   const row=await one('INSERT INTO questions(task_id,author_id,target_id,body,kind) VALUES($1,$2,$3,$4,$5) RETURNING *',
-    [task.id,actor.id,params.target_id??null,credentialFree(params.body),params.kind],cx);
+    [task.id,actor.id,params.target_id??null,cleanBody,params.kind],cx);
   await event(cx,actor,params.kind,task.id,{question_id:row.id});
-  if(params.kind==='question') await notify(cx,task.id,params.target_id||task.assignee_id||task.owner_id,'question','question:'+row.id);
+  if(params.kind==='question') {
+    await notify(cx,task.id,params.target_id||task.assignee_id||task.owner_id,'question','question:'+row.id,{
+      question_id:row.id,
+      author_id:actor.id,
+      author_name:actor.name||actor.id,
+      excerpt:String(cleanBody||'').slice(0,300),
+      url:`/tasks/${task.id}?tab=collaboration#q-${row.id}`,
+    });
+  }
   return {task_id:task.id,data:{question:row}};
 }
 
@@ -136,9 +159,16 @@ export async function answer(cx,actor,params) {
   const task=await taskAccess(cx,actor,item.task_id,{write:true});
   ensure(item.kind==='question'&&!item.answer,'INVALID_STATE','此问题已处理或属于普通留言');
   if(item.target_id&&item.target_id!==actor.id&&task.rank<4) throw forbid();
-  await cx.query('UPDATE questions SET answer=$2,answered_by=$3 WHERE id=$1',[item.id,credentialFree(params.body),actor.id]);
+  const cleanAnswer=credentialFree(params.body);
+  await cx.query('UPDATE questions SET answer=$2,answered_by=$3 WHERE id=$1',[item.id,cleanAnswer,actor.id]);
+  await cx.query("UPDATE notifications SET read_at=COALESCE(read_at,now()) WHERE dedupe=$1",['question:'+item.id]);
   await event(cx,actor,'question_answered',task.id,{question_id:item.id});
-  await notify(cx,task.id,item.author_id,'answer','answer:'+item.id);
+  await notify(cx,task.id,item.author_id,'answer','answer:'+item.id,{
+    question_id:item.id,
+    answered_by:actor.id,
+    excerpt:String(cleanAnswer||'').slice(0,300),
+    url:`/tasks/${task.id}?tab=collaboration#q-${item.id}`,
+  });
   return {task_id:task.id,data:{question_id:item.id,answered:true}};
 }
 

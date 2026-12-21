@@ -100,6 +100,46 @@ export const DEFAULT_IMAGE_USAGE_NOTES_TEMPLATE = [
   '',
   '## 6. 排障与环境备注',
   '- 端口占用、HCCL 通信网卡、首次编译耗时、显存/OOM 规避及清理说明。',
+  '',
+  '## 构建说明',
+  '### 1. 构建调优所使用的官方版本基线',
+  '',
+  '| 项目 | 版本 |',
+  '|---|---|',
+  '| 官方仓库 | [xLLM-AI/xllm](https://github.com/xLLM-AI/xllm) |',
+  '| 官方镜像 | `quay.io/xllm-ai/xllm:latest-a3-arm64` |',
+  '| 镜像构建日期 | 2026-12-05 |',
+  '| 官方镜像 Commit | [`2437a395`](https://github.com/xLLM-AI/xllm/commit/2437a395e2840fe7bed127babf34f5817d3fe5d6) |',
+  '| **实际调优源码** | [PR #3011](https://github.com/xLLM-AI/xllm/pull/3011) |',
+  '| **实际编译 Commit** | [`583d5e69`](https://github.com/xLLM-AI/xllm/commit/583d5e69182c2958107360246f6301bc94045c0d) |',
+  '| CANN | 9.3.0.P256 |',
+  '| Python | 3.12.13 |',
+  '| PyTorch | 2.10.0+cpu |',
+  '| torch_npu | 2.10.0.post7 |',
+  '| Triton Ascend | 3.2.2 |',
+  '',
+  '### 2. 在官方版本基础上的调优内容',
+  '',
+  '- DeepSeek-V4.1-Flash-1017 W8A8 适配。',
+  '- DSpark 四提案投机解码。',
+  '- ACL Graph 主模型及草稿模型图回放。',
+  '- Engram CPU Offload 及 512 行分块优化。',
+  '- MegaMoE 与 FlashComm1 通信优化。',
+  '- 动态 SWA 和长上下文显存优化。',
+  '- Prefill 分散调度及 Decode 执行机会优化。',
+  '',
+  '### 3. 版本关系',
+  '',
+  '```text',
+  '官方 xLLM A3 开发镜像（2437a395）',
+  '    └── 官方 PR #3011（583d5e69）',
+  '        └── TASK-18 自定义编译及调优补丁',
+  '            └── 当前私库 20261221-r02 + 外部复现包',
+  '```',
+  '',
+  '**版本管理建议以 `583d5e69` 作为后续源码升级和性能对比的基准。** 当前使用的是开发版本，未确认对应的正式 Release 版本号。',
+  '',
+  '[Foundry 完整构建与复现记录](https://github.com/wio1997/Inference-Foundry/blob/10f4d66389ba91b36cddb960366d8cb6956c4b1a/docs/task-18-xllm/REPRODUCTION.md)',
 ].join('\n');
 
 const SAFE_PW_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789@#%+=_-';
@@ -111,6 +151,133 @@ export const DOCKER_LABEL_COLORS = ['purple', 'blue', 'emerald', 'amber', 'rose'
 export const DOCKER_LABEL_CATEGORIES = ['hardware', 'framework', 'model', 'topology', 'custom'];
 const DOCKER_LABEL_COLOR_SET = new Set(DOCKER_LABEL_COLORS);
 const DOCKER_LABEL_CATEGORY_SET = new Set(DOCKER_LABEL_CATEGORIES);
+
+// Shared version comparison & series grouping (identical to frontend dockerhub.tsx)
+const PURE_ALIAS_TAG_RE = /^(?:latest|stable|nightly|dev|main|master|edge|beta|alpha|canary)$/i;
+const PURE_VERSION_TAG_RE = /^(?:20\d{6}(?:[-_.]?(?:\d{4,6}|[vr]\d+(?:\.\d+)*|rc\d+))?|[vr]?\d+(?:\.\d+){0,3}(?:[-_.](?:rc|alpha|beta|rev|build|b|r)\d+)?|(?:rc|rev|build)\d+)$/i;
+
+function imageEffectiveTimeMs(item) {
+  return Math.max(
+    Date.parse(String(item.updated_at || '')) || 0,
+    Date.parse(String(item.created_at || '')) || 0,
+    Date.parse(String(item.registry_created_at || '')) || 0,
+  );
+}
+
+function extractTagDateNum(tag) {
+  const m = String(tag || '').match(/(?:^|[-_./])(20\d{6})(?:$|[-_./a-zA-Z])/);
+  return m ? Number(m[1]) : 0;
+}
+
+function extractTagVersionTuple(tag) {
+  const m = String(tag || '').match(/(?:^|[-_./])[vr](\d+)(?:\.(\d+))?(?:\.(\d+))?(?:$|[-_./])/i);
+  if (!m) return [0, 0, 0];
+  return [Number(m[1] || 0), Number(m[2] || 0), Number(m[3] || 0)];
+}
+
+function compareDockerImageVersions(a, b) {
+  if (a.status !== b.status) return a.status === 'pending' ? -1 : 1;
+  const ta = imageEffectiveTimeMs(a);
+  const tb = imageEffectiveTimeMs(b);
+  if (Math.abs(tb - ta) > 1000) return tb - ta;
+  const aLatest = String(a.tag || '').toLowerCase() === 'latest';
+  const bLatest = String(b.tag || '').toLowerCase() === 'latest';
+  if (a.digest && a.digest === b.digest && aLatest !== bLatest) return aLatest ? -1 : 1;
+  const da = extractTagDateNum(a.tag);
+  const db = extractTagDateNum(b.tag);
+  if (db !== da) return db - da;
+  const va = extractTagVersionTuple(a.tag);
+  const vb = extractTagVersionTuple(b.tag);
+  for (let i = 0; i < 3; i++) {
+    if (vb[i] !== va[i]) return vb[i] - va[i];
+  }
+  if (aLatest !== bLatest) return aLatest ? -1 : 1;
+  return String(b.tag || '').localeCompare(String(a.tag || ''), undefined, { numeric: true });
+}
+
+function extractTagSeriesVariant(repository, tag) {
+  const repoNorm = String(repository || '').trim().toLowerCase();
+  let t = String(tag || '').trim().toLowerCase();
+  if (!t || PURE_ALIAS_TAG_RE.test(t) || PURE_VERSION_TAG_RE.test(t)) return '';
+
+  t = t.replace(/[-_.](?:git|sha)[0-9a-f]{6,12}$/i, '');
+  t = t.replace(/([-_.](?:20\d{6}|[vr]\d+(?:\.\d+)*))[-_.]\d{2,8}$/i, '$1');
+  t = t.replace(/[-_.](?:rc|alpha|beta|rev|build|b|r)\d+$/i, '');
+  t = t.replace(/[-_.]v\d+(?:\.\d+){0,3}$/i, '');
+  t = t.replace(/[-_.]20\d{2}[-_.]\d{2}[-_.]\d{2}$/i, '');
+  t = t.replace(/[-_.]20\d{6,12}$/i, '');
+  t = t.replace(/[-_.]v\d+(?:\.\d+){0,3}$/i, '');
+
+  const repoBase = repoNorm.includes('/') ? repoNorm.slice(repoNorm.lastIndexOf('/') + 1) : repoNorm;
+  if (!t || PURE_ALIAS_TAG_RE.test(t) || PURE_VERSION_TAG_RE.test(t) || t === repoNorm || t === repoBase) {
+    return '';
+  }
+  return t;
+}
+
+function groupDockerImagesByRepo(images) {
+  const byRepo = new Map();
+  for (const img of images) {
+    const repo = String(img.repository || '');
+    const list = byRepo.get(repo);
+    if (list) list.push(img);
+    else byRepo.set(repo, [img]);
+  }
+
+  const bySeries = new Map();
+  for (const [repository, repoItems] of byRepo.entries()) {
+    const digestToVariant = new Map();
+    const initialVariants = new Map();
+    for (const img of repoItems) {
+      const tag = String(img.tag || '');
+      const variant = extractTagSeriesVariant(repository, tag);
+      initialVariants.set(img, variant);
+      if (!PURE_ALIAS_TAG_RE.test(tag.trim()) && img.digest) {
+        const d = String(img.digest);
+        let set = digestToVariant.get(d);
+        if (!set) {
+          set = new Set();
+          digestToVariant.set(d, set);
+        }
+        set.add(variant);
+      }
+    }
+
+    for (const img of repoItems) {
+      const tag = String(img.tag || '').trim();
+      let variant = initialVariants.get(img) || '';
+      if (PURE_ALIAS_TAG_RE.test(tag) && img.digest) {
+        const matches = digestToVariant.get(String(img.digest));
+        if (matches && matches.size === 1) {
+          variant = [...matches][0];
+        }
+      }
+      const key = variant ? `${repository}/${variant}` : repository;
+      const bucket = bySeries.get(key);
+      if (bucket) bucket.items.push(img);
+      else bySeries.set(key, { repository, variant, items: [img] });
+    }
+  }
+
+  const groups = [];
+  for (const [key, { repository, variant, items }] of bySeries.entries()) {
+    const sorted = [...items].sort(compareDockerImageVersions);
+    groups.push({
+      key,
+      repository,
+      variant,
+      latest: sorted[0],
+      history: sorted.slice(1),
+      all: sorted,
+    });
+  }
+  groups.sort((ga, gb) => {
+    const cmp = compareDockerImageVersions(ga.latest, gb.latest);
+    if (cmp !== 0) return cmp;
+    return ga.key.localeCompare(gb.key);
+  });
+  return groups;
+}
 
 // Non-inference utility / platform software repositories hidden into "查看其他" by default unless explicitly promoted
 const DEFAULT_OTHER_REPO_RE = /(?:^|\/)(?:codexweb|agentmesh|team-agent-hub|hello-world|ext-test|nginx|caddy|postgres|postgresql|redis|mysql|alpine|busybox|ubuntu|debian|centos|openclaw|hermes|grafana|prometheus|minio|registry)(?:$|[-_])/i;
@@ -817,45 +984,6 @@ export async function listDockerHubBoard(actor, { query = '', status = '', refre
     });
   }
 
-function imageEffectiveTimeMs(item) {
-  return Math.max(
-    Date.parse(String(item.updated_at || '')) || 0,
-    Date.parse(String(item.created_at || '')) || 0,
-    Date.parse(String(item.registry_created_at || '')) || 0,
-  );
-}
-
-function extractTagDateNum(tag) {
-  const m = String(tag || '').match(/(?:^|[-_./])(20\d{6})(?:$|[-_./a-zA-Z])/);
-  return m ? Number(m[1]) : 0;
-}
-
-function extractTagVersionTuple(tag) {
-  const m = String(tag || '').match(/(?:^|[-_./])[vr](\d+)(?:\.(\d+))?(?:\.(\d+))?(?:$|[-_./])/i);
-  if (!m) return [0, 0, 0];
-  return [Number(m[1] || 0), Number(m[2] || 0), Number(m[3] || 0)];
-}
-
-function compareDockerImageVersions(a, b) {
-  if (a.status !== b.status) return a.status === 'pending' ? -1 : 1;
-  const ta = imageEffectiveTimeMs(a);
-  const tb = imageEffectiveTimeMs(b);
-  if (Math.abs(tb - ta) > 1000) return tb - ta;
-  const aLatest = String(a.tag || '').toLowerCase() === 'latest';
-  const bLatest = String(b.tag || '').toLowerCase() === 'latest';
-  if (a.digest && a.digest === b.digest && aLatest !== bLatest) return aLatest ? -1 : 1;
-  const da = extractTagDateNum(a.tag);
-  const db = extractTagDateNum(b.tag);
-  if (db !== da) return db - da;
-  const va = extractTagVersionTuple(a.tag);
-  const vb = extractTagVersionTuple(b.tag);
-  for (let i = 0; i < 3; i++) {
-    if (vb[i] !== va[i]) return vb[i] - va[i];
-  }
-  if (aLatest !== bLatest) return aLatest ? -1 : 1;
-  return String(b.tag || '').localeCompare(String(a.tag || ''), undefined, { numeric: true });
-}
-
   // Sort: pending submissions first, then most recent commit/update/build time & version descending
   combined.sort((a, b) => {
     const cmp = compareDockerImageVersions(a, b);
@@ -911,6 +1039,126 @@ function compareDockerImageVersions(a, b) {
       repositories_count: new Set(combined.map(x => x.repository)).size,
     },
     images: filtered,
+  };
+}
+
+// Fast DB-backed summary for /overview (zero blocking external registry calls; shows ONLY latest version per image series, identical to DockerHub board)
+export async function overviewDockerHubSummary(cx = db, { limit = 16 } = {}) {
+  await ensureDockerHubSchema();
+  const c = cfg();
+  const dbRows = await many(
+    `SELECT i.id, i.repository, i.tag, i.status, i.architecture, i.hardware_target,
+            i.framework_stack, i.model_target, i.topology, i.task_ref, i.tags_json,
+            i.is_other, i.digest, i.size_bytes, i.registry_created_at, i.created_at, i.updated_at,
+            left(regexp_replace(coalesce(i.description, ''), E'[\\r\\n]+', ' ', 'g'), 240) AS description_preview,
+            m.name AS created_by_name, u.name AS updated_by_name
+     FROM dockerhub_images i
+     LEFT JOIN members m ON m.id = i.created_by
+     LEFT JOIN members u ON u.id = i.updated_by
+     ORDER BY COALESCE(i.updated_at, i.registry_created_at, i.created_at) DESC`,
+    [],
+    cx,
+  );
+
+  const repoExplicitSet = new Map();
+  for (const r of dbRows) {
+    if (typeof r.is_other !== 'boolean') continue;
+    let s = repoExplicitSet.get(r.repository);
+    if (!s) {
+      s = new Set();
+      repoExplicitSet.set(r.repository, s);
+    }
+    s.add(r.is_other);
+  }
+  const resolveIsOther = (repo, explicitFlag) => {
+    if (typeof explicitFlag === 'boolean') return explicitFlag;
+    const repoSet = repoExplicitSet.get(repo);
+    if (repoSet && repoSet.size === 1) return [...repoSet][0];
+    return isDefaultOtherRepo(repo);
+  };
+
+  const seen = new Set();
+  const primary = [];
+  let otherCount = 0;
+
+  for (const r of dbRows) {
+    const key = `${r.repository}:${r.tag}`;
+    seen.add(key);
+    if (resolveIsOther(r.repository, r.is_other)) {
+      otherCount += 1;
+      continue;
+    }
+    primary.push({
+      id: r.id,
+      repository: r.repository,
+      tag: r.tag,
+      image_ref: `${c.registryHost}/${r.repository}:${r.tag}`,
+      status: r.status || 'published',
+      architecture: r.architecture || '',
+      hardware_target: r.hardware_target || '',
+      framework_stack: r.framework_stack || '',
+      model_target: r.model_target || '',
+      topology: r.topology || '',
+      task_ref: r.task_ref || '',
+      tags: normalizeDockerLabels(r.tags_json),
+      description_preview: String(r.description_preview || '').replace(/^#+\s*/g, '').replace(/\s+/g, ' ').trim(),
+      digest: r.digest || null,
+      size_bytes: r.size_bytes != null ? Number(r.size_bytes) : null,
+      registry_created_at: r.registry_created_at || null,
+      created_by_name: r.created_by_name || null,
+      updated_by_name: r.updated_by_name || r.created_by_name || null,
+      created_at: r.created_at || null,
+      updated_at: r.updated_at || r.registry_created_at || r.created_at || null,
+    });
+  }
+
+  const cachedLive = c.isMock ? [...mockRegistryTags.values()] : (Array.isArray(catalogCache.items) ? catalogCache.items : []);
+  for (const hit of cachedLive) {
+    const key = `${hit.repository}:${hit.tag}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (resolveIsOther(hit.repository, null)) {
+      otherCount += 1;
+      continue;
+    }
+    primary.push({
+      id: null,
+      repository: hit.repository,
+      tag: hit.tag,
+      image_ref: `${c.registryHost}/${hit.repository}:${hit.tag}`,
+      status: 'published',
+      architecture: hit.architecture || '',
+      hardware_target: '',
+      framework_stack: '',
+      model_target: '',
+      topology: '',
+      task_ref: '',
+      tags: [],
+      description_preview: '',
+      digest: hit.digest || null,
+      size_bytes: hit.size_bytes != null ? Number(hit.size_bytes) : null,
+      registry_created_at: hit.registry_created_at || null,
+      created_by_name: null,
+      updated_by_name: null,
+      created_at: hit.registry_created_at || null,
+      updated_at: hit.registry_created_at || null,
+    });
+  }
+
+  const groups = groupDockerImagesByRepo(primary);
+  const latestItems = groups.slice(0, Math.max(1, limit)).map(g => ({
+    ...g.latest,
+    series_key: g.key,
+    version_count: g.all.length,
+    history_count: g.history.length,
+  }));
+
+  return {
+    registry_host: c.registryHost,
+    total_repos: groups.length,
+    total_versions: primary.length,
+    other_count: otherCount,
+    items: latestItems,
   };
 }
 
@@ -1454,6 +1702,103 @@ export async function deletePendingDockerHubImage(actor, imageId) {
     [actor.id, `${row.repository}:${row.tag}`],
   ).catch(() => {});
   return { ok: true, id: imageId };
+}
+
+export async function renameDockerHubTagGlobally(actor, input) {
+  ensure(actor.role !== 'viewer', 'FORBIDDEN', '只读成员无权修改标签', 403);
+  await ensureDockerHubSchema();
+  const oldText = String(input.old_text || '').trim().slice(0, 48);
+  const newText = String(input.new_text || '').trim().slice(0, 48);
+  ensure(oldText.length >= 1, 'INVALID_INPUT', '请提供原标签名称', 400);
+  ensure(newText.length >= 1, 'INVALID_INPUT', '请输入修改后的标签文字', 400);
+  const nextColor = input.color && DOCKER_LABEL_COLOR_SET.has(String(input.color).trim().toLowerCase())
+    ? String(input.color).trim().toLowerCase()
+    : null;
+  const nextCategory = input.category && DOCKER_LABEL_CATEGORY_SET.has(String(input.category).trim().toLowerCase())
+    ? String(input.category).trim().toLowerCase()
+    : null;
+  const oldLower = oldText.toLowerCase();
+
+  let updatedCount = 0;
+  await transaction(async cx => {
+    const rows = await many(
+      `SELECT id, tags_json FROM dockerhub_images WHERE jsonb_array_length(COALESCE(tags_json, '[]'::jsonb)) > 0 FOR UPDATE`,
+      [],
+      cx,
+    );
+    for (const row of rows) {
+      const current = normalizeDockerLabels(row.tags_json);
+      let touched = false;
+      const mapped = current.map(lbl => {
+        if (lbl.text.toLowerCase() !== oldLower) return lbl;
+        touched = true;
+        return {
+          text: newText,
+          color: nextColor || lbl.color,
+          category: nextCategory || lbl.category,
+        };
+      });
+      if (!touched) continue;
+      const deduped = normalizeDockerLabels(mapped);
+      await cx.query(
+        `UPDATE dockerhub_images
+         SET tags_json = $2::jsonb, updated_by = $3, version = version + 1, updated_at = now()
+         WHERE id = $1`,
+        [row.id, json(deduped), actor.id],
+      );
+      updatedCount += 1;
+    }
+  });
+
+  await db.query(
+    `INSERT INTO audit(actor, action, target, result) VALUES($1, 'dockerhub_tag_rename', $2, 'committed')`,
+    [actor.id, `${oldText} -> ${newText} (${updatedCount} images)`],
+  ).catch(() => {});
+
+  return {
+    ok: true,
+    old_text: oldText,
+    new_text: newText,
+    color: nextColor,
+    category: nextCategory,
+    updated_count: updatedCount,
+  };
+}
+
+export async function deleteDockerHubTagGlobally(actor, input) {
+  ensure(actor.role !== 'viewer', 'FORBIDDEN', '只读成员无权删除标签', 403);
+  await ensureDockerHubSchema();
+  const targetText = String(input.text || '').trim().slice(0, 48);
+  ensure(targetText.length >= 1, 'INVALID_INPUT', '请提供要删除的标签名称', 400);
+  const targetLower = targetText.toLowerCase();
+
+  let updatedCount = 0;
+  await transaction(async cx => {
+    const rows = await many(
+      `SELECT id, tags_json FROM dockerhub_images WHERE jsonb_array_length(COALESCE(tags_json, '[]'::jsonb)) > 0 FOR UPDATE`,
+      [],
+      cx,
+    );
+    for (const row of rows) {
+      const current = normalizeDockerLabels(row.tags_json);
+      const filtered = current.filter(lbl => lbl.text.toLowerCase() !== targetLower);
+      if (filtered.length === current.length) continue;
+      await cx.query(
+        `UPDATE dockerhub_images
+         SET tags_json = $2::jsonb, updated_by = $3, version = version + 1, updated_at = now()
+         WHERE id = $1`,
+        [row.id, json(filtered), actor.id],
+      );
+      updatedCount += 1;
+    }
+  });
+
+  await db.query(
+    `INSERT INTO audit(actor, action, target, result) VALUES($1, 'dockerhub_tag_delete', $2, 'committed')`,
+    [actor.id, `${targetText} (${updatedCount} images)`],
+  ).catch(() => {});
+
+  return { ok: true, text: targetText, updated_count: updatedCount };
 }
 
 export async function issueDockerHubPullCommand(actor, { repository, tag }) {
