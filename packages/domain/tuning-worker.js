@@ -24,9 +24,12 @@ import {
 import {
   computeWorkflowProgressCountTx,
   dispatchBranchFromMcp,
+  enqueueSilencePulseDispatchTx,
   ensureTuningSchema,
+  finalizeAsyncRectificationFromWorker,
   inspectExternalJobState,
   reconcileSupersededRunningBranchesTx,
+  resolveCostGuard,
   runDualAuditTickForWorkflow,
   runnerAckDispatch,
   runnerAuthorizeDispatch,
@@ -522,22 +525,145 @@ async function pruneStaleAgentMeshCodexQueue(client, sid, { preserveDistinctWait
   return { before: items.length, removed };
 }
 
+/**
+ * T02 & S06: Extract assistant output strictly bound to a specific dispatched turn!
+ * Priority 1: Anchor to the user message containing `[AM-DISPATCH:<dispatchId>]`, collecting ONLY assistant messages after it and BEFORE the next user message.
+ * Priority 2: When gateway normalizes/abbreviates user text, anchor to the 0-based `targetUserOrdinal`-th user message, collecting ONLY assistant messages strictly between it and the next user message.
+ * NEVER falls back to `lastMessagePreview` or assistant replies from later unrelated turns!
+ */
+function extractTurnBoundReply(items, { dispatchId = null, targetUserOrdinal = null, harness = 'codex' } = {}) {
+  const list = Array.isArray(items) ? items : [];
+  if (!list.length) return '';
+  const normalized = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    if (harness === 'agy') {
+      const role = String(item.role || '').toLowerCase();
+      const text = typeof item.text === 'string' ? item.text : '';
+      if (role === 'user' || role === 'assistant') {
+        normalized.push({ role, text });
+      }
+    } else {
+      const inner = item?.data?.item && typeof item.data.item === 'object' ? item.data.item : item?.data;
+      const k = String(item?.kind || inner?.type || '').toLowerCase();
+      const text = typeof inner?.text === 'string'
+        ? inner.text
+        : (Array.isArray(inner?.content) ? inner.content.map(c => c?.text || '').filter(Boolean).join('\n') : '');
+      if (k === 'usermessage' || String(inner?.role || '').toLowerCase() === 'user') {
+        normalized.push({ role: 'user', text });
+      } else if (k === 'agentmessage' || k === 'assistantmessage' || k === 'message') {
+        normalized.push({ role: 'assistant', text });
+      }
+    }
+  }
+  const userIndices = [];
+  for (let i = 0; i < normalized.length; i++) {
+    if (normalized[i].role === 'user') userIndices.push(i);
+  }
+  let anchorPos = -1;
+  if (dispatchId) {
+    const marker = `[AM-DISPATCH:${dispatchId}]`;
+    for (let u = userIndices.length - 1; u >= 0; u--) {
+      const idx = userIndices[u];
+      if (normalized[idx].text.includes(marker)) {
+        anchorPos = u;
+        break;
+      }
+    }
+  }
+  if (anchorPos < 0 && targetUserOrdinal != null && Number.isInteger(Number(targetUserOrdinal)) && Number(targetUserOrdinal) >= 0) {
+    const ord = Number(targetUserOrdinal);
+    if (ord < userIndices.length) {
+      anchorPos = ord;
+    } else {
+      return '';
+    }
+  }
+  if (anchorPos < 0 && !dispatchId && targetUserOrdinal == null && userIndices.length > 0) {
+    anchorPos = userIndices.length - 1;
+  }
+  if (anchorPos < 0) return '';
+  const startIdx = userIndices[anchorPos] + 1;
+  const endIdx = anchorPos + 1 < userIndices.length ? userIndices[anchorPos + 1] : normalized.length;
+  const parts = [];
+  for (let i = startIdx; i < endIdx; i++) {
+    if (normalized[i].role === 'assistant' && normalized[i].text.trim()) {
+      parts.push(normalized[i].text.trim());
+    }
+  }
+  return parts.join('\n\n').trim();
+}
+
 async function executeCodexDispatch(dispatch, payload, target, client, siblingSids = new Set()) {
   const pubOrigin = String(target.publicUrl || '').replace(/\/+$/, '');
   const isStop = ['pause_branch', 'cancel_trial', 'stop_workflow'].includes(dispatch.action);
   const effectiveSessionPath = payload.session_project_path || payload.project_path || 'projects/AM-推理框架调优';
   let sid = (typeof payload.session_id === 'string' && payload.session_id.startsWith('ses_')) ? payload.session_id : null;
-  if (dispatch.action === 'handoff_resume') sid = null;
+  if (dispatch.action === 'handoff_resume') {
+    const prevHoSid = typeof dispatch.result_json?.handoff_target_session_id === 'string' && dispatch.result_json.handoff_target_session_id.startsWith('ses_')
+      ? dispatch.result_json.handoff_target_session_id
+      : null;
+    sid = prevHoSid;
+  }
 
   if (isStop) {
     let pruned = { before: 0, removed: 0 };
     if (sid) {
+      if (payload.extra?.clear_goal === true) {
+        await client.req(`/api/sessions/${encodeURIComponent(sid)}/goal`, {
+          method: 'DELETE',
+          timeoutMs: 6000,
+        }).catch(() => {});
+      }
       pruned = await pruneStaleAgentMeshCodexQueue(client, sid).catch(() => ({ before: 0, removed: 0 }));
-      await client.req(`/api/sessions/${encodeURIComponent(sid)}/interrupt`, {
+      const intRes = await client.req(`/api/sessions/${encodeURIComponent(sid)}/interrupt`, {
         method: 'POST',
         body: {},
         timeoutMs: 8000,
-      }).catch(() => {});
+      }).catch(e => ({ ok: false, status: 0, error: e instanceof Error ? e.message : String(e) }));
+      if (!intRes.ok && intRes.status !== 404) {
+        const errTxt = String(intRes.json?.error?.message || intRes.error || `HTTP ${intRes.status}`);
+        return {
+          ok: false,
+          session_id: sid,
+          session_url: `${pubOrigin}/s/${encodeURIComponent(sid)}`,
+          stop_status: 'stop_unverified',
+          live_running: true,
+          queue_pruned: pruned.removed,
+          error: `Codex interrupt failed (${intRes.status || 'network'}): ${errTxt}`,
+          summary: `⚠️ Codex 中止请求未获网关确认 (${errTxt})，拒绝提前放卡`,
+        };
+      }
+      if (intRes.status !== 404) {
+        let stillRunning = false;
+        let checkErr = '';
+        for (let attempt = 0; attempt < 2; attempt++) {
+          if (attempt > 0) await sleep(350);
+          const checkRes = await client.req(`/api/sessions/${encodeURIComponent(sid)}`, { method: 'GET', timeoutMs: 6000 })
+            .catch(e => ({ ok: false, status: 0, error: e instanceof Error ? e.message : String(e) }));
+          if (!checkRes.ok) {
+            if (checkRes.status === 404) { stillRunning = false; checkErr = ''; break; }
+            checkErr = String(checkRes.json?.error?.message || checkRes.error || `HTTP ${checkRes.status}`);
+            stillRunning = true;
+            continue;
+          }
+          checkErr = '';
+          stillRunning = Boolean(checkRes.json?.session?.running || checkRes.json?.turn?.running);
+          if (!stillRunning) break;
+        }
+        if (stillRunning || checkErr) {
+          return {
+            ok: false,
+            session_id: sid,
+            session_url: `${pubOrigin}/s/${encodeURIComponent(sid)}`,
+            stop_status: 'stop_unverified',
+            live_running: true,
+            queue_pruned: pruned.removed,
+            error: checkErr ? `Codex stop verify failed: ${checkErr}` : `Codex session ${sid} still running after interrupt`,
+            summary: `⚠️ Codex 会话 ${sid} 中止后仍处于运行态或状态无法确认，已保持卡位隔离禁止放卡`,
+          };
+        }
+      }
     }
     return {
       ok: true,
@@ -554,34 +680,54 @@ async function executeCodexDispatch(dispatch, payload, target, client, siblingSi
 
   const tag = payload.extra?.oversight_mode ? 'AM·监管' : `AM·TASK-${payload.task_number ?? '?'}`;
   const rawTitle = payload.branch_title || payload.branch_key;
-  const title = payload.branch_key && rawTitle !== payload.branch_key
+  const forceNewSession = payload.extra?.force_new_session === true || payload.extra?.context_rotated === true;
+  const rotIdx = Number(payload.extra?.session_rotation_index || 0);
+  const rotatedFromSid = String(payload.extra?.rotated_from_session_id || '');
+  const baseTitle = payload.branch_key && rawTitle !== payload.branch_key
     ? `[${tag}] ${rawTitle} (${payload.branch_key})`
     : `[${tag}] ${rawTitle}`;
+  const title = forceNewSession
+    ? `${baseTitle} · R${rotIdx > 0 ? rotIdx : Date.now().toString(36).slice(-4)}`
+    : baseTitle;
   const legacyTitle = `[${tag}] ${rawTitle}`;
 
-  // NEVER reuse an existing session on handoff_resume (must create a fresh session on target instance/harness)!
-  // On non-handoff retries, match strictly by exact branch title (NEVER by cwd alone, avoiding lead/fw-main collision) and exclude sibling branch session IDs!
-  if (!sid && dispatch.action !== 'handoff_resume') {
+  if (forceNewSession) {
+    sid = null;
+  }
+
+  if (!sid && !forceNewSession && dispatch.action !== 'handoff_resume') {
     const listRes = await client.req('/api/sessions', { method: 'GET', timeoutMs: 8000 }).catch(() => ({ ok: false, json: null }));
     if (listRes.ok && Array.isArray(listRes.json?.sessions)) {
       const existing = listRes.json.sessions.find(s => !s.archivedAt
         && !siblingSids.has(String(s.id || ''))
+        && (!rotatedFromSid || String(s.id || '') !== rotatedFromSid)
         && (s.title === title || s.title === legacyTitle));
       if (existing?.id) sid = String(existing.id);
     }
   }
 
+  let preTurnUserCount = 0;
   if (!sid) {
     const createRes = await client.req('/api/sessions', {
       method: 'POST',
-      body: { title, folder: effectiveSessionPath },
+      body: { title, ...(effectiveSessionPath ? { folder: effectiveSessionPath } : {}) },
       timeoutMs: 12000,
     });
     if (!createRes.ok || !createRes.json?.session?.id) {
       const errDetail = createRes.json?.error?.message || createRes.json?.error?.code || createRes.text?.slice(0, 160) || `HTTP ${createRes.status}`;
-      throw new Error(`POST /api/sessions failed (${createRes.status}): ${errDetail}`);
+      const err = new Error(`POST /api/sessions failed (${createRes.status}): ${errDetail}`);
+      if (!createRes.status || createRes.status >= 500 || createRes.status === 429) {
+        err.transientGateway = true;
+      }
+      throw err;
     }
     sid = String(createRes.json.session.id);
+    preTurnUserCount = 0;
+  } else {
+    const histPre = await client.req(`/api/sessions/${encodeURIComponent(sid)}/history?limit=120`, { method: 'GET', timeoutMs: 4000 }).catch(() => ({ ok: false, json: null }));
+    if (histPre.ok && Array.isArray(histPre.json?.entries)) {
+      preTurnUserCount = histPre.json.entries.filter(e => String(e?.kind || e?.data?.role || '').toLowerCase() === 'usermessage' || String(e?.data?.role || '').toLowerCase() === 'user').length;
+    }
   }
 
   let modelFallbackNote = null;
@@ -609,25 +755,72 @@ async function executeCodexDispatch(dispatch, payload, target, client, siblingSi
         || (dispatch.action === 'wakeup_branch' ? (payload.extra?.question || payload.extra?.answer || '') : '')
         || (dispatch.action === 'spawn_session' ? payload.brief || '' : ''),
       );
+  const goalAction = String(payload.extra?.goal_action || '').trim().toLowerCase();
+  const goalObjective = String(payload.extra?.goal_objective || '').trim();
+  let goalSyncNote = '';
+  if (goalAction === 'clear') {
+    await client.req(`/api/sessions/${encodeURIComponent(sid)}/goal`, {
+      method: 'DELETE',
+      timeoutMs: 6000,
+    }).catch(() => {});
+    goalSyncNote = '已清除目标模式';
+  } else if (goalAction === 'set' && goalObjective) {
+    const gSetRes = await client.req(`/api/sessions/${encodeURIComponent(sid)}/goal`, {
+      method: 'POST',
+      body: { objective: goalObjective },
+      timeoutMs: 8000,
+    }).catch(() => ({ ok: false }));
+    if (gSetRes.ok) goalSyncNote = '已开启 Codex 目标模式';
+  } else if (goalAction === 'update' && goalObjective) {
+    let gUpdRes = await client.req(`/api/sessions/${encodeURIComponent(sid)}/goal`, {
+      method: 'PATCH',
+      body: { objective: goalObjective },
+      timeoutMs: 8000,
+    }).catch(() => ({ ok: false }));
+    if (!gUpdRes.ok) {
+      gUpdRes = await client.req(`/api/sessions/${encodeURIComponent(sid)}/goal`, {
+        method: 'POST',
+        body: { objective: goalObjective },
+        timeoutMs: 8000,
+      }).catch(() => ({ ok: false }));
+    }
+    if (gUpdRes.ok) goalSyncNote = '已实时更新 Codex 目标模式';
+  }
+
   let turnStarted = false;
+  let steeredDuringRun = false;
   let turnWarn = '';
   let deliveredWarningIds = [];
   let deliveredRulesVersion = null;
   let queuePrunedCount = 0;
   let queuedDuringRun = false;
+  let queueItemId = '';
   if (rawPrompt.trim() && !(dispatch.action === 'handoff_resume' && payload.extra?.auto_resume === false)) {
     const built = buildEffectivePrompt(payload, rawPrompt.trim());
     deliveredWarningIds = built.deliveredWarningIds || [];
     deliveredRulesVersion = built.deliveredRulesVersion || null;
     const waitIdTag = payload.extra?.wait_id ? `[AM-WAIT:${payload.extra.wait_id}] ` : '';
     const dispatchTag = `[AM-DISPATCH:${dispatch.id}] `;
+    const markedPrompt = built.prompt.includes(`[AM-DISPATCH:${dispatch.id}]`)
+      ? built.prompt
+      : `${dispatchTag}\n${built.prompt}`;
     let turnRes = await client.req(`/api/sessions/${encodeURIComponent(sid)}/turns`, {
       method: 'POST',
-      body: { text: built.prompt },
+      body: { text: markedPrompt },
       timeoutMs: 15000,
     }).catch(e => ({ ok: false, status: 0, error: e instanceof Error ? e.message : String(e) }));
+    if (!turnRes.ok && turnRes.status === 409 && payload.extra?.steer_now === true) {
+      const steerRes = await client.req(`/api/sessions/${encodeURIComponent(sid)}/steer`, {
+        method: 'POST',
+        body: { text: markedPrompt },
+        timeoutMs: 12000,
+      }).catch(e => ({ ok: false, status: 0, error: e instanceof Error ? e.message : String(e) }));
+      if (steerRes.ok) {
+        turnRes = steerRes;
+        steeredDuringRun = true;
+      }
+    }
     if (!turnRes.ok && turnRes.status === 409) {
-      // AR05: Session is running a turn -> POST new queue item FIRST, NEVER prune distinct wait_id items or delete before POST succeeds!
       queuedDuringRun = true;
       const preQ = await client.req(`/api/sessions/${encodeURIComponent(sid)}/queue`, { method: 'GET', timeoutMs: 6000 }).catch(() => ({ ok: false, json: null }));
       const preIds = new Set((Array.isArray(preQ.json?.queue) ? preQ.json.queue : []).map(it => String(it?.id || '')).filter(Boolean));
@@ -644,9 +837,15 @@ async function executeCodexDispatch(dispatch, payload, target, client, siblingSi
             .map(it => String(it?.id || ''))
             .filter(idVal => idVal && !preIds.has(idVal)),
         );
-        if (turnRes.json?.item?.id) newIds.add(String(turnRes.json.item.id));
-        if (turnRes.json?.id) newIds.add(String(turnRes.json.id));
-        // Only prune older duplicate AM items AFTER new item is durably queued, ALWAYS preserving distinct wait_ids and human messages!
+        if (turnRes.json?.item?.id) {
+          queueItemId = String(turnRes.json.item.id);
+          newIds.add(queueItemId);
+        } else if (turnRes.json?.id) {
+          queueItemId = String(turnRes.json.id);
+          newIds.add(queueItemId);
+        } else if (newIds.size > 0) {
+          queueItemId = [...newIds][0];
+        }
         const pruned = await pruneStaleAgentMeshCodexQueue(client, sid, {
           preserveDistinctWaits: true,
           currentWaitId: String(payload.extra?.wait_id || ''),
@@ -656,11 +855,10 @@ async function executeCodexDispatch(dispatch, payload, target, client, siblingSi
       }
     }
     if (turnRes.ok) {
-      turnStarted = true;
+      turnStarted = !queuedDuringRun;
     } else {
       turnWarn = String(turnRes.json?.error?.message || turnRes.json?.error?.code || turnRes.error || `HTTP ${turnRes.status}`);
       console.warn(`[tuning-worker] Codex /turns failed for ${sid}: ${turnWarn}`);
-      // AR02: HTTP 5xx / 429 / network failure MUST throw transient error for delivery retry — NEVER ack ok=true with model_turn_executed=false!
       if (!turnRes.status || turnRes.status >= 500 || turnRes.status === 429) {
         const gErr = new Error(`Codex ${queuedDuringRun ? '/queue' : '/turns'} gateway error (${turnRes.status || 'network'}): ${turnWarn}`);
         gErr.transientGateway = true;
@@ -670,21 +868,27 @@ async function executeCodexDispatch(dispatch, payload, target, client, siblingSi
       }
     }
   }
+  const deliveryState = queuedDuringRun ? 'queued' : (steeredDuringRun ? 'steered' : (turnStarted ? 'executed' : 'bound'));
   return {
     ok: true,
     session_id: sid,
     session_url: `${pubOrigin}/s/${encodeURIComponent(sid)}`,
+    delivery_state: deliveryState,
     model_turn_executed: turnStarted,
+    ...(turnStarted ? { target_user_ordinal: preTurnUserCount } : {}),
     ...(modelFallbackNote ? { model_fallback_note: modelFallbackNote } : {}),
     ...(deliveredWarningIds.length ? { delivered_warning_ids: deliveredWarningIds } : {}),
     ...(deliveredRulesVersion ? { delivered_rules_version: deliveredRulesVersion } : {}),
-    ...(queuedDuringRun ? { queued_during_run: true, queue_pruned: queuePrunedCount } : {}),
-    live_running: turnStarted,
-    summary: turnStarted
-      ? (queuedDuringRun
-        ? `Codex 会话 ${sid} 运行中，已安全入队最新指令${queuePrunedCount > 0 ? `（清理 ${queuePrunedCount} 条过期重复排队）` : ''}`
-        : `已通过 Codex 会话 ${sid} 下发并启动执行`)
-      : `已绑定 Codex 会话 ${sid}（待命${turnWarn ? ` · ${turnWarn}` : ''}）`,
+    ...(steeredDuringRun ? { steered_during_run: true } : {}),
+    ...(queuedDuringRun ? { queued_during_run: true, queue_pruned: queuePrunedCount, ...(queueItemId ? { queue_item_id: queueItemId } : {}) } : {}),
+    live_running: turnStarted || queuedDuringRun,
+    summary: steeredDuringRun
+      ? `Codex 会话 ${sid} 运行中，已实时插话送达最新消息${goalSyncNote ? `（${goalSyncNote}）` : ''}`
+      : queuedDuringRun
+        ? `Codex 会话 ${sid} 运行中，已安全入队最新指令${queuePrunedCount > 0 ? `（清理 ${queuePrunedCount} 条过期重复排队）` : ''}${goalSyncNote ? `（${goalSyncNote}）` : ''}`
+        : turnStarted
+          ? `已通过 Codex 会话 ${sid} 下发并启动执行${goalSyncNote ? `（${goalSyncNote}）` : ''}`
+          : `已绑定 Codex 会话 ${sid}（待命${turnWarn ? ` · ${turnWarn}` : ''}）`,
   };
 }
 
@@ -696,16 +900,72 @@ async function executeAgyDispatch(dispatch, payload, target, client, siblingSids
   let sid = (typeof payload.session_id === 'string' && payload.session_id && !payload.session_id.startsWith('agy_pending_') && !payload.session_id.startsWith('ses_') && !payload.session_id.startsWith('dsh_'))
     ? payload.session_id
     : null;
-  if (dispatch.action === 'handoff_resume') sid = null;
+  if (dispatch.action === 'handoff_resume') {
+    const prevHoSid = typeof dispatch.result_json?.handoff_target_session_id === 'string'
+      && dispatch.result_json.handoff_target_session_id
+      && !dispatch.result_json.handoff_target_session_id.startsWith('agy_pending_')
+      ? dispatch.result_json.handoff_target_session_id
+      : null;
+    sid = prevHoSid;
+  }
 
   if (isStop) {
     if (sid) {
-      await client.req(`/integrations/agy/api/sessions/${encodeURIComponent(sid)}/cancel`, {
+      if (payload.extra?.clear_goal === true) {
+        await client.req(`/integrations/agy/api/sessions/${encodeURIComponent(sid)}/goal`, {
+          method: 'POST',
+          headers: agyHeaders,
+          body: { action: 'clear' },
+          timeoutMs: 6000,
+        }).catch(() => {});
+      }
+      const canRes = await client.req(`/integrations/agy/api/sessions/${encodeURIComponent(sid)}/cancel`, {
         method: 'POST',
         headers: agyHeaders,
         body: {},
         timeoutMs: 8000,
-      }).catch(() => {});
+      }).catch(e => ({ ok: false, status: 0, error: e instanceof Error ? e.message : String(e) }));
+      if (!canRes.ok && canRes.status !== 404) {
+        const errTxt = String(canRes.json?.error?.message || canRes.json?.error || canRes.error || `HTTP ${canRes.status}`);
+        return {
+          ok: false,
+          session_id: sid,
+          session_url: `${pubOrigin}/agy/s/${encodeURIComponent(sid)}`,
+          stop_status: 'stop_unverified',
+          live_running: true,
+          error: `AGY cancel failed (${canRes.status || 'network'}): ${errTxt}`,
+          summary: `⚠️ AGY 中止请求未获网关确认 (${errTxt})，拒绝提前放卡`,
+        };
+      }
+      if (canRes.status !== 404) {
+        let stillRunning = false;
+        let checkErr = '';
+        for (let attempt = 0; attempt < 2; attempt++) {
+          if (attempt > 0) await sleep(350);
+          const checkRes = await client.req(`/integrations/agy/api/sessions/${encodeURIComponent(sid)}?slim=1`, { method: 'GET', timeoutMs: 6000 })
+            .catch(e => ({ ok: false, status: 0, error: e instanceof Error ? e.message : String(e) }));
+          if (!checkRes.ok) {
+            if (checkRes.status === 404) { stillRunning = false; checkErr = ''; break; }
+            checkErr = String(checkRes.json?.error?.message || checkRes.error || `HTTP ${checkRes.status}`);
+            stillRunning = true;
+            continue;
+          }
+          checkErr = '';
+          stillRunning = Boolean(checkRes.json?.busy || checkRes.json?.running);
+          if (!stillRunning) break;
+        }
+        if (stillRunning || checkErr) {
+          return {
+            ok: false,
+            session_id: sid,
+            session_url: `${pubOrigin}/agy/s/${encodeURIComponent(sid)}`,
+            stop_status: 'stop_unverified',
+            live_running: true,
+            error: checkErr ? `AGY stop verify failed: ${checkErr}` : `AGY session ${sid} still running after cancel`,
+            summary: `⚠️ AGY 会话 ${sid} 中止后仍处于运行态或状态无法确认，已保持卡位隔离禁止放卡`,
+          };
+        }
+      }
     }
     return {
       ok: true,
@@ -718,18 +978,28 @@ async function executeAgyDispatch(dispatch, payload, target, client, siblingSids
   }
 
   const agyTag = payload.extra?.oversight_mode ? 'AM·监管' : `AM·TASK-${payload.task_number ?? '?'}`;
-  const agyTitle = `[${agyTag}] ${payload.branch_title || payload.branch_key}`;
+  const forceNewAgySession = payload.extra?.force_new_session === true || payload.extra?.context_rotated === true;
+  const agyRotIdx = Number(payload.extra?.session_rotation_index || 0);
+  const agyRotatedFromSid = String(payload.extra?.rotated_from_session_id || '');
+  const baseAgyTitle = `[${agyTag}] ${payload.branch_title || payload.branch_key}`;
+  const agyTitle = forceNewAgySession
+    ? `${baseAgyTitle} · R${agyRotIdx > 0 ? agyRotIdx : Date.now().toString(36).slice(-4)}`
+    : baseAgyTitle;
   const agyAttnText = (payload.extra?.oversight_mode
     ? `AM·监管·T${payload.task_number ?? '?'}`
     : `AM·T${payload.task_number ?? '?'}·${payload.branch_key}`
   ).slice(0, 24);
   let configOptions = [];
   let alreadyRunning = false;
-  if (!sid && dispatch.action === 'spawn_session') {
+  if (forceNewAgySession) {
+    sid = null;
+  }
+  if (!sid && !forceNewAgySession && dispatch.action === 'spawn_session') {
     const listRes = await client.req('/integrations/agy/api/sessions', { method: 'GET', timeoutMs: 6000 }).catch(() => ({ ok: false, json: null }));
     if (listRes.ok && Array.isArray(listRes.json?.sessions)) {
       const existing = listRes.json.sessions.find(s => !s.web?.archived
         && !siblingSids.has(String(s.sessionId || ''))
+        && (!agyRotatedFromSid || String(s.sessionId || '') !== agyRotatedFromSid)
         && (s.web?.attentionLabel?.text === agyAttnText || s.title === agyTitle));
       if (existing?.sessionId) {
         sid = String(existing.sessionId);
@@ -738,6 +1008,7 @@ async function executeAgyDispatch(dispatch, payload, target, client, siblingSids
     }
   }
 
+  let preTurnUserCount = 0;
   if (!sid) {
     const title = agyTitle;
     const createRes = await client.req('/integrations/agy/api/sessions', {
@@ -750,6 +1021,11 @@ async function executeAgyDispatch(dispatch, payload, target, client, siblingSids
     const createdId = String(createdSess?.sessionId || createdSess?.id || '').trim();
     if (!createRes.ok || !createdId) {
       const reason = createRes.json?.error?.code || createRes.json?.error || createRes.error || `HTTP ${createRes.status}`;
+      if (!createRes.status || createRes.status >= 500 || createRes.status === 429) {
+        const gErr = new Error(`AGY /sessions gateway error (${createRes.status || 'network'}): ${reason}`);
+        gErr.transientGateway = true;
+        throw gErr;
+      }
       return {
         ok: true,
         session_id: `agy_pending_${String(dispatch.workflow_id).slice(0, 8)}_${dispatch.branch_key}`,
@@ -760,6 +1036,7 @@ async function executeAgyDispatch(dispatch, payload, target, client, siblingSids
       };
     }
     sid = createdId;
+    preTurnUserCount = 0;
     if (Array.isArray(createdSess?.configOptions)) configOptions = createdSess.configOptions;
   } else {
     const viewRes = await client.req(`/integrations/agy/api/sessions/${encodeURIComponent(sid)}?slim=1`, {
@@ -768,6 +1045,9 @@ async function executeAgyDispatch(dispatch, payload, target, client, siblingSids
     }).catch(() => ({ ok: false, json: null }));
     if (viewRes.ok && Array.isArray(viewRes.json?.configOptions)) {
       configOptions = viewRes.json.configOptions;
+    }
+    if (viewRes.ok && Array.isArray(viewRes.json?.messages)) {
+      preTurnUserCount = viewRes.json.messages.filter(m => String(m?.role || '').toLowerCase() === 'user').length;
     }
   }
 
@@ -827,14 +1107,64 @@ async function executeAgyDispatch(dispatch, payload, target, client, siblingSids
       );
   const skipDuplicateSpawn = dispatch.action === 'spawn_session' && alreadyRunning;
   let turnStarted = alreadyRunning;
+  let goalHandled = false;
+  let goalSyncNote = '';
   let deliveredWarningIds = [];
   let deliveredRulesVersion = null;
-  if (!skipDuplicateSpawn && rawPrompt.trim() && !(dispatch.action === 'handoff_resume' && payload.extra?.auto_resume === false)) {
+  const agyGoalAction = String(payload.extra?.goal_action || '').trim().toLowerCase();
+  const agyGoalObjective = String(payload.extra?.goal_objective || '').trim().slice(0, 9600);
+
+  if (agyGoalAction === 'clear') {
+    await client.req(`/integrations/agy/api/sessions/${encodeURIComponent(sid)}/goal`, {
+      method: 'POST',
+      headers: agyHeaders,
+      body: { action: 'clear' },
+      timeoutMs: 6000,
+    }).catch(() => {});
+    goalSyncNote = '已清除 AGY 目标模式';
+  } else if (!skipDuplicateSpawn && agyGoalAction === 'set' && agyGoalObjective && !(dispatch.action === 'handoff_resume' && payload.extra?.auto_resume === false)) {
+    const goalRes = await client.req(`/integrations/agy/api/sessions/${encodeURIComponent(sid)}/goal`, {
+      method: 'POST',
+      headers: agyHeaders,
+      body: { action: 'set', objective: agyGoalObjective, startNow: true },
+      timeoutMs: 15000,
+    }).catch(e => ({ ok: false, status: 0, error: e instanceof Error ? e.message : String(e) }));
+    if (goalRes.ok) {
+      turnStarted = true;
+      goalHandled = true;
+      goalSyncNote = '已开启 AGY 目标模式并启动执行';
+    }
+  } else if (!skipDuplicateSpawn && agyGoalAction === 'update' && agyGoalObjective) {
+    let goalRes = await client.req(`/integrations/agy/api/sessions/${encodeURIComponent(sid)}/goal`, {
+      method: 'POST',
+      headers: agyHeaders,
+      body: { action: 'update', objective: agyGoalObjective },
+      timeoutMs: 15000,
+    }).catch(e => ({ ok: false, status: 0, error: e instanceof Error ? e.message : String(e) }));
+    if (!goalRes.ok) {
+      goalRes = await client.req(`/integrations/agy/api/sessions/${encodeURIComponent(sid)}/goal`, {
+        method: 'POST',
+        headers: agyHeaders,
+        body: { action: 'set', objective: agyGoalObjective, startNow: true },
+        timeoutMs: 15000,
+      }).catch(e => ({ ok: false, status: 0, error: e instanceof Error ? e.message : String(e) }));
+    }
+    if (goalRes.ok) {
+      turnStarted = true;
+      goalHandled = true;
+      goalSyncNote = '已实时更新 AGY 目标模式并同步引导';
+    }
+  }
+
+  if (!goalHandled && !skipDuplicateSpawn && rawPrompt.trim() && !(dispatch.action === 'handoff_resume' && payload.extra?.auto_resume === false)) {
     const built = buildEffectivePrompt(payload, rawPrompt.trim());
     deliveredWarningIds = built.deliveredWarningIds || [];
     deliveredRulesVersion = built.deliveredRulesVersion || null;
+    const markedPrompt = built.prompt.includes(`[AM-DISPATCH:${dispatch.id}]`)
+      ? built.prompt
+      : `[AM-DISPATCH:${dispatch.id}]\n${built.prompt}`;
     const promptBody = {
-      prompt: built.prompt,
+      prompt: markedPrompt,
       ...(dispatch.action !== 'spawn_session' ? { enqueue: true } : {}),
       ...(payload.extra?.steer_now === true ? { steer: true } : {}),
     };
@@ -849,7 +1179,6 @@ async function executeAgyDispatch(dispatch, payload, target, client, siblingSids
     } else {
       const agyErrTxt = String(promptRes.json?.error?.message || promptRes.json?.error || promptRes.error || `HTTP ${promptRes.status}`);
       console.warn(`[tuning-worker] AGY /prompt failed for ${sid}: ${agyErrTxt}`);
-      // AR02: HTTP 5xx / 429 / network failure MUST throw transient error for delivery retry — NEVER ack ok=true with model_turn_executed=false!
       if (!promptRes.status || promptRes.status >= 500 || promptRes.status === 429) {
         const gErr = new Error(`AGY /prompt gateway error (${promptRes.status || 'network'}): ${agyErrTxt}`);
         gErr.transientGateway = true;
@@ -863,12 +1192,18 @@ async function executeAgyDispatch(dispatch, payload, target, client, siblingSids
     ok: true,
     session_id: sid,
     session_url: `${pubOrigin}/agy/s/${encodeURIComponent(sid)}`,
+    delivery_state: turnStarted ? 'executed' : 'bound',
     model_turn_executed: turnStarted,
+    ...(turnStarted ? { target_user_ordinal: preTurnUserCount } : {}),
     ...(modelFallbackNote ? { model_fallback_note: modelFallbackNote } : {}),
     ...(deliveredWarningIds.length ? { delivered_warning_ids: deliveredWarningIds } : {}),
     ...(deliveredRulesVersion ? { delivered_rules_version: deliveredRulesVersion } : {}),
     live_running: turnStarted,
-    summary: turnStarted ? `已通过 AGY 会话 ${sid} 下发并启动执行` : `已绑定 AGY 会话 ${sid}（待命）`,
+    summary: goalSyncNote
+      ? `AGY 会话 ${sid}：${goalSyncNote}`
+      : turnStarted
+        ? `已通过 AGY 会话 ${sid} 下发并启动执行${payload.extra?.steer_now ? '（实时插话）' : ''}`
+        : `已绑定 AGY 会话 ${sid}（待命）`,
   };
 }
 
@@ -881,15 +1216,15 @@ async function claimNextNativeDispatch() {
        JOIN tuning_workflows w ON w.id = b.workflow_id
        WHERE d.workflow_id=b.workflow_id AND d.branch_key=b.branch_key
          AND d.status='pending'
-         AND d.target_agent_id <> 'managed-default'
+         AND (d.target_agent_id <> 'managed-default' OR d.harness IN ('codex', 'agy'))
          AND (
            d.epoch < b.epoch
-           OR b.status='completed'
            OR (
              d.action NOT IN ('pause_branch', 'cancel_trial', 'stop_workflow')
              AND (
-               w.status IN ('paused', 'completed')
-               OR (w.status = 'waiting_review' AND d.action IN ('dsh_turn', 'handoff_resume', 'resume_branch'))
+               b.status='completed'
+               OR w.status IN ('paused', 'completed')
+               OR (w.status = 'waiting_review' AND COALESCE((d.payload_json->'extra'->>'allow_in_waiting_review')::boolean, false) = false AND d.action IN ('dsh_turn', 'handoff_resume', 'resume_branch'))
                OR b.status IN ('paused', 'paused_guardrail', 'quarantined', 'cancelled', 'queued')
                OR (b.track = 'track_formal' AND b.design_ready = false)
                OR COALESCE((b.runtime_context_json->>'never_started')::boolean, false) = true
@@ -991,7 +1326,7 @@ async function claimNextNativeDispatch() {
            updated_at=now()
         WHERE id = (
           SELECT id FROM tuning_dispatches
-          WHERE target_agent_id <> 'managed-default'
+          WHERE (target_agent_id <> 'managed-default' OR harness IN ('codex', 'agy'))
             AND (
               (
                 status = 'pending'
@@ -1007,7 +1342,14 @@ async function claimNextNativeDispatch() {
                 AND COALESCE((result_json->>'worker_attempts')::int, 0) < 3
               )
             )
-          ORDER BY created_at ASC
+          ORDER BY
+            CASE
+              WHEN COALESCE((payload_json->'extra'->>'oversight_mode')::boolean, false) THEN 0
+              WHEN action NOT IN ('cancel_trial', 'pause_branch', 'stop_workflow') THEN 1
+              ELSE 2
+            END ASC,
+            COALESCE((result_json->>'worker_attempts')::int, 0) ASC,
+            created_at ASC
           LIMIT 1
           FOR UPDATE SKIP LOCKED
         )
@@ -1108,6 +1450,7 @@ export async function runTuningDispatchCycle(signal) {
 
     await runnerAckDispatch(actor, dispatch.id, {
       ack_epoch: Number(dispatch.epoch || 1),
+      ...(payload.extra?.oversight_mode && payload.extra?.overseer_epoch ? { overseer_epoch: Number(payload.extra.overseer_epoch) } : {}),
       ...ackBody,
     });
   } catch (err) {
@@ -1117,15 +1460,17 @@ export async function runTuningDispatchCycle(signal) {
     const isStopAct = ['pause_branch', 'cancel_trial', 'stop_workflow'].includes(dispatch.action);
     console.error(`[tuning-worker] dispatch ${dispatch.id} (${dispatch.branch_key}/${dispatch.action}) failed (attempt ${attempts}, transient=${isTransient}):`, msg);
     if (isTransient && !isStopAct && attempts < 3) {
-      // AR02: Persist bound session_id (if created before /turns or /prompt 503'd) so retry reuses the same session instead of creating duplicates!
       const retryAfter = new Date(Date.now() + attempts * 8000).toISOString();
       const boundSid = err?.sessionId ? String(err.sessionId) : null;
       const boundUrl = err?.sessionUrl ? String(err.sessionUrl) : null;
       await transaction(async cx => {
-        if (boundSid) {
+        if (boundSid && !payload.extra?.oversight_mode) {
           await cx.query(
-            `UPDATE tuning_branches SET session_id=COALESCE(session_id, $3), session_url=COALESCE(session_url, $4), updated_at=now() WHERE workflow_id=$1 AND branch_key=$2`,
-            [dispatch.workflow_id, dispatch.branch_key, boundSid, boundUrl],
+            `UPDATE tuning_branches
+             SET session_id=COALESCE(session_id, $3), session_url=COALESCE(session_url, $4), updated_at=now()
+             WHERE workflow_id=$1 AND branch_key=$2 AND epoch=$5 AND harness=$6
+               AND status NOT IN ('paused','paused_guardrail','cancelled','completed','quarantined')`,
+            [dispatch.workflow_id, dispatch.branch_key, boundSid, boundUrl, Number(dispatch.epoch || 1), String(dispatch.harness || payload.harness || 'codex')],
           );
         }
         await cx.query(
@@ -1135,7 +1480,16 @@ export async function runTuningDispatchCycle(signal) {
                result_json=COALESCE(result_json, '{}'::jsonb) || $2::jsonb,
                updated_at=now()
            WHERE id=$1 AND status='claimed'`,
-          [dispatch.id, JSON.stringify({ retry_after: retryAfter, last_transient_error: msg.slice(0, 300), model_turn_executed: false }), boundSid],
+          [
+            dispatch.id,
+            JSON.stringify({
+              retry_after: retryAfter,
+              last_transient_error: msg.slice(0, 300),
+              model_turn_executed: false,
+              ...(boundSid && dispatch.action === 'handoff_resume' ? { handoff_target_session_id: boundSid } : {}),
+            }),
+            boundSid,
+          ],
         );
       }).catch(() => {});
       return true;
@@ -1143,6 +1497,7 @@ export async function runTuningDispatchCycle(signal) {
     await runnerAckDispatch(actor, dispatch.id, {
       ok: false,
       ack_epoch: Number(dispatch.epoch || 1),
+      ...(payload.extra?.oversight_mode && payload.extra?.overseer_epoch ? { overseer_epoch: Number(payload.extra.overseer_epoch) } : {}),
       ...(err?.sessionId ? { session_id: String(err.sessionId) } : {}),
       ...(err?.sessionUrl ? { session_url: String(err.sessionUrl) } : {}),
       model_turn_executed: false,
@@ -1198,6 +1553,23 @@ function appendReplyHistory(rt, { text, source, at, tokens_delta = 0 }) {
  * Reflects live `running` <-> `idle` transitions, latest assistant summary,
  * and reported token usage back into `tuning_branches` without sending any LLM prompt.
  */
+async function stampBranchSyncBackoff(branchId, prevRt = {}, reason = 'unreachable') {
+  const nowMs = Date.now();
+  const failCount = Math.min(8, Number(prevRt?.sync_fail_count || 0) + 1);
+  const backoffSec = Math.min(300, 15 * (2 ** (failCount - 1)));
+  const retryAfter = new Date(nowMs + backoffSec * 1000).toISOString();
+  const patch = {
+    last_polled_at: new Date(nowMs).toISOString(),
+    sync_fail_count: failCount,
+    sync_retry_after: retryAfter,
+    last_sync_error: String(reason || 'unreachable').slice(0, 160),
+  };
+  await one(
+    `UPDATE tuning_branches SET runtime_context_json = COALESCE(runtime_context_json, '{}'::jsonb) || $2::jsonb WHERE id=$1 RETURNING id`,
+    [branchId, JSON.stringify(patch)],
+  ).catch(() => {});
+}
+
 export async function syncLiveAsyncSessionsCycle() {
   await ensureTuningSchema();
   const rows = await many(
@@ -1207,7 +1579,7 @@ export async function syncLiveAsyncSessionsCycle() {
             b.target_agent_owner_id AS br_agent_owner_id,
             b.assignee_member_id, b.parent_branch_key, b.scope_contract, b.termination_criteria,
             w.task_id, w.title AS wf_title, w.created_by AS wf_created_by, w.target_agent_id AS wf_agent_id,
-            w.objective_version, w.stage, COALESCE(w.objective_json->>'workflow_mode', 'free_collab') AS workflow_mode, t.number AS task_number
+            w.objective_version, w.stage, w.objective_json, COALESCE(w.objective_json->>'workflow_mode', 'free_collab') AS workflow_mode, t.number AS task_number
      FROM tuning_branches b
      JOIN tuning_workflows w ON w.id = b.workflow_id
      JOIN tasks t ON t.id = w.task_id
@@ -1217,7 +1589,10 @@ export async function syncLiveAsyncSessionsCycle() {
        AND b.session_id IS NOT NULL
        AND b.session_id <> ''
        AND b.session_id NOT LIKE 'agy_pending_%'
-       AND COALESCE(b.target_agent_id, w.target_agent_id, '') <> 'managed-default'
+       AND (
+         COALESCE(b.runtime_context_json->>'sync_retry_after', '') = ''
+         OR (b.runtime_context_json->>'sync_retry_after')::timestamptz <= now()
+       )
      ORDER BY COALESCE((b.runtime_context_json->>'last_polled_at')::timestamptz, '1970-01-01'::timestamptz) ASC, b.updated_at ASC
      LIMIT 24`,
   );
@@ -1227,19 +1602,22 @@ export async function syncLiveAsyncSessionsCycle() {
       let target;
       if (b.codexweb_grant_id) {
         const grant = await one(`SELECT * FROM tuning_codexweb_grants WHERE id=$1 AND status='active'`, [b.codexweb_grant_id]);
-        if (!grant) continue;
+        if (!grant) { await stampBranchSyncBackoff(b.id, b.runtime_context_json, 'grant_inactive'); continue; }
         target = await resolveAuthorizedCodexWebTarget(grant);
       } else {
         const agentId = b.br_agent_id || b.wf_agent_id;
-        if (!agentId) continue;
+        if (!agentId) { await stampBranchSyncBackoff(b.id, b.runtime_context_json, 'missing_agent_id'); continue; }
         target = await resolveCodexWebTarget({ id: b.br_agent_owner_id || b.wf_created_by }, agentId);
       }
       const client = await openCodexWebSession(target);
-      if (!client.authenticated) continue;
+      if (!client.authenticated) { await stampBranchSyncBackoff(b.id, b.runtime_context_json, 'auth_failed'); continue; }
 
       const rt = (b.runtime_context_json && typeof b.runtime_context_json === 'object')
         ? { ...b.runtime_context_json }
         : {};
+      rt.sync_fail_count = 0;
+      delete rt.sync_retry_after;
+      delete rt.last_sync_error;
       let isRunning = b.status === 'running';
       let latestAssistant = '';
       let latestFullText = '';
@@ -1251,7 +1629,7 @@ export async function syncLiveAsyncSessionsCycle() {
           method: 'GET',
           timeoutMs: 4000,
         }).catch(() => ({ ok: false, json: null }));
-        if (!view.ok || !view.json) continue;
+        if (!view.ok || !view.json) { await stampBranchSyncBackoff(b.id, b.runtime_context_json, 'agy_view_failed'); continue; }
         const snap = view.json;
         stateObserved = true;
         isRunning = Boolean(snap.busy || snap.running);
@@ -1324,7 +1702,7 @@ export async function syncLiveAsyncSessionsCycle() {
           method: 'GET',
           timeoutMs: 4000,
         }).catch(() => ({ ok: false, json: null }));
-        if (!view.ok || !view.json?.session) continue;
+        if (!view.ok || !view.json?.session) { await stampBranchSyncBackoff(b.id, b.runtime_context_json, 'codex_view_failed'); continue; }
         const sess = view.json.session;
         const turn = view.json.turn || null;
         stateObserved = true;
@@ -1399,11 +1777,11 @@ export async function syncLiveAsyncSessionsCycle() {
             }
           }
         }
-        if (!turnText && typeof sess.lastMessagePreview === 'string' && sess.lastMessagePreview.trim()) {
+        if (!turnText && b.workflow_mode !== 'dual_audit' && typeof sess.lastMessagePreview === 'string' && sess.lastMessagePreview.trim()) {
           turnText = sess.lastMessagePreview;
         }
         if (turnText) {
-          latestFullText = normalizeFullReplyText(turnText, b.workflow_mode === 'dual_audit' ? 60000 : 4000);
+          latestFullText = normalizeFullReplyText(turnText, b.workflow_mode === 'dual_audit' ? 120000 : 4000);
           latestAssistant = summarizeLatestText(turnText, 280);
         }
         // Fetch authoritative cumulative billed thread tokens from stock CodexWeb `/api/sessions/:id/status`!
@@ -1413,11 +1791,18 @@ export async function syncLiveAsyncSessionsCycle() {
         }).catch(() => ({ ok: false, json: null }));
         const codexBd = parseCodexStatusTokens(statusRes.ok ? statusRes.json : null, view.json);
         if (codexBd && codexBd.total > 0) {
-          const prevCumulative = Math.max(Number(rt.codex_total_tokens_synced || 0), Number(b.tokens_used || 0));
-          if (codexBd.total > prevCumulative) {
-            tokensDelta = Math.round(codexBd.total - prevCumulative);
+          // Track cumulative tokens per session_id so context auto-rotation / handoff to a new session NEVER drops token accounting!
+          const baselines = (rt.session_token_baselines && typeof rt.session_token_baselines === 'object') ? { ...rt.session_token_baselines } : {};
+          const sidKey = String(b.session_id || '');
+          const prevForSid = sidKey && baselines[sidKey] != null
+            ? Number(baselines[sidKey] || 0)
+            : (Object.keys(baselines).length === 0 ? Math.max(Number(rt.codex_total_tokens_synced || 0), Number(b.tokens_used || 0)) : 0);
+          if (codexBd.total > prevForSid) {
+            tokensDelta = Math.round(codexBd.total - prevForSid);
           }
-          rt.codex_total_tokens_synced = Math.max(prevCumulative, codexBd.total);
+          if (sidKey) baselines[sidKey] = Math.max(prevForSid, Math.round(codexBd.total));
+          rt.session_token_baselines = baselines;
+          rt.codex_total_tokens_synced = Object.values(baselines).reduce((acc, v) => acc + Math.max(0, Number(v || 0)), 0);
           rt.token_breakdown = codexBd;
         } else {
           const ctxUsed = Number(
@@ -1443,15 +1828,37 @@ export async function syncLiveAsyncSessionsCycle() {
         : (isRunning ? 'Codex 执行中：' : 'Codex 最新回复：');
       const nextSummary = latestAssistant ? `${prefix}${latestAssistant}` : null;
       const nowIso = new Date().toISOString();
+      // Feature 2: Auto-schedule context rotation when an idle branch's context window exceeds threshold (NEVER mid-turn!)
+      let contextRotationScheduledNow = null;
+      const costGuardSync = resolveCostGuard(b.objective_json);
+      const curCtxUsed = Number(rt.token_breakdown?.context_used || 0);
+      if (
+        nextStatus === 'idle'
+        && b.workflow_mode !== 'dual_audit'
+        && costGuardSync.auto_rotate_context !== false
+        && costGuardSync.context_rotate_threshold > 0
+        && curCtxUsed >= costGuardSync.context_rotate_threshold
+        && !rt.pending_context_rotation
+      ) {
+        rt.pending_context_rotation = {
+          scheduled_at: nowIso,
+          prev_session_id: b.session_id,
+          prev_context_used: Math.round(curCtxUsed),
+          threshold: costGuardSync.context_rotate_threshold,
+          reason: 'context_threshold_exceeded',
+        };
+        contextRotationScheduledNow = rt.pending_context_rotation;
+      }
       const statusChanged = nextStatus !== b.status;
       const summaryChanged = Boolean(nextSummary && nextSummary !== b.last_summary);
       const fullChanged = Boolean(latestFullText && latestFullText !== String(rt.last_full_reply || ''));
+      const hasPendingRectToFinalize = Boolean(nextStatus === 'idle' && rt.pending_rectification?.finding_ids?.length && latestFullText);
       const finishedActiveTurn = b.role !== 'master' && b.status === 'running' && nextStatus === 'idle';
       const nowMs = Date.now();
       const updatedMs = b.updated_at ? Date.parse(String(b.updated_at)) : nowMs;
       const breakdownAdded = Boolean(rt.token_breakdown && !b.runtime_context_json?.token_breakdown?.source);
       const stalledRunning = b.status === 'running' && nextStatus === 'running' && !summaryChanged && !fullChanged && tokensDelta <= 0 && (nowMs - updatedMs > 20 * 60 * 1000);
-      if (!statusChanged && !summaryChanged && !fullChanged && tokensDelta <= 0 && !breakdownAdded && !stalledRunning) {
+      if (!statusChanged && !summaryChanged && !fullChanged && tokensDelta <= 0 && !breakdownAdded && !stalledRunning && !contextRotationScheduledNow && !hasPendingRectToFinalize) {
         // AR11: Always stamp last_polled_at (without bumping updated_at) so fair round-robin LRU rotates across >16 sessions!
         await one(
           `UPDATE tuning_branches SET runtime_context_json = jsonb_set(COALESCE(runtime_context_json, '{}'::jsonb), '{last_polled_at}', to_jsonb($2::text), true) WHERE id=$1 RETURNING id`,
@@ -1533,6 +1940,19 @@ export async function syncLiveAsyncSessionsCycle() {
             collaboration: `主控 ${String(b.harness || 'agy').toUpperCase()} 实时同步`,
           });
         }
+        if (updated && contextRotationScheduledNow) {
+          await cx.query(
+            `INSERT INTO tuning_events(workflow_id, branch_key, kind, actor_id, title, detail_json)
+             VALUES($1, $2, 'context_rotation_scheduled', $3, $4, $5)`,
+            [
+              b.workflow_id,
+              b.branch_key,
+              b.wf_created_by || null,
+              `分支 ${b.branch_key} 上下文已达 ${Math.round(contextRotationScheduledNow.prev_context_used / 1000)}K（≥ ${Math.round(contextRotationScheduledNow.threshold / 1000)}K），下轮派单将自动切至洁净新会话省 Token`,
+              JSON.stringify(contextRotationScheduledNow),
+            ],
+          );
+        }
         if (updated && tokensDelta > 0) {
           const tot = await one(
             `SELECT COALESCE(SUM(tokens_used), 0)::bigint AS branch_tokens FROM tuning_branches WHERE workflow_id=$1`,
@@ -1549,13 +1969,18 @@ export async function syncLiveAsyncSessionsCycle() {
         }
       });
 
-      // Dual-Core Adversarial Audit: immediately tick alternation engine when dev/audit completes a turn (NEVER route to lead!)
-      if (finishedActiveTurn && b.workflow_mode === 'dual_audit') {
+      // Async A2A Rectification Capture: once Codex/AGY actually finishes its rectification turn (idle), capture the genuine reply & trigger verification_recheck!
+      if (hasPendingRectToFinalize) {
+        await finalizeAsyncRectificationFromWorker(b.workflow_id, b.branch_key, latestFullText).catch(() => {});
+      }
+
+      // Dual-Core Adversarial Audit: ONLY tick legacy polling loop; peer_goal_steer uses bilateral live-steer messaging (NEVER auto-relay on idle!)
+      if (finishedActiveTurn && b.workflow_mode === 'dual_audit' && b.objective_json?.dual_loop?.mode !== 'peer_goal_steer') {
         await runDualAuditTickForWorkflow(b.workflow_id).catch(() => {});
       }
 
-      // Anti-Silent-Stall Watchdog #1: When a worker finishes a real turn (running -> idle), automatically notify lead!
-      if (finishedActiveTurn && b.workflow_mode !== 'dual_audit') {
+      // Anti-Silent-Stall Watchdog #1: When a worker finishes a real turn (running -> idle), automatically notify lead (skip if forced closeout locked!)
+      if (finishedActiveTurn && b.workflow_mode !== 'dual_audit' && b.objective_json?.forced_closeout_lock?.locked !== true) {
         const digestHash = createHash('sha256').update(`${b.branch_key}:${nextSummary || b.last_summary || ''}:${Number(b.tokens_used || 0) + tokensDelta}`).digest('hex').slice(0, 12);
         if (rt.last_handback_hash !== digestHash) {
           const leadActor = await one(`SELECT id, name, role FROM members WHERE id=$1`, [b.wf_created_by]).catch(() => null)
@@ -1624,16 +2049,19 @@ export async function syncLiveAsyncSessionsCycle() {
         }
       }
       synced += 1;
-    } catch { /* best-effort read-only sync, never breaks dispatch loop */ }
+    } catch (syncErr) {
+      await stampBranchSyncBackoff(b.id, b.runtime_context_json, syncErr instanceof Error ? syncErr.message : String(syncErr));
+    }
   }
 
-  // Dual-Core Adversarial Audit Loop Sweep: guarantee any active dual_audit workflow with ready dev/audit reply advances automatically!
+  // Dual-Core Adversarial Audit Loop Sweep (legacy_loop ONLY; peer_goal_steer relies on bilateral live-steer MCP tool)
   try {
     const dualWfs = await many(
       `SELECT id FROM tuning_workflows
        WHERE status = 'running'
          AND objective_json->>'workflow_mode' = 'dual_audit'
          AND COALESCE((objective_json->'dual_loop'->>'enabled')::boolean, false) = true
+         AND COALESCE(objective_json->'dual_loop'->>'mode', 'legacy_loop') <> 'peer_goal_steer'
        ORDER BY updated_at ASC
        LIMIT 12`,
     );
@@ -1708,12 +2136,22 @@ export async function syncLiveAsyncSessionsCycle() {
          AND o.status = 'active'
          AND o.session_id IS NOT NULL AND o.session_id <> ''
          AND o.codexweb_grant_id IS NOT NULL
-       LIMIT 12`,
+         AND (
+           COALESCE(o.auto_state_json->'pending_async_review'->>'dispatch_id', '') <> ''
+           OR COALESCE(o.auto_state_json->>'live_tokens_synced_at', '') = ''
+           OR (o.auto_state_json->>'live_tokens_synced_at')::timestamptz <= now() - interval '25 seconds'
+         )
+       ORDER BY
+         CASE WHEN COALESCE(o.auto_state_json->'pending_async_review'->>'dispatch_id', '') <> '' THEN 0 ELSE 1 END ASC,
+         COALESCE((o.auto_state_json->>'last_poll_attempt_at')::timestamptz, (o.auto_state_json->>'live_tokens_synced_at')::timestamptz, '1970-01-01'::timestamptz) ASC,
+         o.id ASC
+       LIMIT 24`,
     );
     const nowOvMs = Date.now();
     for (const ov of activeOverseers) {
       try {
         const autoSt = (ov.auto_state_json && typeof ov.auto_state_json === 'object') ? { ...ov.auto_state_json } : {};
+        const ovEpoch = Math.max(1, Number(autoSt.overseer_epoch || 1));
         const pendingAsync = autoSt.pending_async_review && autoSt.pending_async_review.dispatch_id ? autoSt.pending_async_review : null;
         const lastOvSyncMs = autoSt.live_tokens_synced_at ? Date.parse(String(autoSt.live_tokens_synced_at)) : 0;
         if (!pendingAsync && lastOvSyncMs && nowOvMs - lastOvSyncMs < 25_000) continue;
@@ -1738,27 +2176,14 @@ export async function syncLiveAsyncSessionsCycle() {
           if (pendingAsync && viewRes.ok && viewRes.json?.session) {
             const isRun = Boolean(viewRes.json.session.running || viewRes.json.turn?.running);
             if (!isRun) {
-              const hist = await client.req(`/api/sessions/${encodeURIComponent(ov.session_id)}/history?limit=60`, { method: 'GET', timeoutMs: 5000 }).catch(() => ({ ok: false, json: null }));
+              const hist = await client.req(`/api/sessions/${encodeURIComponent(ov.session_id)}/history?limit=100`, { method: 'GET', timeoutMs: 5000 }).catch(() => ({ ok: false, json: null }));
               const entries = Array.isArray(hist.json?.entries) ? hist.json.entries : [];
-              let lastUserIdx = -1;
-              for (let i = entries.length - 1; i >= 0; i--) {
-                if (String(entries[i]?.kind || '').toLowerCase() === 'usermessage') { lastUserIdx = i; break; }
-              }
-              const parts = [];
-              for (let i = lastUserIdx + 1; i < entries.length; i++) {
-                const e = entries[i];
-                const inner = e?.data?.item && typeof e.data.item === 'object' ? e.data.item : e?.data;
-                const k = String(e?.kind || inner?.type || '').toLowerCase();
-                if (k === 'agentmessage' || k === 'assistantmessage' || k === 'message') {
-                  const txt = typeof inner?.text === 'string' ? inner.text : (Array.isArray(inner?.content) ? inner.content.map(c => c?.text || '').filter(Boolean).join('\n') : '');
-                  if (txt.trim()) parts.push(txt.trim());
-                }
-              }
-              asyncRawText = parts.join('\n\n').trim() || String(viewRes.json.session.lastMessagePreview || '').trim();
-              const startedMs = pendingAsync.started_at ? Date.parse(String(pendingAsync.started_at)) : 0;
-              if (asyncRawText || (startedMs && nowOvMs - startedMs > 15_000)) {
-                asyncDone = true;
-              }
+              asyncRawText = extractTurnBoundReply(entries, {
+                dispatchId: pendingAsync.dispatch_id,
+                targetUserOrdinal: pendingAsync.target_user_ordinal,
+                harness: 'codex',
+              });
+              asyncDone = true;
             }
           }
         } else if (ov.harness === 'agy') {
@@ -1770,49 +2195,67 @@ export async function syncLiveAsyncSessionsCycle() {
               const isRun = Boolean(snap.busy || snap.running);
               if (!isRun) {
                 const msgs = Array.isArray(snap.messages) ? snap.messages : [];
-                let lastUserIdx = -1;
-                for (let i = msgs.length - 1; i >= 0; i--) {
-                  if (msgs[i]?.role === 'user') { lastUserIdx = i; break; }
-                }
-                const parts = [];
-                for (let i = lastUserIdx + 1; i < msgs.length; i++) {
-                  if (msgs[i]?.role === 'assistant' && typeof msgs[i].text === 'string' && msgs[i].text.trim()) {
-                    parts.push(msgs[i].text.trim());
-                  }
-                }
-                asyncRawText = parts.join('\n\n').trim();
-                const startedMs = pendingAsync.started_at ? Date.parse(String(pendingAsync.started_at)) : 0;
-                if (asyncRawText || (startedMs && nowOvMs - startedMs > 15_000)) {
-                  asyncDone = true;
-                }
+                asyncRawText = extractTurnBoundReply(msgs, {
+                  dispatchId: pendingAsync.dispatch_id,
+                  targetUserOrdinal: pendingAsync.target_user_ordinal,
+                  harness: 'agy',
+                });
+                asyncDone = true;
               }
             }
           }
         }
-        const prevLiveTok = Math.max(0, Number(autoSt.live_tokens_used || 0));
-        const deltaTok = bd && bd.total > prevLiveTok ? Math.round(bd.total - prevLiveTok) : 0;
-        autoSt.live_tokens_synced_at = new Date().toISOString();
+        const sessKey = `${ov.harness}:${ov.session_id}`;
+        const baselines = (autoSt.session_token_baselines && typeof autoSt.session_token_baselines === 'object')
+          ? { ...autoSt.session_token_baselines }
+          : {};
+        if (Object.keys(baselines).length === 0 && Number(autoSt.live_tokens_used || 0) > 0 && (!bd || bd.total < Number(autoSt.live_tokens_used || 0))) {
+          baselines.__legacy__ = Number(autoSt.live_tokens_used || 0);
+        }
+        const prevSessTok = Math.max(0, Number(baselines[sessKey] || 0));
         if (bd && bd.total > 0) {
-          autoSt.live_tokens_used = Math.max(prevLiveTok, bd.total);
+          baselines[sessKey] = Math.max(prevSessTok, Math.round(bd.total));
           autoSt.token_breakdown = bd;
         }
-        await one(`UPDATE tuning_overseers SET auto_state_json=$2 WHERE id=$1 RETURNING id`, [ov.id, JSON.stringify(autoSt)]);
+        autoSt.session_token_baselines = baselines;
+        const summedSessionsTok = Object.values(baselines).reduce((acc, v) => acc + Math.max(0, Number(v || 0)), 0);
+        const nowPollIso = new Date().toISOString();
+        autoSt.live_tokens_synced_at = nowPollIso;
+        autoSt.last_poll_attempt_at = nowPollIso;
+        autoSt.live_tokens_used = Math.max(Number(autoSt.live_tokens_used || 0), summedSessionsTok);
+        const dispatchTokensDelta = bd && bd.total > 0
+          ? Math.max(0, Math.round(bd.total) - Math.max(0, Number(pendingAsync?.start_session_tokens || 0)))
+          : 0;
+
+        const casUpdated = await one(
+          `UPDATE tuning_overseers
+           SET auto_state_json=$2
+           WHERE id=$1
+             AND harness=$3
+             AND session_id=$4
+             AND COALESCE((auto_state_json->>'overseer_epoch')::int, 1) = $5
+           RETURNING id`,
+          [ov.id, JSON.stringify(autoSt), ov.harness, ov.session_id, ovEpoch],
+        );
         if (pendingAsync && asyncDone) {
           const ovActor = await one(`SELECT id, name, role FROM members WHERE id=$1`, [ov.overseer_member_id]).catch(() => null)
             || { id: ov.overseer_member_id || 'system', name: ov.overseer_member_id || 'overseer', role: 'member' };
-          const extractedVerdict = extractStructuredBlock(asyncRawText, 'am-oversight-verdict');
+          const extractedVerdict = asyncRawText ? extractStructuredBlock(asyncRawText, 'am-oversight-verdict') : null;
           await runnerAckDispatch(ovActor, pendingAsync.dispatch_id, {
             ok: true,
-            ack_epoch: 1,
+            ack_epoch: Number(pendingAsync.overseer_epoch || ovEpoch),
+            overseer_epoch: Number(pendingAsync.overseer_epoch || ovEpoch),
             session_id: ov.session_id,
             model_turn_executed: true,
             async_finalized: true,
             live_running: false,
             raw_output: asyncRawText.slice(0, 60000),
             ...(extractedVerdict ? { oversight_verdict: extractedVerdict } : {}),
-            summary: summarizeLatestText(asyncRawText, 500) || `${String(ov.harness).toUpperCase()} 独立监管已完成审查`,
-            tokens_delta: deltaTok,
+            summary: summarizeLatestText(asyncRawText, 500) || (asyncRawText ? `${String(ov.harness).toUpperCase()} 独立监管已完成审查` : `${String(ov.harness).toUpperCase()} 审查轮次未产出有效结论`),
+            tokens_delta: dispatchTokensDelta,
           }).catch(() => {});
+          synced += 1;
+        } else if (casUpdated) {
           synced += 1;
         }
       } catch { /* best-effort overseer token & async review sync */ }
@@ -1879,12 +2322,14 @@ export async function runWholeWorkflowSilenceGuard({ workflowId = null, allowMan
     params.push(cooldownSec);
     const cooldownParamIdx = params.length;
 
-    // AR01 + AR11: Support lead-only workflows (when auto_kickoff != false) AND filter cooldown IN SQL BEFORE LIMIT so ready workflows are never starved!
     const silentWfs = await many(
       `SELECT w.id, w.task_id, w.title, w.created_by, w.epoch AS wf_epoch, w.objective_version,
+              w.target_agent_id AS wf_agent_id,
               COALESCE((w.objective_json->>'orchestration_rules_version')::int, 1) AS rules_version,
               t.number AS task_number,
-              lb.id AS lead_id, lb.epoch AS lead_epoch, lb.last_summary AS lead_summary, lb.runtime_context_json AS lead_rt,
+              lb.id AS lead_id, lb.epoch AS lead_epoch, lb.harness AS lead_harness, lb.target_agent_id AS lead_agent_id,
+              lb.target_agent_owner_id AS lead_agent_owner_id, lb.codexweb_grant_id AS lead_grant_id,
+              lb.last_summary AS lead_summary, lb.runtime_context_json AS lead_rt,
               (SELECT count(*)::int FROM tuning_branches wb WHERE wb.workflow_id = w.id AND wb.role <> 'master') AS total_workers,
               (SELECT string_agg(wb.branch_key || ': ' || COALESCE(LEFT(wb.last_summary, 110), '待命'), ' | ' ORDER BY wb.branch_key)
                FROM tuning_branches wb
@@ -1896,14 +2341,8 @@ export async function runWholeWorkflowSilenceGuard({ workflowId = null, allowMan
          AND COALESCE(w.objective_json->>'workflow_mode', 'free_collab') <> 'dual_audit'
          AND lb.status = 'idle'
          AND lb.session_id IS NOT NULL AND lb.session_id <> ''
+         AND COALESCE((w.objective_json->>'auto_patrol')::boolean, COALESCE((w.objective_json->>'auto_kickoff')::boolean, true)) = true
          ${extraFilters.join('\n         ')}
-         AND (
-           EXISTS (SELECT 1 FROM tuning_branches wb WHERE wb.workflow_id = w.id AND wb.role <> 'master' AND wb.status = 'idle' AND wb.delegation_status <> 'pending_acceptance')
-           OR (
-             NOT EXISTS (SELECT 1 FROM tuning_branches wb WHERE wb.workflow_id = w.id AND wb.role <> 'master')
-             AND COALESCE((w.objective_json->>'auto_kickoff')::boolean, true) = true
-           )
-         )
          AND NOT EXISTS (SELECT 1 FROM tuning_branches rb WHERE rb.workflow_id = w.id AND rb.status IN ('running', 'waiting_answer', 'quarantined'))
          AND NOT EXISTS (SELECT 1 FROM tuning_dispatches d WHERE d.workflow_id = w.id AND d.status IN ('pending', 'claimed'))
          AND NOT EXISTS (SELECT 1 FROM tuning_waits tw WHERE tw.workflow_id = w.id AND tw.status = 'open')
@@ -1920,7 +2359,29 @@ export async function runWholeWorkflowSilenceGuard({ workflowId = null, allowMan
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
     for (const sw of silentWfs) {
-      // AR07 + AR02 + AR03: Re-lock workflow & branches in canonical order inside a transaction to prevent stale overwrites, honor active external jobs, count ONLY real executed model pulses, and count real engineering evidence progress!
+      let gatewayProbeHealthy = false;
+      const preLrt = sw.lead_rt && typeof sw.lead_rt === 'object' ? sw.lead_rt : {};
+      if (Number(preLrt.consecutive_silence_gateway_failures || 0) >= 3) {
+        try {
+          let probeTarget = null;
+          if (sw.lead_grant_id) {
+            const gRow = await one(`SELECT * FROM tuning_codexweb_grants WHERE id=$1 AND status='active'`, [sw.lead_grant_id]);
+            if (gRow) probeTarget = await resolveAuthorizedCodexWebTarget(gRow);
+          } else {
+            const aid = sw.lead_agent_id || sw.wf_agent_id;
+            if (aid) probeTarget = await resolveCodexWebTarget({ id: sw.lead_agent_owner_id || sw.created_by }, aid);
+          }
+          if (probeTarget) {
+            const probeCli = await openCodexWebSession(probeTarget);
+            if (probeCli?.authenticated) {
+              const probeUrl = sw.lead_harness === 'agy' ? '/integrations/agy/api/sessions' : '/api/sessions';
+              const pRes = await probeCli.req(probeUrl, { method: 'GET', timeoutMs: 4000 }).catch(() => ({ ok: false }));
+              if (pRes.ok) gatewayProbeHealthy = true;
+            }
+          }
+        } catch { /* still down */ }
+      }
+
       const decision = await transaction(async cx => {
         const liveWf = await one(
           `SELECT w.*, t.number AS task_number
@@ -1930,6 +2391,7 @@ export async function runWholeWorkflowSilenceGuard({ workflowId = null, allowMan
           cx,
         );
         if (!liveWf || liveWf.status !== 'running') return { skip: 'workflow_not_running' };
+        if (liveWf.objective_json?.forced_closeout_lock?.locked === true) return { skip: 'forced_closeout_locked' };
         const liveRulesVer = Number(liveWf.objective_json?.orchestration_rules_version || 1);
         if (
           Number(liveWf.epoch) !== Number(sw.wf_epoch)
@@ -1950,7 +2412,6 @@ export async function runWholeWorkflowSilenceGuard({ workflowId = null, allowMan
         if (liveBranches.some(b => ['running', 'waiting_answer', 'quarantined'].includes(b.status))) {
           return { skip: 'branch_active_or_waiting' };
         }
-        // AR03: Respect any active non-expired external long-running job!
         const activeExtJobBranch = liveBranches.find(b => {
           const ej = inspectExternalJobState(b, nowMs);
           return ej.active && !ej.stale;
@@ -1969,7 +2430,6 @@ export async function runWholeWorkflowSilenceGuard({ workflowId = null, allowMan
           return { skip: 'cooldown' };
         }
 
-        // AR02: Check if previous pending_silence_pulse ACTUALLY executed a model turn (503 / superseded MUST NOT consume a self-healing attempt!)
         let confirmedPulses = Number(lrt.consecutive_no_progress_pulses || 0);
         let gatewayFailures = Number(lrt.consecutive_silence_gateway_failures || 0);
         if (lrt.pending_silence_pulse?.dispatch_id) {
@@ -1981,7 +2441,9 @@ export async function runWholeWorkflowSilenceGuard({ workflowId = null, allowMan
           if (prevDisp) {
             const didExec = prevDisp.status === 'acked'
               && prevDisp.result_json?.ok === true
-              && prevDisp.result_json?.model_turn_executed === true;
+              && prevDisp.result_json?.model_turn_executed === true
+              && prevDisp.result_json?.queued_during_run !== true
+              && prevDisp.result_json?.delivery_state !== 'queued';
             if (didExec) {
               confirmedPulses = Math.max(confirmedPulses, Number(lrt.pending_silence_pulse.stage || 1));
               gatewayFailures = 0;
@@ -1990,8 +2452,16 @@ export async function runWholeWorkflowSilenceGuard({ workflowId = null, allowMan
             }
           }
         }
+        if (gatewayFailures >= 3 && gatewayProbeHealthy) {
+          gatewayFailures = 0;
+          await cx.query(
+            `INSERT INTO tuning_events(workflow_id, branch_key, kind, actor_id, title, detail_json)
+             VALUES($1, 'lead', 'gateway_recovered', $2, $3, $4)`,
+            [sw.id, liveWf.created_by || null, '网关健康探测已恢复，自动清除传输故障标记并恢复主控巡检', JSON.stringify({ episode_id: lrt.gateway_outage_episode_id || null })],
+          );
+          delete lrt.gateway_outage_episode_id;
+        }
 
-        // AR03: Use authoritative distinct verified progress count (eligible experiments + distinct non-duplicate engineering milestones)!
         const prog = await computeWorkflowProgressCountTx(cx, sw.id, liveWf.objective_version);
         const curProgCount = prog.total_progress;
         const prevProgCount = lrt.last_pulse_progress_count != null ? Number(lrt.last_pulse_progress_count) : null;
@@ -2002,9 +2472,10 @@ export async function runWholeWorkflowSilenceGuard({ workflowId = null, allowMan
         }
         const nextStage = confirmedPulses + 1;
 
-        // AR02: If gateway/startup itself failed 3 consecutive times with 0 model executions, alert transport/gateway error — NEVER blame model for giving up!
         if (gatewayFailures >= 3 && confirmedPulses === 0) {
-          const gwMsg = `执行器/网关连续 ${gatewayFailures} 次启动主控失败（模型实际执行 0 次，未消耗工程自救机会）。请检查 CodexWeb / AGY / DSH 网关连通性后点击恢复或重新唤醒。`;
+          const existingEpisode = lrt.gateway_outage_episode_id ? String(lrt.gateway_outage_episode_id) : '';
+          const episodeId = existingEpisode || `gw-${randomUUID().slice(0, 10)}`;
+          const gwMsg = `执行器/网关连续 ${gatewayFailures} 次启动主控失败（模型实际执行 0 次，未消耗工程自救机会）。请检查 CodexWeb / AGY / DSH 网关连通性，网关恢复后系统将自动探测并续跑。`;
           await cx.query(
             `UPDATE tuning_branches
              SET runtime_context_json = COALESCE(runtime_context_json, '{}'::jsonb) || $2::jsonb
@@ -2012,27 +2483,29 @@ export async function runWholeWorkflowSilenceGuard({ workflowId = null, allowMan
             [liveLead.id, JSON.stringify({
               workflow_silence_pulse_at: nowIso,
               consecutive_silence_gateway_failures: gatewayFailures,
+              gateway_outage_episode_id: episodeId,
               last_gateway_alert_at: nowIso,
               pending_silence_pulse: null,
             })],
           );
-          await cx.query(
-            `INSERT INTO tuning_events(workflow_id, branch_key, kind, actor_id, title, detail_json)
-             VALUES($1, 'lead', 'gateway_delivery_failed', $2, $3, $4)`,
-            [sw.id, liveWf.created_by || null, gwMsg, JSON.stringify({ gateway_failures: gatewayFailures, model_executions: 0 })],
-          );
-          await notify(cx, liveWf.task_id, liveWf.created_by, 'tuning_human_escalation', `tuning:gw_fail:${sw.id}:${Math.floor(nowMs / (30 * 60 * 1000))}`, {
-            workflow_id: sw.id,
-            task_number: liveWf.task_number,
-            summary: gwMsg,
-            message: gwMsg,
-            url: `/tuning/${sw.id}`,
-          });
-          return { action: 'gateway_alerted', gateway_failures: gatewayFailures };
+          if (!existingEpisode) {
+            await cx.query(
+              `INSERT INTO tuning_events(workflow_id, branch_key, kind, actor_id, title, detail_json)
+               VALUES($1, 'lead', 'gateway_delivery_failed', $2, $3, $4)`,
+              [sw.id, liveWf.created_by || null, gwMsg, JSON.stringify({ gateway_failures: gatewayFailures, model_executions: 0, episode_id: episodeId })],
+            );
+            await notify(cx, liveWf.task_id, liveWf.created_by, 'tuning_human_escalation', `tuning:gw_fail:${sw.id}:${episodeId}`, {
+              workflow_id: sw.id,
+              task_number: liveWf.task_number,
+              summary: gwMsg,
+              message: gwMsg,
+              url: `/tuning/${sw.id}`,
+            });
+          }
+          return { action: 'gateway_alerted', gateway_failures: gatewayFailures, deduplicated: Boolean(existingEpisode) };
         }
 
         if (nextStage > SILENCE_NO_PROGRESS_MAX_PULSES) {
-          // Circuit Breaker: ONLY triggers after 3 REAL executed model self-healing cycles with 0 new verified progress!
           const escQuestion = [
             `系统防空转熔断：工作流已历经 ${SILENCE_NO_PROGRESS_MAX_PULSES} 轮真实模型自救唤醒，仍无新增可验证工程进展或实测实验（当前有效进度 ${curProgCount} 项：实验 ${prog.eligible_experiments} / 工程证据 ${prog.engineering_milestones}）且全员再次静默回 idle。为避免继续无效消耗 Token，已自动暂停唤醒并升级请求负责人 (@${liveWf.created_by}) 人工确认决策：`,
             `- 主控最近摘要：${String(liveLead.last_summary || '无').slice(0, 260)}`,
@@ -2045,6 +2518,7 @@ export async function runWholeWorkflowSilenceGuard({ workflowId = null, allowMan
             [
               sw.id,
               JSON.stringify({
+                objective_version: Number(liveWf.objective_version || 1),
                 escalation_target: 'human',
                 owner_member_id: liveWf.created_by,
                 consecutive_no_progress_pulses: nextStage,
@@ -2109,10 +2583,20 @@ export async function runWholeWorkflowSilenceGuard({ workflowId = null, allowMan
           return { action: 'circuit_breaker_escalated', wait_id: waitRow.id, pulses: nextStage };
         }
 
-        // Still inside tx lock: stamp cooldown & baseline progress_count atomically BEFORE dispatching (actual consecutive_no_progress_pulses advances ONLY when dispatch acks model_turn_executed=true!)
+        const leadOnlyHint = Number(sw.total_workers || 0) === 0
+          ? '\n> 当前工作流仅组装了主控节点：请直接自主执行诊断/修复/验证，或调用 `tuning_decide(action="add_branch", ...)` 创建独立执行分支推进，严禁只写计划后再次静默。'
+          : '';
+        const pulsePack = buildProgressiveSelfHealPulsePrompt(sw, nextStage, SILENCE_NO_PROGRESS_MAX_PULSES);
+        const disp = await enqueueSilencePulseDispatchTx(cx, liveWf, liveLead, {
+          prompt: `${pulsePack.prompt}${leadOnlyHint}`,
+          runLabel: pulsePack.runLabel,
+          stage: nextStage,
+          baselineProgressCount: curProgCount,
+          rulesVersion: liveRulesVer,
+        });
         await cx.query(
           `UPDATE tuning_branches
-           SET runtime_context_json = COALESCE(runtime_context_json, '{}'::jsonb) || $2::jsonb
+           SET runtime_context_json = (COALESCE(runtime_context_json, '{}'::jsonb) - 'gateway_outage_episode_id') || $2::jsonb
            WHERE id=$1`,
           [
             liveLead.id,
@@ -2122,61 +2606,30 @@ export async function runWholeWorkflowSilenceGuard({ workflowId = null, allowMan
               consecutive_silence_gateway_failures: gatewayFailures,
               last_pulse_progress_count: curProgCount,
               last_pulse_exp_count: prog.eligible_experiments,
+              pending_silence_pulse: disp?.id ? {
+                dispatch_id: disp.id,
+                stage: nextStage,
+                objective_version: Number(liveWf.objective_version || 1),
+                baseline_progress_count: curProgCount,
+                dispatched_at: nowIso,
+              } : null,
             }),
           ],
         );
-        const leadOnlyHint = Number(sw.total_workers || 0) === 0
-          ? '\n> 当前工作流仅组装了主控节点：请直接自主执行诊断/修复/验证，或调用 `tuning_decide(action="add_branch", ...)` 创建独立执行分支推进，严禁只写计划后再次静默。'
-          : '';
-        const pulsePack = buildProgressiveSelfHealPulsePrompt(sw, nextStage, SILENCE_NO_PROGRESS_MAX_PULSES);
         return {
-          action: 'ready_to_dispatch',
+          action: 'pulsed_lead',
           stage: nextStage,
-          runLabel: pulsePack.runLabel,
-          prompt: `${pulsePack.prompt}${leadOnlyHint}`,
-          leadId: liveLead.id,
-          createdBy: liveWf.created_by,
+          dispatch_id: disp?.id || null,
         };
       }).catch(() => null);
 
       if (!decision || decision.skip) continue;
       if (decision.action === 'circuit_breaker_escalated') {
         results.push({ workflow_id: sw.id, action: 'circuit_breaker_escalated', wait_id: decision.wait_id, pulses: decision.pulses });
-        continue;
-      }
-      if (decision.action === 'gateway_alerted') {
-        results.push({ workflow_id: sw.id, action: 'gateway_alerted', gateway_failures: decision.gateway_failures });
-        continue;
-      }
-      if (decision.action === 'ready_to_dispatch') {
-        const leadActor = await one(`SELECT id, name, role FROM members WHERE id=$1`, [decision.createdBy]).catch(() => null)
-          || { id: decision.createdBy, name: decision.createdBy, role: 'member' };
-        await dispatchBranchFromMcp({ ...leadActor, source: 'worker' }, sw.id, {
-          branch_key: 'lead',
-          run_label: decision.runLabel,
-          prompt: decision.prompt,
-          silence_pulse_stage: decision.stage,
-        }).then(async dispRes => {
-          const dispId = dispRes?.dispatch?.id || null;
-          if (dispId) {
-            await one(
-              `UPDATE tuning_branches
-               SET runtime_context_json = COALESCE(runtime_context_json, '{}'::jsonb) || $2::jsonb
-               WHERE id=$1 RETURNING id`,
-              [
-                decision.leadId,
-                JSON.stringify({
-                  pending_silence_pulse: {
-                    dispatch_id: dispId,
-                    stage: decision.stage,
-                    dispatched_at: nowIso,
-                  },
-                }),
-              ],
-            ).catch(() => {});
-          }
-          results.push({ workflow_id: sw.id, action: 'pulsed_lead', pulses: decision.stage, stage: decision.stage, dispatch_id: dispId });
-        }).catch(() => {});
+      } else if (decision.action === 'gateway_alerted') {
+        results.push({ workflow_id: sw.id, action: 'gateway_alerted', gateway_failures: decision.gateway_failures, deduplicated: decision.deduplicated });
+      } else if (decision.action === 'pulsed_lead') {
+        results.push({ workflow_id: sw.id, action: 'pulsed_lead', pulses: decision.stage, stage: decision.stage, dispatch_id: decision.dispatch_id });
       }
     }
   } catch { /* best-effort silence guard */ }

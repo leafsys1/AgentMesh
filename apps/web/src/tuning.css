@@ -618,7 +618,11 @@
 .dh-chip.is-warn{background:#fff4de;color:#825718;border-color:#f2dfba}
 .dh-chip.is-topo{background:#e8f8f5;color:#0f6359;border-color:#bee9e2}
 .dh-chip.is-latest{background:#ede9fe;color:#543dc4;border-color:#d6cbfe;font-weight:600}
+.dh-chip.is-inherited{background:#fff7e6;color:#9a5800;border:1px dashed #e6b45c;font-weight:550}
 .dh-chip.is-muted{background:#f1eff7;color:#6c638c;border-color:#e2dcf0}
+.dh-inherited-notice{padding:8px 14px;background:#fffaf0;border-bottom:1px solid #f4dfb4;color:#824f0c;font-size:12.5px;line-height:1.5}
+.dh-inherited-notice.is-modal{border:1px dashed #e6b45c;border-radius:8px;margin-bottom:2px}
+.dh-inherited-notice code{font-family:var(--mono);font-size:12px;background:#fff1d6;padding:1px 5px;border-radius:4px;color:#734205}
 .dh-color-tag{display:inline-flex;align-items:center;gap:4px;height:20px;line-height:18px;padding:0 7px;border-radius:5px;font-family:inherit;font-size:11.5px;font-weight:550;white-space:nowrap;border:1px solid transparent;box-sizing:border-box;cursor:pointer;transition:transform .12s,box-shadow .12s,filter .12s}
 span.dh-color-tag{cursor:default}
 button.dh-color-tag:hover{filter:brightness(.97);box-shadow:0 1px 3px rgba(34,20,76,.1)}

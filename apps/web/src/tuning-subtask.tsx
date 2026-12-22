@@ -567,6 +567,18 @@ export function SubtaskProgressModal({
             </span>
             <ExperimentStatus branch={branch} wf={wf} />
             <span className="tuning-pill">Token {fmtTokens(branch.tokens_used)}</span>
+            {Number(rt.token_breakdown?.context_used || 0) > 0 && (
+              <span
+                className={`tuning-pill mono ${rt.pending_context_rotation || Number(rt.token_breakdown?.context_used || 0) >= Number(wf.cost_guard?.context_rotate_threshold ?? 180000) ? 'warn' : ''}`}
+                data-testid={`subtask-ctx-badge-${branch.branch_key}`}
+                title={`当前单会话上下文窗口用量（自动轮换阈值 ${fmtTokens(Number(wf.cost_guard?.context_rotate_threshold ?? 180000))}）`}
+              >
+                {rt.pending_context_rotation ? '🧹待瘦身 ' : ''}上下文 {fmtTokens(rt.token_breakdown.context_used)}{Number(rt.token_breakdown.context_window || 0) > 0 ? `/${fmtTokens(rt.token_breakdown.context_window)}` : ''}
+              </span>
+            )}
+            {Number(rt.context_rotations_count || 0) > 0 && (
+              <span className="tuning-pill overlay">已瘦身 ×{rt.context_rotations_count}</span>
+            )}
             {rt.usage_unconfirmed === true && (
               <span className="tuning-pill warn" title={String(rt.usage_unconfirmed_reason || '中断时原生网关未返回可靠增量用量')}>用量待核对</span>
             )}
@@ -1393,6 +1405,23 @@ export function SubtaskProgressModal({
                 >
                   切流 / 换模型
                 </button>
+                {wf.status !== 'completed' && !['cancelled', 'completed'].includes(branch.status) && (
+                  <button
+                    type="button"
+                    className="button"
+                    disabled={isBusy || hasQuarantine}
+                    data-testid={`subtask-rotate-context-btn-${branch.branch_key}`}
+                    title="保留累计进展与交接摘要，切至洁净新会话以大幅降低后续缓存重读 Token（运行中分支会在本轮结束后自动生效，不打断在途任务）"
+                    onClick={() => void doAction(
+                      { action: 'rotate_branch_context', branch_key: branch.branch_key },
+                      branch.status === 'running'
+                        ? `已预约 ${branch.branch_key} 在本轮结束后自动瘦身切至洁净新会话`
+                        : `已将 ${branch.branch_key} 瘦身轮换至洁净新会话，下轮即生效`,
+                    )}
+                  >
+                    🧹 瘦身换会话
+                  </button>
+                )}
                 <select
                   aria-label="切换 Harness"
                   value={curHarness}

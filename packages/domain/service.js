@@ -80,6 +80,11 @@ const handlers = {
     const data=await tuning.respondOversightFromMcp(actor,workflow_id,rest);
     return {task_id:data.workflow?.task_id??null,data};
   },
+  tuning_dual_send:async(_cx,actor,input)=>{
+    const {workflow_id,client_request_id:_,...rest}=input;
+    const data=await tuning.sendDualPeerMessage(actor,workflow_id,rest);
+    return {task_id:data.workflow?.task_id??null,data};
+  },
 };
 
 export async function invoke(name,actor,body) {

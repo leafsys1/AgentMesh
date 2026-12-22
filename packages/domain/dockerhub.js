@@ -102,44 +102,71 @@ export const DEFAULT_IMAGE_USAGE_NOTES_TEMPLATE = [
   '- 端口占用、HCCL 通信网卡、首次编译耗时、显存/OOM 规避及清理说明。',
   '',
   '## 构建说明',
-  '### 1. 构建调优所使用的官方版本基线',
+  '### 官方基础镜像及融合版本演进',
   '',
-  '| 项目 | 版本 |',
+  'TASK-18 SGLang Fusion 融合版基于 Ascend 官方 SGLang A3 ARM64 开发镜像进行二次开发、模型适配及性能优化。',
+  '',
+  '在保留 SGLang 原有推理框架的基础上，融合 xLLM、DeepInfer、vLLM 等框架的优化思路，针对 DeepSeek-V4.1-Flash-1017 W8A8 在 Ascend 910C 上的推理性能进行专项重构。',
+  '',
+  '#### 官方基础版本',
+  '',
+  '| 配置项 | 版本及配置 |',
   '|---|---|',
-  '| 官方仓库 | [xLLM-AI/xllm](https://github.com/xLLM-AI/xllm) |',
-  '| 官方镜像 | `quay.io/xllm-ai/xllm:latest-a3-arm64` |',
-  '| 镜像构建日期 | 2026-12-05 |',
-  '| 官方镜像 Commit | [`2437a395`](https://github.com/xLLM-AI/xllm/commit/2437a395e2840fe7bed127babf34f5817d3fe5d6) |',
-  '| **实际调优源码** | [PR #3011](https://github.com/xLLM-AI/xllm/pull/3011) |',
-  '| **实际编译 Commit** | [`583d5e69`](https://github.com/xLLM-AI/xllm/commit/583d5e69182c2958107360246f6301bc94045c0d) |',
-  '| CANN | 9.3.0.P256 |',
-  '| Python | 3.12.13 |',
-  '| PyTorch | 2.10.0+cpu |',
-  '| torch_npu | 2.10.0.post7 |',
-  '| Triton Ascend | 3.2.2 |',
+  '| 官方源码仓库 | https://github.com/Ascend/sglang |',
+  '| 官方镜像仓库 | quay.io/ascend/sglang |',
+  '| 官方镜像 Tag | cann9.2.0-a3-20261111 |',
+  '| 基础镜像构建日期 | 2026-11-11 |',
+  '| SGLang 版本 | 0.0.0.dev22278+gd0e354bb7.d20261111 |',
+  '| 官方源码 Commit 短标识 | d0e354bb7 |',
+  '| CANN | 9.2.0-A3 |',
+  '| CPU 架构 | linux/arm64（aarch64） |',
+  '| 适配硬件 | Ascend 910C（A3） |',
+  '| 适配模型 | DeepSeek-V4.1-Flash-1017 W8A8 |',
   '',
-  '### 2. 在官方版本基础上的调优内容',
+  '官方基础镜像：',
   '',
-  '- DeepSeek-V4.1-Flash-1017 W8A8 适配。',
-  '- DSpark 四提案投机解码。',
-  '- ACL Graph 主模型及草稿模型图回放。',
-  '- Engram CPU Offload 及 512 行分块优化。',
-  '- MegaMoE 与 FlashComm1 通信优化。',
-  '- 动态 SWA 和长上下文显存优化。',
-  '- Prefill 分散调度及 Decode 执行机会优化。',
+  '`quay.io/ascend/sglang:cann9.2.0-a3-20261111`',
   '',
-  '### 3. 版本关系',
+  '基础镜像 Manifest Digest：',
   '',
-  '```text',
-  '官方 xLLM A3 开发镜像（2437a395）',
-  '    └── 官方 PR #3011（583d5e69）',
-  '        └── TASK-18 自定义编译及调优补丁',
-  '            └── 当前私库 20261221-r02 + 外部复现包',
-  '```',
+  '`sha256:8b52b8f5819cf48262f4a2212aa9218c5d4c063dbe71a78e641bb7d0b6d57ebf`',
   '',
-  '**版本管理建议以 `583d5e69` 作为后续源码升级和性能对比的基准。** 当前使用的是开发版本，未确认对应的正式 Release 版本号。',
+  '基础镜像 Docker Image ID：',
   '',
-  '[Foundry 完整构建与复现记录](https://github.com/wio1997/Inference-Foundry/blob/10f4d66389ba91b36cddb960366d8cb6956c4b1a/docs/task-18-xllm/REPRODUCTION.md)',
+  '`sha256:08367522c4f9803fb876808c2cd4afe459e7e2b0adaab5a0daf36061edf8e517`',
+  '',
+  '#### 融合版开发与构建信息',
+  '',
+  '| 配置项 | 版本及配置 |',
+  '|---|---|',
+  '| 研发任务 | TASK-18 |',
+  '| 研发仓库 | Inference-Foundry |',
+  '| 融合开发分支 | fusion-sglang(xllm_deepinfer)-dsv4.1flash1017-910c |',
+  '| 单机融合版构建 Commit | 718cad4d6662c4e4a88dae0e0c74c0269375b98a |',
+  '| 单机发行版本 | 20261218-r02 |',
+  '| PD 融合版归档 Commit | 911b6366522acd0c45d6c2bff68dfefab8d1e1ba |',
+  '| PD 发行版本 | 20261220-r01 |',
+  '',
+  '#### 融合优化范围',
+  '',
+  '- DeepSeek-V4.1-Flash-1017 W8A8 模型适配。',
+  '- Ascend A3 Attention、SWA 有界回放及 QLI 优化。',
+  '- FuseEP 专家并行、动态路由及专家副本布局优化。',
+  '- DSpark 投机解码及目标模型验证优化。',
+  '- Suffix Prompt 历史匹配提案。',
+  '- Prefill 与 Decode 请求调度及跨 DP 组同步优化。',
+  '- Engram 主机内存卸载及访问路径优化。',
+  '- 自定义 Ascend 算子及运行时覆盖。',
+  '- 编译缓存预置及长尾时延优化。',
+  '- PD 版本额外集成 Mooncake KV 传输、双端角色调度、计算图复用及专用解码优化。',
+  '',
+  '#### 版本及构建依据',
+  '',
+  '- [官方基础镜像清单](https://github.com/wio1997/Inference-Foundry/blob/911b6366522acd0c45d6c2bff68dfefab8d1e1ba/reproduction/20261215/task18/images.json)',
+  '- [融合版实际运行框架版本](https://github.com/wio1997/Inference-Foundry/blob/911b6366522acd0c45d6c2bff68dfefab8d1e1ba/reproduction/20261215/task18/receipts/fused_sglang/32768/server_info_before.json)',
+  '- [单机融合版镜像构建校验](https://github.com/wio1997/Inference-Foundry/blob/911b6366522acd0c45d6c2bff68dfefab8d1e1ba/reproduction/20261215/deployment_audit/published-image-contract-check.json)',
+  '- [融合版研发仓库首页](https://github.com/wio1997/Inference-Foundry/tree/fusion-sglang%28xllm_deepinfer%29-dsv4.1flash1017-910c)',
+  '- [PD融合版部署及验收记录](https://github.com/wio1997/Inference-Foundry/blob/911b6366522acd0c45d6c2bff68dfefab8d1e1ba/reproduction/20261215/cohort_refill/pd-decode-c52-32k/live-1278-1279/intake-and-loops/matrix.md)',
 ].join('\n');
 
 const SAFE_PW_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789@#%+=_-';
@@ -156,11 +183,17 @@ const DOCKER_LABEL_CATEGORY_SET = new Set(DOCKER_LABEL_CATEGORIES);
 const PURE_ALIAS_TAG_RE = /^(?:latest|stable|nightly|dev|main|master|edge|beta|alpha|canary)$/i;
 const PURE_VERSION_TAG_RE = /^(?:20\d{6}(?:[-_.]?(?:\d{4,6}|[vr]\d+(?:\.\d+)*|rc\d+))?|[vr]?\d+(?:\.\d+){0,3}(?:[-_.](?:rc|alpha|beta|rev|build|b|r)\d+)?|(?:rc|rev|build)\d+)$/i;
 
+function imageReleaseTimeMs(item) {
+  // T18: Rank image versions strictly by image build/push/creation timestamp — NEVER by metadata edit time (`updated_at`)!
+  const regTs = Date.parse(String(item.registry_created_at || '')) || 0;
+  if (regTs > 0) return regTs;
+  return Date.parse(String(item.created_at || '')) || 0;
+}
+
 function imageEffectiveTimeMs(item) {
   return Math.max(
+    imageReleaseTimeMs(item),
     Date.parse(String(item.updated_at || '')) || 0,
-    Date.parse(String(item.created_at || '')) || 0,
-    Date.parse(String(item.registry_created_at || '')) || 0,
   );
 }
 
@@ -177,12 +210,10 @@ function extractTagVersionTuple(tag) {
 
 function compareDockerImageVersions(a, b) {
   if (a.status !== b.status) return a.status === 'pending' ? -1 : 1;
-  const ta = imageEffectiveTimeMs(a);
-  const tb = imageEffectiveTimeMs(b);
-  if (Math.abs(tb - ta) > 1000) return tb - ta;
   const aLatest = String(a.tag || '').toLowerCase() === 'latest';
   const bLatest = String(b.tag || '').toLowerCase() === 'latest';
   if (a.digest && a.digest === b.digest && aLatest !== bLatest) return aLatest ? -1 : 1;
+  // T18: Compare semantic date/revision tag first, then registry push/build time (`registry_created_at || created_at`), NEVER metadata `updated_at`!
   const da = extractTagDateNum(a.tag);
   const db = extractTagDateNum(b.tag);
   if (db !== da) return db - da;
@@ -191,6 +222,9 @@ function compareDockerImageVersions(a, b) {
   for (let i = 0; i < 3; i++) {
     if (vb[i] !== va[i]) return vb[i] - va[i];
   }
+  const ta = imageReleaseTimeMs(a);
+  const tb = imageReleaseTimeMs(b);
+  if (Math.abs(tb - ta) > 1000) return tb - ta;
   if (aLatest !== bLatest) return aLatest ? -1 : 1;
   return String(b.tag || '').localeCompare(String(a.tag || ''), undefined, { numeric: true });
 }
@@ -277,6 +311,148 @@ function groupDockerImagesByRepo(images) {
     return ga.key.localeCompare(gb.key);
   });
   return groups;
+}
+
+function hasRichImageMetadata(item) {
+  return Boolean(
+    String(item?.description || '').trim()
+    || String(item?.description_preview || '').trim()
+    || String(item?.usage_notes || '').trim(),
+  );
+}
+
+function hasAnyImageMetadata(item) {
+  return Boolean(
+    hasRichImageMetadata(item)
+    || String(item?.hardware_target || '').trim()
+    || String(item?.framework_stack || '').trim()
+    || String(item?.model_target || '').trim()
+    || String(item?.topology || '').trim()
+    || String(item?.task_ref || '').trim()
+    || (Array.isArray(item?.tags) && item.tags.length > 0),
+  );
+}
+
+function applyAutoInheritanceToSyncedImages(items) {
+  if (!Array.isArray(items) || items.length === 0) return items;
+
+  // Build same-repository series variant lookup (identical to groupDockerImagesByRepo, including alias-tag digest linking)
+  const byRepo = new Map();
+  for (const img of items) {
+    const repo = String(img.repository || '');
+    let list = byRepo.get(repo);
+    if (!list) {
+      list = [];
+      byRepo.set(repo, list);
+    }
+    list.push(img);
+  }
+
+  const seriesKeyOf = new Map();
+  for (const [repository, repoItems] of byRepo.entries()) {
+    const digestToVariant = new Map();
+    const initialVariants = new Map();
+    for (const img of repoItems) {
+      const tag = String(img.tag || '');
+      const variant = extractTagSeriesVariant(repository, tag);
+      initialVariants.set(img, variant);
+      if (!PURE_ALIAS_TAG_RE.test(tag.trim()) && img.digest) {
+        const d = String(img.digest);
+        let set = digestToVariant.get(d);
+        if (!set) {
+          set = new Set();
+          digestToVariant.set(d, set);
+        }
+        set.add(variant);
+      }
+    }
+    for (const img of repoItems) {
+      const tag = String(img.tag || '').trim();
+      let variant = initialVariants.get(img) || '';
+      if (PURE_ALIAS_TAG_RE.test(tag) && img.digest) {
+        const matches = digestToVariant.get(String(img.digest));
+        if (matches && matches.size === 1) {
+          variant = [...matches][0];
+        }
+      }
+      seriesKeyOf.set(img, variant ? `${repository}/${variant}` : repository);
+    }
+  }
+
+  const sortDonors = (list) => [...list].sort((a, b) => {
+    const ra = hasRichImageMetadata(a) ? 1 : 0;
+    const rb = hasRichImageMetadata(b) ? 1 : 0;
+    if (rb !== ra) return rb - ra;
+    const cmp = compareDockerImageVersions(a, b);
+    if (cmp !== 0) return cmp;
+    return imageEffectiveTimeMs(b) - imageEffectiveTimeMs(a);
+  });
+
+  for (const [repository, repoItems] of byRepo.entries()) {
+    // Eligible donors: real user-saved DB rows (id != null) in the same repository with non-empty metadata
+    const donors = repoItems.filter(it => Boolean(it.id) && hasAnyImageMetadata(it));
+    for (const img of repoItems) {
+      if (img.id) {
+        img.auto_inherited = false;
+        img.inherited_from_tag = null;
+        img.inherited_from_ref = null;
+        img.inherited_from_author = null;
+        continue;
+      }
+      const candidates = donors.filter(d => d.tag !== img.tag);
+      if (candidates.length === 0) {
+        img.auto_inherited = false;
+        img.inherited_from_tag = null;
+        img.inherited_from_ref = null;
+        img.inherited_from_author = null;
+        continue;
+      }
+
+      const targetSeries = seriesKeyOf.get(img) || repository;
+      const sameDigest = img.digest ? candidates.filter(d => d.digest && d.digest === img.digest) : [];
+      const sameSeries = candidates.filter(d => (seriesKeyOf.get(d) || repository) === targetSeries);
+
+      let chosen = null;
+      if (sameDigest.length > 0) {
+        chosen = sortDonors(sameDigest)[0];
+      } else if (sameSeries.length > 0) {
+        chosen = sortDonors(sameSeries)[0];
+      } else {
+        chosen = sortDonors(candidates)[0];
+      }
+
+      if (!chosen) {
+        img.auto_inherited = false;
+        img.inherited_from_tag = null;
+        img.inherited_from_ref = null;
+        img.inherited_from_author = null;
+        continue;
+      }
+
+      if ('description' in img || 'description' in chosen) {
+        img.description = String(chosen.description || '');
+      }
+      if ('description_preview' in img || 'description_preview' in chosen) {
+        img.description_preview = String(chosen.description_preview || '');
+      }
+      if ('usage_notes' in img || 'usage_notes' in chosen) {
+        img.usage_notes = String(chosen.usage_notes || '');
+      }
+      img.architecture = img.architecture || chosen.architecture || '';
+      img.hardware_target = chosen.hardware_target || '';
+      img.framework_stack = chosen.framework_stack || '';
+      img.model_target = chosen.model_target || '';
+      img.topology = chosen.topology || '';
+      img.task_ref = chosen.task_ref || '';
+      img.tags = Array.isArray(chosen.tags) ? chosen.tags.map(t => ({ ...t })) : [];
+      img.auto_inherited = true;
+      img.inherited_from_tag = chosen.tag;
+      img.inherited_from_ref = `${chosen.repository}:${chosen.tag}`;
+      img.inherited_from_author = chosen.updated_by_name || chosen.created_by_name || null;
+    }
+  }
+
+  return items;
 }
 
 // Non-inference utility / platform software repositories hidden into "查看其他" by default unless explicitly promoted
@@ -984,6 +1160,10 @@ export async function listDockerHubBoard(actor, { query = '', status = '', refre
     });
   }
 
+  // Auto-inherit description, usage notes, env config & tags from the latest configured previous version
+  // for images pushed directly to the private registry without filling out Web submit metadata!
+  applyAutoInheritanceToSyncedImages(combined);
+
   // Sort: pending submissions first, then most recent commit/update/build time & version descending
   combined.sort((a, b) => {
     const cmp = compareDockerImageVersions(a, b);
@@ -1145,6 +1325,8 @@ export async function overviewDockerHubSummary(cx = db, { limit = 16 } = {}) {
     });
   }
 
+  applyAutoInheritanceToSyncedImages(primary);
+
   const groups = groupDockerImagesByRepo(primary);
   const latestItems = groups.slice(0, Math.max(1, limit)).map(g => ({
     ...g.latest,
@@ -1245,6 +1427,10 @@ export async function submitDockerHubImage(actor, input) {
       tags: normalizeDockerLabels(row.tags_json),
       is_other: typeof row.is_other === 'boolean' ? row.is_other : isDefaultOtherRepo(repository),
       is_other_override: typeof row.is_other === 'boolean' ? row.is_other : null,
+      auto_inherited: false,
+      inherited_from_tag: null,
+      inherited_from_ref: null,
+      inherited_from_author: null,
     },
     username: creds.username,
     registry_host: c.registryHost,
@@ -1634,6 +1820,10 @@ export async function saveDockerHubImageConfig(actor, input) {
       tags: normalizeDockerLabels(row.tags_json),
       is_other: typeof row.is_other === 'boolean' ? row.is_other : isDefaultOtherRepo(repository),
       is_other_override: typeof row.is_other === 'boolean' ? row.is_other : null,
+      auto_inherited: false,
+      inherited_from_tag: null,
+      inherited_from_ref: null,
+      inherited_from_author: null,
     },
     renamed: isRename,
     registry_renamed: registryRenamed,
@@ -1720,9 +1910,10 @@ export async function renameDockerHubTagGlobally(actor, input) {
   const oldLower = oldText.toLowerCase();
 
   let updatedCount = 0;
+  const updatedImages = [];
   await transaction(async cx => {
     const rows = await many(
-      `SELECT id, tags_json FROM dockerhub_images WHERE jsonb_array_length(COALESCE(tags_json, '[]'::jsonb)) > 0 FOR UPDATE`,
+      `SELECT id, repository, tag, tags_json FROM dockerhub_images WHERE jsonb_array_length(COALESCE(tags_json, '[]'::jsonb)) > 0 FOR UPDATE`,
       [],
       cx,
     );
@@ -1740,12 +1931,22 @@ export async function renameDockerHubTagGlobally(actor, input) {
       });
       if (!touched) continue;
       const deduped = normalizeDockerLabels(mapped);
-      await cx.query(
+      const upd = await one(
         `UPDATE dockerhub_images
          SET tags_json = $2::jsonb, updated_by = $3, version = version + 1, updated_at = now()
-         WHERE id = $1`,
+         WHERE id = $1 RETURNING id, repository, tag, version`,
         [row.id, json(deduped), actor.id],
+        cx,
       );
+      if (upd) {
+        updatedImages.push({
+          id: upd.id,
+          repository: upd.repository,
+          tag: upd.tag,
+          version: Number(upd.version),
+          tags: deduped,
+        });
+      }
       updatedCount += 1;
     }
   });
@@ -1762,6 +1963,7 @@ export async function renameDockerHubTagGlobally(actor, input) {
     color: nextColor,
     category: nextCategory,
     updated_count: updatedCount,
+    updated_images: updatedImages,
   };
 }
 
@@ -1773,9 +1975,10 @@ export async function deleteDockerHubTagGlobally(actor, input) {
   const targetLower = targetText.toLowerCase();
 
   let updatedCount = 0;
+  const updatedImages = [];
   await transaction(async cx => {
     const rows = await many(
-      `SELECT id, tags_json FROM dockerhub_images WHERE jsonb_array_length(COALESCE(tags_json, '[]'::jsonb)) > 0 FOR UPDATE`,
+      `SELECT id, repository, tag, tags_json FROM dockerhub_images WHERE jsonb_array_length(COALESCE(tags_json, '[]'::jsonb)) > 0 FOR UPDATE`,
       [],
       cx,
     );
@@ -1783,12 +1986,22 @@ export async function deleteDockerHubTagGlobally(actor, input) {
       const current = normalizeDockerLabels(row.tags_json);
       const filtered = current.filter(lbl => lbl.text.toLowerCase() !== targetLower);
       if (filtered.length === current.length) continue;
-      await cx.query(
+      const upd = await one(
         `UPDATE dockerhub_images
          SET tags_json = $2::jsonb, updated_by = $3, version = version + 1, updated_at = now()
-         WHERE id = $1`,
+         WHERE id = $1 RETURNING id, repository, tag, version`,
         [row.id, json(filtered), actor.id],
+        cx,
       );
+      if (upd) {
+        updatedImages.push({
+          id: upd.id,
+          repository: upd.repository,
+          tag: upd.tag,
+          version: Number(upd.version),
+          tags: filtered,
+        });
+      }
       updatedCount += 1;
     }
   });
@@ -1798,7 +2011,7 @@ export async function deleteDockerHubTagGlobally(actor, input) {
     [actor.id, `${targetText} (${updatedCount} images)`],
   ).catch(() => {});
 
-  return { ok: true, text: targetText, updated_count: updatedCount };
+  return { ok: true, text: targetText, updated_count: updatedCount, updated_images: updatedImages };
 }
 
 export async function issueDockerHubPullCommand(actor, { repository, tag }) {

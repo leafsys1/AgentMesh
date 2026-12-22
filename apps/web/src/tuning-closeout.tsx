@@ -616,7 +616,7 @@ export function CloseoutModal({
     && openBlockers.length === 0
     && activeOverseers.every(o => {
       const rec = coOvMap[String(o.id)];
-      return !rec || ['passed', 'overridden'].includes(String(rec.status || ''));
+      return !rec || ['passed', 'overridden', 'manual_override'].includes(String(rec.status || ''));
     })
   );
   const canHumanSubmitReview = Boolean(
@@ -631,7 +631,7 @@ export function CloseoutModal({
 
   const ovStatusLabel = (st?: string) => {
     if (st === 'passed') return { text: '✅ 对抗核验通过', cls: 'overlay' };
-    if (st === 'overridden') return { text: '✍️ 监管人工放行', cls: 'overlay' };
+    if (st === 'overridden' || st === 'manual_override') return { text: '✍️ 监管人工放行', cls: 'overlay' };
     if (st === 'in_flight') return { text: '🤖 A2A 对抗核验中', cls: 'formal' };
     if (st === 'queued') return { text: '⏳ 排队等待对抗核验', cls: 'warn' };
     if (st === 'failed' || st === 'verdict_missing') return { text: '⚠️ 核验异常需重审', cls: 'danger' };
@@ -671,6 +671,9 @@ export function CloseoutModal({
             <strong style={{ fontSize: '.96rem' }}>
               交付收尾与独立监管对抗验收（v{baseVer} · rev {baseRev}）
             </strong>
+            {wf.forced_closeout_lock?.locked === true && (
+              <span className="tuning-pill danger" data-testid="closeout-modal-forced-pill">🛑 强制封版锁定</span>
+            )}
             {closeoutState?.oversight_hold ? (
               <span className="tuning-pill warn">独立监管对抗复核中 · 尚未送审</span>
             ) : closeoutDone ? (
@@ -1147,6 +1150,27 @@ export function CloseoutModal({
                 )}
               >
                 ✅ 审阅通过 · 提交最终验收
+              </button>
+            )}
+            {wf.status === 'running' && wf.forced_closeout_lock?.locked === true && (
+              <button
+                type="button"
+                className={`button ${canHumanSubmitReview ? '' : 'primary'}`}
+                style={!canHumanSubmitReview ? { background: '#b91c1c', borderColor: '#b91c1c', color: '#fff' } : { borderColor: '#dc2626', color: '#b91c1c' }}
+                disabled={busy}
+                data-testid="closeout-forced-complete-now-btn"
+                title="以当前锁定候选直接完成结项（0 额外 Token；若收尾已回填则完整保留复现包与监管记录归档）"
+                onClick={() => void onControl(
+                  {
+                    action: 'force_closeout',
+                    mode: 'complete_now',
+                    candidate_experiment_id: String(wf.forced_closeout_lock?.candidate_experiment_id || candidate?.experiment_id || '') || undefined,
+                    reason: String(wf.forced_closeout_lock?.reason || conclusion.trim() || '人工强制封版直接结项'),
+                  },
+                  '已强制封版并直接结项（0 额外 Token，保留完整收尾归档）',
+                )}
+              >
+                🛑 直接封版结项（0 Token）
               </button>
             )}
           </div>

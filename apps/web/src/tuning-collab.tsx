@@ -62,6 +62,7 @@ const OVERSEER_SWITCH_REASONS = [
 
 function SwitchOverseerRuntimeBox({
   wfId,
+  workflowStatus,
   ov,
   isOwnOverseer,
   myAgents,
@@ -70,6 +71,7 @@ function SwitchOverseerRuntimeBox({
   onClose,
 }: {
   wfId: string;
+  workflowStatus: string;
   ov: Row;
   isOwnOverseer: boolean;
   myAgents: Row[];
@@ -77,6 +79,7 @@ function SwitchOverseerRuntimeBox({
   onSubmit: (body: Record<string, unknown>, okMsg: string) => Promise<void>;
   onClose: () => void;
 }) {
+  const isWorkflowPaused = workflowStatus === 'paused';
   const autoState: Row = ov.auto_state_json || {};
   const receipt: Row = ov.last_review_receipt_json || {};
   const curHarness = (ov.harness === 'codex' || ov.harness === 'agy' || ov.harness === 'dsh') ? ov.harness : 'dsh';
@@ -88,7 +91,8 @@ function SwitchOverseerRuntimeBox({
   const [effort, setEffort] = useState<string>(String(autoState.reasoning_effort || ''));
   const [reason, setReason] = useState<string>('quota_exhausted');
   const [note, setNote] = useState<string>('');
-  const [triggerNow, setTriggerNow] = useState<boolean>(Boolean(receipt.verdict_missing || Number(receipt.tokens_delta || 0) === 0));
+  const [triggerNow, setTriggerNow] = useState<boolean>(() => !isWorkflowPaused && Boolean(receipt.verdict_missing || Number(receipt.tokens_delta || 0) === 0));
+  const effectiveTriggerNow = isWorkflowPaused ? false : triggerNow;
 
   const targetAgentForModels = agentId || String(ov.agent_id || '');
   const catalogQ = useData(
@@ -192,9 +196,19 @@ function SwitchOverseerRuntimeBox({
         </Field>
       </div>
 
-      <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '.79rem', color: '#1f2937' }}>
-        <input type="checkbox" checked={triggerNow} onChange={e => setTriggerNow(e.target.checked)} />
-        <span>切换完成后立即用新 Harness 补跑一轮独立审查</span>
+      <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '.79rem', color: isWorkflowPaused ? '#64748b' : '#1f2937' }}>
+        <input
+          type="checkbox"
+          checked={effectiveTriggerNow}
+          disabled={busy || isWorkflowPaused}
+          data-testid={`overseer-switch-trigger-now-${ov.id}`}
+          onChange={e => setTriggerNow(e.target.checked)}
+        />
+        <span>
+          {isWorkflowPaused
+            ? '切换完成后暂不派发审查（工作流当前已暂停，恢复运行后生效）'
+            : '切换完成后立即用新 Harness 补跑一轮独立审查'}
+        </span>
       </label>
 
       <div className="row-actions">
@@ -214,9 +228,9 @@ function SwitchOverseerRuntimeBox({
               reasoning_effort: effort,
               switch_reason: reason,
               switch_note: note.trim(),
-              trigger_review_now: triggerNow,
+              trigger_review_now: effectiveTriggerNow,
             },
-            `已将 @${ov.overseer_member_id} 的监管通道切换为 ${HARNESS_LABELS[harness]}${llmModel ? ` (${llmModel})` : ''}${triggerNow ? ' 并已唤起新一轮审查' : ''}`,
+            `已将 @${ov.overseer_member_id} 的监管通道切换为 ${HARNESS_LABELS[harness]}${llmModel ? ` (${llmModel})` : ''}${effectiveTriggerNow ? ' 并已唤起新一轮审查' : isWorkflowPaused ? '（工作流已暂停，暂未派发新审查，恢复运行后生效）' : ''}`,
           )}
         >
           确认切换并交接
@@ -875,8 +889,24 @@ export function OversightPanel({
     setErr(null);
     setMsg('');
     try {
-      await onRunControl(body, okMsg);
-      setMsg(okMsg);
+      const res = await onRunControl(body, okMsg) as Row | undefined;
+      if (body.action === 'switch_overseer_runtime' && res && typeof res === 'object') {
+        const triggered = Boolean(res.review_triggered);
+        const deferredReason = String(res.review_deferred_reason || '');
+        const targetH = HARNESS_LABELS[String(body.harness || '')] || String(body.harness || '');
+        const modelSuffix = body.llm_model ? ` (${String(body.llm_model)})` : '';
+        if (triggered) {
+          setMsg(`已切换监管通道为 ${targetH}${modelSuffix} 并已唤起新一轮审查`);
+        } else if (deferredReason === 'workflow_paused' || wf.status === 'paused') {
+          setMsg(`已切换监管通道为 ${targetH}${modelSuffix}（工作流已暂停，暂未派发新审查，恢复运行后生效）`);
+        } else if (deferredReason) {
+          setMsg(`已切换监管通道为 ${targetH}${modelSuffix}（当前未立即派发审查：${deferredReason}）`);
+        } else {
+          setMsg(`已切换监管通道为 ${targetH}${modelSuffix}`);
+        }
+      } else {
+        setMsg(okMsg);
+      }
       onDone?.();
     } catch (e2) {
       setErr(e2);
@@ -1252,7 +1282,9 @@ export function OversightPanel({
                       {ov.agent_name} · {ov.agent_kind === 'managed' ? '托管' : '外部'} · {HARNESS_LABELS[ov.harness] || ov.harness}
                       {autoState.llm_model ? ` · ${autoState.llm_model}${autoState.reasoning_effort ? ` (${formatEffortLabel(autoState.reasoning_effort)})` : ''}` : ''}
                     </span>
-                    {receipt.in_flight === true && (
+                    {receipt.in_flight === true
+                      && (!receipt.harness || String(receipt.harness) === String(ov.harness))
+                      && Boolean(autoState.pending_async_review?.dispatch_id) && (
                       <span className="tuning-pill warn" data-testid={`overseer-inflight-badge-${ov.id}`}>
                         ⏳ {HARNESS_LABELS[ov.harness] || ov.harness} 异步审查执行中…
                       </span>
@@ -1390,6 +1422,7 @@ export function OversightPanel({
                 {switchingOvId === ov.id && (
                   <SwitchOverseerRuntimeBox
                     wfId={wf.id}
+                    workflowStatus={String(wf.status || 'running')}
                     ov={ov}
                     isOwnOverseer={isOwnOverseer}
                     myAgents={myAgents}

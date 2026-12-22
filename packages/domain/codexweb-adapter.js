@@ -689,8 +689,9 @@ export async function pushAuthorizedCodexWebDispatch(grantRow, dispatchPayload) 
     if (!client.authenticated) {
       return { pushed: false, mode: 'outbound_runner', lifecycle_stage: 'queued_for_runner', reason: 'auth_unavailable' };
     }
-    // A14: Only call internal /api/mesh/dispatch with platform runnerSecret on default managed instance!
-    if (target.isDefaultManaged && target.runnerSecret) {
+    // T03 & A14: Only call bind-only /api/mesh/dispatch on default managed instance when NO real model turn is required!
+    // When requiresModelTurn=true for codex/agy on managed-default, fall through to stock API / native worker so the turn actually executes!
+    if (target.isDefaultManaged && target.runnerSecret && !requiresModelTurn) {
       const meshRes = await client.req('/api/mesh/dispatch', {
         method: 'POST',
         headers: { 'x-mesh-runner-secret': target.runnerSecret },
@@ -699,7 +700,6 @@ export async function pushAuthorizedCodexWebDispatch(grantRow, dispatchPayload) 
       if (meshRes.ok && meshRes.json?.sessionId) {
         const sid = String(meshRes.json.sessionId);
         const isPendingPlaceholder = sid.includes('_pending_');
-        // A07: Pending placeholders or turn-requiring dispatches are NEVER treated as completed model turns!
         return {
           pushed: true,
           mode: 'delegated_direct_mesh_api',
@@ -712,29 +712,48 @@ export async function pushAuthorizedCodexWebDispatch(grantRow, dispatchPayload) 
         };
       }
     }
-    // Stock unmodified external CodexWeb API for Codex harness (member's own access_key cookie ONLY — zero platform secrets!)
+    // Stock unmodified external/managed CodexWeb API for Codex harness (member's own access_key cookie ONLY — zero platform secrets!)
     if (harness === 'codex') {
       const tagPrefix = dispatchPayload.extra?.oversight_mode ? 'AM·监管' : `AM·TASK-${dispatchPayload.task_number ?? '?'}`;
       const title = `[${tagPrefix}] ${dispatchPayload.branch_title || dispatchPayload.branch_key}`;
-      const createRes = await client.req('/api/sessions', {
-        method: 'POST',
-        body: { title, cwd: dispatchPayload.session_project_path || dispatchPayload.project_path || '' },
-      });
-      if (createRes.ok && createRes.json?.session?.id) {
-        const sid = createRes.json.session.id;
+      const targetFolder = dispatchPayload.session_project_path || dispatchPayload.project_path || '';
+      let sid = (typeof dispatchPayload.session_id === 'string' && dispatchPayload.session_id.startsWith('ses_'))
+        ? dispatchPayload.session_id
+        : null;
+      let preTurnUserCount = 0;
+      if (!sid) {
+        const createRes = await client.req('/api/sessions', {
+          method: 'POST',
+          body: { title, ...(targetFolder ? { folder: targetFolder } : {}) },
+        });
+        if (createRes.ok && createRes.json?.session?.id) {
+          sid = String(createRes.json.session.id);
+        }
+      } else {
+        const histPre = await client.req(`/api/sessions/${encodeURIComponent(sid)}/history?limit=120`, { method: 'GET', timeoutMs: 4000 }).catch(() => ({ ok: false, json: null }));
+        if (histPre.ok && Array.isArray(histPre.json?.entries)) {
+          preTurnUserCount = histPre.json.entries.filter(e => String(e?.kind || e?.data?.role || '').toLowerCase() === 'usermessage' || String(e?.data?.role || '').toLowerCase() === 'user').length;
+        }
+      }
+      if (sid) {
         const emoji = dispatchPayload.extra?.oversight_mode ? '🛡️' : dispatchPayload.role === 'master' ? '🎯' : '🤝';
         const attnText = (dispatchPayload.extra?.oversight_mode
           ? `AM·监管·T${dispatchPayload.task_number ?? '?'}`
           : `AM·T${dispatchPayload.task_number ?? '?'}·${dispatchPayload.branch_key}`
         ).slice(0, 24);
-        await client.req(`/api/sessions/${encodeURIComponent(sid)}`, {
+        const patchRes = await client.req(`/api/sessions/${encodeURIComponent(sid)}`, {
           method: 'PATCH',
           body: {
             attentionLabel: { emoji, text: attnText },
             ...(dispatchPayload.llm_model ? { model: String(dispatchPayload.llm_model) } : {}),
             ...(dispatchPayload.reasoning_effort ? { effort: String(dispatchPayload.reasoning_effort) } : {}),
           },
-        }).catch(() => {});
+        }).catch(err => ({ ok: false, status: 0, error: err instanceof Error ? err.message : String(err) }));
+        let modelFallbackNote = null;
+        if (!patchRes.ok && (dispatchPayload.llm_model || dispatchPayload.reasoning_effort)) {
+          const errDetail = patchRes.json?.error?.message || patchRes.json?.error?.code || patchRes.error || `HTTP ${patchRes.status}`;
+          modelFallbackNote = `目标 Codex 实例未能应用指定模型/思考强度 (${dispatchPayload.llm_model || '默认'}${dispatchPayload.reasoning_effort ? ` / ${dispatchPayload.reasoning_effort}` : ''})，已按目标实例默认配置继续执行：${String(errDetail).slice(0, 140)}`;
+        }
         const baseTurnText = String(dispatchPayload.extra?.dsh_prompt || dispatchPayload.extra?.prompt || dispatchPayload.brief || '').trim();
         const warnLines = (!dispatchPayload.extra?.oversight_mode && Array.isArray(dispatchPayload.extra?.open_warnings))
           ? dispatchPayload.extra.open_warnings.slice(0, 6).map(w => w && w.title ? `- [finding_id=${w.id || 'warn'} | 范围=${w.target_scope || 'workflow'}] ${w.title}${w.recommended_action ? `｜建议：${String(w.recommended_action).slice(0, 160)}` : ''}` : '').filter(Boolean)
@@ -746,12 +765,32 @@ export async function pushAuthorizedCodexWebDispatch(grantRow, dispatchPayload) 
           warnLines.length ? `【独立监管非阻断纠偏提醒（异步随本轮送达 · 共 ${warnLines.length} 条）】\n${warnLines.join('\n')}` : '',
           syncLines.length ? `【子任务整改/三方同步简报（自动同步至主控）】\n${syncLines.join('\n')}` : '',
         ].filter(Boolean).join('\n\n');
-        const turnText = turnPrefix && baseTurnText ? `${turnPrefix}\n\n${baseTurnText}` : baseTurnText;
+        const dispatchMarker = dispatchPayload.dispatch_id ? `[AM-DISPATCH:${dispatchPayload.dispatch_id}]\n` : '';
+        const turnText = turnPrefix && baseTurnText ? `${dispatchMarker}${turnPrefix}\n\n${baseTurnText}` : (baseTurnText ? `${dispatchMarker}${baseTurnText}` : '');
+        const goalAct = String(dispatchPayload.extra?.goal_action || '').trim().toLowerCase();
+        const goalObj = String(dispatchPayload.extra?.goal_objective || '').trim();
+        if (goalAct === 'clear') {
+          await client.req(`/api/sessions/${encodeURIComponent(sid)}/goal`, { method: 'DELETE', timeoutMs: 6000 }).catch(() => {});
+        } else if (goalAct === 'set' && goalObj) {
+          await client.req(`/api/sessions/${encodeURIComponent(sid)}/goal`, { method: 'POST', body: { objective: goalObj }, timeoutMs: 8000 }).catch(() => {});
+        } else if (goalAct === 'update' && goalObj) {
+          const gUpd = await client.req(`/api/sessions/${encodeURIComponent(sid)}/goal`, { method: 'PATCH', body: { objective: goalObj }, timeoutMs: 8000 }).catch(() => ({ ok: false }));
+          if (!gUpd.ok) {
+            await client.req(`/api/sessions/${encodeURIComponent(sid)}/goal`, { method: 'POST', body: { objective: goalObj }, timeoutMs: 8000 }).catch(() => {});
+          }
+        }
         if (turnText) {
-          const turnRes = await client.req(`/api/sessions/${encodeURIComponent(sid)}/turns`, {
+          let turnRes = await client.req(`/api/sessions/${encodeURIComponent(sid)}/turns`, {
             method: 'POST',
             body: { text: turnText },
           }).catch(err => ({ ok: false, status: 0, error: err instanceof Error ? err.message : String(err) }));
+          if (!turnRes.ok && turnRes.status === 409 && dispatchPayload.extra?.steer_now === true) {
+            const steerRes = await client.req(`/api/sessions/${encodeURIComponent(sid)}/steer`, {
+              method: 'POST',
+              body: { text: turnText },
+            }).catch(err => ({ ok: false, status: 0, error: err instanceof Error ? err.message : String(err) }));
+            if (steerRes.ok) turnRes = steerRes;
+          }
           // A07: NEVER swallow turn-start HTTP 503/5xx as success!
           if (!turnRes.ok) {
             return {
@@ -763,6 +802,7 @@ export async function pushAuthorizedCodexWebDispatch(grantRow, dispatchPayload) 
               turn_started: false,
               requires_model_receipt: true,
               lifecycle_stage: 'turn_start_failed',
+              ...(modelFallbackNote ? { model_fallback_note: modelFallbackNote } : {}),
               error: turnRes.json?.error?.message || turnRes.error || `POST /turns failed (HTTP ${turnRes.status || 0})`,
             };
           }
@@ -773,6 +813,8 @@ export async function pushAuthorizedCodexWebDispatch(grantRow, dispatchPayload) 
             session_url: `${target.publicUrl}/s/${encodeURIComponent(sid)}`,
             session_bound: true,
             turn_started: true,
+            target_user_ordinal: preTurnUserCount,
+            ...(modelFallbackNote ? { model_fallback_note: modelFallbackNote } : {}),
             requires_model_receipt: requiresModelTurn,
             lifecycle_stage: 'turn_dispatched',
           };
@@ -1441,11 +1483,29 @@ export async function pushExternalCodexWebDispatch(actor, targetAgentId, dispatc
             ...(dispatchPayload.reasoning_effort ? { effort: String(dispatchPayload.reasoning_effort) } : {}),
           },
         }).catch(() => {});
-        if (dispatchPayload.brief) {
-          const turnRes = await client.req(`/api/sessions/${encodeURIComponent(sid)}/turns`, {
+        const extGoalAct = String(dispatchPayload.extra?.goal_action || '').trim().toLowerCase();
+        const extGoalObj = String(dispatchPayload.extra?.goal_objective || '').trim();
+        if (extGoalAct === 'set' && extGoalObj) {
+          await client.req(`/api/sessions/${encodeURIComponent(sid)}/goal`, { method: 'POST', body: { objective: extGoalObj }, timeoutMs: 8000 }).catch(() => {});
+        } else if (extGoalAct === 'update' && extGoalObj) {
+          const gUpd = await client.req(`/api/sessions/${encodeURIComponent(sid)}/goal`, { method: 'PATCH', body: { objective: extGoalObj }, timeoutMs: 8000 }).catch(() => ({ ok: false }));
+          if (!gUpd.ok) {
+            await client.req(`/api/sessions/${encodeURIComponent(sid)}/goal`, { method: 'POST', body: { objective: extGoalObj }, timeoutMs: 8000 }).catch(() => {});
+          }
+        }
+        const extTurnText = String(dispatchPayload.extra?.dsh_prompt || dispatchPayload.extra?.prompt || dispatchPayload.brief || '').trim();
+        if (extTurnText) {
+          let turnRes = await client.req(`/api/sessions/${encodeURIComponent(sid)}/turns`, {
             method: 'POST',
-            body: { text: dispatchPayload.brief },
+            body: { text: extTurnText },
           }).catch(err => ({ ok: false, status: 0, error: err instanceof Error ? err.message : String(err) }));
+          if (!turnRes.ok && turnRes.status === 409 && dispatchPayload.extra?.steer_now === true) {
+            const steerRes = await client.req(`/api/sessions/${encodeURIComponent(sid)}/steer`, {
+              method: 'POST',
+              body: { text: extTurnText },
+            }).catch(err => ({ ok: false, status: 0, error: err instanceof Error ? err.message : String(err) }));
+            if (steerRes.ok) turnRes = steerRes;
+          }
           if (!turnRes.ok) {
             return {
               pushed: false,

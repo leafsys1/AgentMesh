@@ -1,4 +1,4 @@
-import {useState,type ReactNode} from 'react';
+import {useEffect,useState,type ReactNode} from 'react';
 import {ReaderSplit,ReadingHeader,ReadingPager} from './reading-workspace';
 import {useQueryClient} from '@tanstack/react-query';
 import {ActionForm,ApiError,Empty,ErrorMessage,Field,Icon,Link,Loading,Panel,api,bytes,chineseDate,go,uid,useData,val,write,type Identity} from './core';
@@ -113,15 +113,21 @@ export function CreateResult({me,close,onCreated}:{me:Identity;close:()=>void;on
 
 export function ResultsPage({me,tabs}:{me:Identity;tabs:ReactNode}){
   const [creating,setCreating]=useState(false),[query,setQuery]=useState(''),[offset,setOffset]=useState(0);
-  const [current,setCurrent]=useState('');
+  const [current,setCurrent]=useState(''),[editingId,setEditingId]=useState('');
   const data=useData<{items:(Card&{summary:string;missing:number})[];next_offset:number|null}>(
     '/results?query='+encodeURIComponent(query)+'&offset='+offset,true,5000);
   const writable=me.member.role!=='viewer';
   const items=data.data?.items||[];
-  const selected=items.find(item=>item.id===current)||items[0];
+  // T16: Lock selection on initial load & freeze active detail ID while editing so 5s polling / new items NEVER unmount EditResult or discard unsaved drafts!
+  useEffect(()=>{
+    if(!current&&items.length>0)setCurrent(items[0].id);
+  },[current,items]);
+  const selectedId=editingId||(current&&items.some(item=>item.id===current)?current:(items[0]?.id||''));
+  const selected=items.find(item=>item.id===selectedId)||null;
+  const activeDetailId=editingId||selected?.id||'';
   return <><ReadingHeader controls={<div className="filters">{tabs}
       <label className="search"><Icon name="search"/><input aria-label="搜索成果" placeholder="搜索项目名称或测试人" maxLength={160}
-        value={query} onChange={event=>{setQuery(event.target.value);setOffset(0);setCurrent('');}}/></label>
+        value={query} onChange={event=>{setQuery(event.target.value);setOffset(0);if(!editingId)setCurrent('');}}/></label>
     </div>} actions={writable&&<button className="button primary" onClick={()=>setCreating(true)}><Icon name="plus"/> 新建成果</button>}/>
     <ErrorMessage error={data.error}/>
     <ReaderSplit
@@ -132,17 +138,17 @@ export function ResultsPage({me,tabs}:{me:Identity;tabs:ReactNode}){
         meta:[card.testers,chineseDate(card.updated_at,true)].filter(Boolean).join(' · '),
         mark:<StateLabel state={card.state}/>,
       }))}
-      active={selected?.id}
-      onSelect={setCurrent}
+      active={activeDetailId||undefined}
+      onSelect={id=>{setEditingId('');setCurrent(id);}}
       emptyTitle={query?'没有匹配的成果':'还没有成果'}
       footer={<ReadingPager
-        previous={offset>0?()=>{setOffset(Math.max(0,offset-24));setCurrent('');}:undefined}
-        next={data.data?.next_offset!=null?()=>{setOffset(data.data?.next_offset??offset);setCurrent('');}:undefined}
+        previous={offset>0?()=>{setOffset(Math.max(0,offset-24));if(!editingId)setCurrent('');}:undefined}
+        next={data.data?.next_offset!=null?()=>{setOffset(data.data?.next_offset??offset);if(!editingId)setCurrent('');}:undefined}
       />}
     >
-      {data.isPending?<Loading/>:selected?<ResultDetailContent key={selected.id} me={me} id={selected.id} embedded/>:null}
+      {data.isPending&&!activeDetailId?<Loading/>:activeDetailId?<ResultDetailContent key={activeDetailId} me={me} id={activeDetailId} embedded onEditingChange={isEdit=>setEditingId(isEdit?activeDetailId:'')}/>:null}
     </ReaderSplit>
-    {creating&&<CreateResult me={me} close={()=>setCreating(false)} onCreated={id=>{setOffset(0);setQuery('');setCurrent(id);}}/>}
+    {creating&&<CreateResult me={me} close={()=>setCreating(false)} onCreated={id=>{setOffset(0);setQuery('');setEditingId('');setCurrent(id);}}/>}
   </>;
 }
 
@@ -167,9 +173,11 @@ function EditResult({card:current,close}:{card:Result;close:()=>void}){
   </ActionForm>;
 }
 
-function ResultDetailContent({me,id,embedded=false}:{me:Identity;id:string;embedded?:boolean}){
+function ResultDetailContent({me,id,embedded=false,onEditingChange}:{me:Identity;id:string;embedded?:boolean;onEditingChange?:(editing:boolean)=>void}){
   const data=useData<{card:Omit<Result,'files'>;files:ResultFile[]}>(basePath+id,true,3800);
   const [editing,setEditing]=useState(false),[visibility,setVisibility]=useState(false);
+  const toggleEditing=(next:boolean)=>{setEditing(next);onEditingChange?.(next);};
+  useEffect(()=>()=>{onEditingChange?.(false);},[id]);
   const [error,setError]=useState<unknown>(null),[busy,setBusy]=useState(false);
   const cache=useQueryClient();
   const action=async (fn:()=>Promise<unknown>)=>{
@@ -193,7 +201,7 @@ function ResultDetailContent({me,id,embedded=false}:{me:Identity;id:string;embed
         {writable&&<button className="button small" onClick={()=>setVisibility(true)}>可见范围</button>}
         {canCompile&&<button className="button small" disabled={busy} onClick={()=>void action(()=>write(basePath+id+'/compile',{}))}>
           {card.state==='failed'?'重新整理':'提交整理'}</button>}
-        {writable&&<button className="button small primary" onClick={()=>setEditing(true)}>编辑与补充</button>}
+        {writable&&<button className="button small primary" onClick={()=>toggleEditing(true)}>编辑与补充</button>}
       </div>
     </header>
     <ErrorMessage error={error}/>
@@ -222,7 +230,7 @@ function ResultDetailContent({me,id,embedded=false}:{me:Identity;id:string;embed
         </li>)}
       </ul>}
     </Panel>}
-    {editing&&<EditResult card={card} close={()=>setEditing(false)}/>}
+    {editing&&<EditResult card={card} close={()=>toggleEditing(false)}/>}
     {visibility&&<VisibilityForm card={card} close={()=>setVisibility(false)}/>}
   </article>;
 }

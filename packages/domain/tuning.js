@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
 import { z } from 'zod';
 import { db, json, many, one, transaction } from '../database/index.js';
 import { ensure, hidden } from './errors.js';
@@ -888,19 +889,129 @@ export async function getDefaultOrchestrationRulesPreview(actor, { title = '', t
 }
 
 export const DEFAULT_DUAL_AUDIT_PROMPT = [
-  '请作为严格、独立的对抗审计与验收专家，核查开发方本轮交付：',
+  '请作为严格、独立的对抗审计与验收专家，核查开发方送审的阶段交付：',
   '1. 核对真实源码、实验原件、数值口径与独立复算，主动寻找逻辑漏洞、过拟合/作弊、边界遗漏、精度退化或未验证断言；',
-  '2. 如发现任何阻断问题或待修复缺陷，请逐条列出证据与明确修改要求；',
-  '3. 仅当全部核心指标与边界验证均无异议、可直接放行时，在回复末尾单独一行输出：[AUDIT_PASS]',
-  '4. 若遇到必须由人工拍板或缺少外部权限/资源的硬阻塞，在回复末尾单独一行输出：[AUDIT_BLOCKED]',
+  '2. 如发现任何阻断问题或待修复缺陷，请逐条列出证据与明确修改要求，通过 tuning_dual_send(to="dev", verdict="fix", steer=true) 实时插话反馈给开发方；',
+  '3. 仅当全部核心指标与边界验证均无异议、可直接放行时，通过 tuning_dual_send(to="dev", verdict="pass", steer=true) 确认通过（兼容单独一行输出 [AUDIT_PASS]）；',
+  '4. 若遇到必须由人工拍板或缺少外部权限/资源的硬阻塞，通过 tuning_dual_send(to="dev", verdict="blocked", steer=true) 标记阻塞（兼容单独一行输出 [AUDIT_BLOCKED]）。',
 ].join('\n');
 
 export const DEFAULT_DUAL_FIX_PROMPT = [
-  '请根据审计方反馈的每一条问题逐项核实、修复代码或补齐真实实验证据；',
-  '完成后请给出清晰的逐条整改对照与最新验证结果。',
+  '请在不丢弃已有有效进展的前提下，根据审计方实时插话反馈的每一条问题逐项核实、修复代码或补齐真实实验证据；',
+  '完成关键整改与验证后，继续调用 tuning_dual_send(to="audit", steer=true) 送审复核，无需停机空等。',
 ].join('\n');
 
-const DUAL_MAX_RELAY_CHARS = 60_000;
+export function isDualPeerMode(dualLoop) {
+  return String(dualLoop?.mode || '').trim() === 'peer_goal_steer';
+}
+
+const DUAL_GOAL_MAX_CHARS = 9400;
+
+export function buildDualDevGoalObjective(workflow, dualLoop) {
+  const wfId = String(workflow?.id || '').trim();
+  const taskNum = workflow?.task_number ?? '?';
+  const title = String(workflow?.title || '').trim();
+  const goalPrompt = String(workflow?.objective_json?.goal_prompt || title || '').trim();
+  const cands = Array.isArray(workflow?.candidate_resources_json) ? workflow.candidate_resources_json : [];
+  const auditWho = dualLoop?.audit_mode === 'colleague' && dualLoop?.audit_member_id
+    ? `同事 @${dualLoop.audit_member_id} 的独立对抗审计方`
+    : '独立对抗审计核';
+  const header = [
+    `【双核协同目标模式 · 开发方】AM·TASK-${taskNum} · ${title}`,
+    `工作流 ID: ${wfId}`,
+    `模式：你持续在目标模式下推进开发、优化与自测，不因等待审计而停机；每完成可核查里程碑即通过 AgentMesh MCP 工具主动插消息送审给${auditWho}，并吸收对方实时插话反馈。`,
+    '',
+    '### 任务目标与交付要求',
+  ].join('\n');
+  const footer = [
+    ...(cands.length ? [
+      '',
+      '### 已授权共享算力池（已下发 .am-compute/am-ssh.mjs）',
+      cands.slice(0, 8).map(c => `- ${c.label} (${c.node})`).join('\n'),
+    ] : []),
+    '',
+    '### 双边实时送审与插话反馈协议（审计不耽误开发）',
+    `1. 达到阶段里程碑、产出关键改动/实验证据或完成审计整改后，立即调用 MCP 工具 \`tuning_dual_send(workflow_id="${wfId}", to="audit", steer=true, message="...")\`，写清改动文件、实测命令与输出、核心指标和证据路径；`,
+    '2. **送审后不要停机空等！** 立即继续推进下一项优化、边界自测或准备下一轮改进；',
+    '3. 审计方会通过 `tuning_dual_send(to="dev", steer=true)` 实时插话反馈问题（`fix`）、放行（`pass`）或阻塞（`blocked`）；收到插话后及时吸收整改并再次送审；',
+    '4. 仅当审计方确认 `pass` 且全部核心目标与验收证据闭环时，输出最终交付总结并收敛结束。',
+  ].join('\n');
+  const budget = Math.max(400, DUAL_GOAL_MAX_CHARS - header.length - footer.length - 8);
+  const clippedGoal = goalPrompt.length > budget ? `${goalPrompt.slice(0, budget)}\n…（目标已按上限截断，完整内容请用 tuning_status 查看）` : goalPrompt;
+  return `${header}\n${clippedGoal}\n${footer}`;
+}
+
+export function buildDualAuditPeerMessage(workflow, dualLoop, devBranch, submissionText, submissionSeq = 1) {
+  const wfId = String(workflow?.id || '').trim();
+  const devLabel = `${String(devBranch?.harness || 'agy').toUpperCase()}${devBranch?.llm_model ? ` (${devBranch.llm_model})` : ''}`;
+  const goalPrompt = String(workflow?.objective_json?.goal_prompt || '').trim();
+  return [
+    `【双核实时送审 · 里程碑 #${submissionSeq} · 来自开发方 ${devLabel} (@${workflow.created_by})】`,
+    `任务：AM·TASK-${workflow.task_number ?? '?'} · ${workflow.title}`,
+    `工作流 ID: ${wfId}`,
+    ...(goalPrompt ? ['', '### 原始任务目标', goalPrompt.slice(0, 4000)] : []),
+    '',
+    dualLoop?.audit_prompt || DEFAULT_DUAL_AUDIT_PROMPT,
+    '',
+    '### 非阻塞插话反馈工具（开发方正在目标模式下持续推进，审计不耽误开发）',
+    `- 发现问题/需整改：调用 \`tuning_dual_send(workflow_id="${wfId}", to="dev", verdict="fix", steer=true, message="逐条列出证据、复现方式与修改要求")\``,
+    `- 全部核查无异议、可放行：调用 \`tuning_dual_send(workflow_id="${wfId}", to="dev", verdict="pass", steer=true, message="通过结论与独立复核证据")\``,
+    `- 遇必须人工拍板/缺外部权限的硬阻塞：调用 \`tuning_dual_send(workflow_id="${wfId}", to="dev", verdict="blocked", steer=true, message="阻塞根因与待拍板项")\``,
+    '（调用上述工具后系统会立即实时插话送达开发方会话并登记对抗台账；无需等待开发方停机。）',
+    '',
+    '---',
+    `### 开发方本次送审内容（#${submissionSeq}）`,
+    '',
+    clipDualRelayText(submissionText),
+  ].join('\n');
+}
+
+export function buildDualDevPeerFeedbackMessage(workflow, dualLoop, auditBranch, auditMessage, verdict = 'fix') {
+  const wfId = String(workflow?.id || '').trim();
+  const auditOwner = auditBranch?.assignee_member_id ? ` · @${auditBranch.assignee_member_id}` : '';
+  const auditLabel = `${String(auditBranch?.harness || 'codex').toUpperCase()}${auditBranch?.llm_model ? ` (${auditBranch.llm_model})` : ''}${auditOwner}`;
+  if (verdict === 'pass') {
+    return [
+      `【双核对抗审计 · ✅ 审计已通过 · 来自审计方 ${auditLabel}】`,
+      `任务：AM·TASK-${workflow.task_number ?? '?'} · ${workflow.title}`,
+      '',
+      '审计方已确认本任务核心指标与边界验证全部通过！请收敛收尾，输出最终交付总结与关键证据索引，无需再继续探索迭代。',
+      '',
+      '---',
+      '### 审计方通过说明',
+      '',
+      clipDualRelayText(auditMessage),
+    ].join('\n');
+  }
+  if (verdict === 'blocked') {
+    return [
+      `【双核对抗审计 · 🚫 硬阻塞插话提醒 · 来自审计方 ${auditLabel}】`,
+      `任务：AM·TASK-${workflow.task_number ?? '?'} · ${workflow.title}`,
+      '',
+      '审计方标记了需要人工拍板或外部权限的硬阻塞（已通知负责人）。请暂停受阻子项，先整理当前有效成果或推进不受阻塞的收尾工作，等待人工指示。',
+      '',
+      '---',
+      '### 审计方阻塞说明',
+      '',
+      clipDualRelayText(auditMessage),
+    ].join('\n');
+  }
+  return [
+    `【双核实时插话反馈 · 🔧 审计整改意见 · 来自审计方 ${auditLabel}】`,
+    `任务：AM·TASK-${workflow.task_number ?? '?'} · ${workflow.title}`,
+    '',
+    dualLoop?.fix_prompt || DEFAULT_DUAL_FIX_PROMPT,
+    `完成整改与验证后，请继续调用 \`tuning_dual_send(workflow_id="${wfId}", to="audit", steer=true, message="...")\` 送审复核（无需停机空等）。`,
+    '',
+    '---',
+    '### 审计方实时反馈内容',
+    '',
+    clipDualRelayText(auditMessage),
+  ].join('\n');
+}
+
+const DUAL_MAX_RELAY_CHARS = 120_000;
+const DUAL_MAX_HISTORY_ITEMS = 200;
 
 export function dualTextHash(text) {
   const clean = String(text || '').trim();
@@ -908,18 +1019,74 @@ export function dualTextHash(text) {
   return createHash('sha256').update(clean).digest('hex');
 }
 
-export function hasDualMarkerSignal(text, marker) {
+function stripNonVerdictMarkdown(text) {
+  let s = String(text || '').replace(/\r\n/g, '\n');
+  // Strip fenced code blocks (```...``` and ~~~...~~~)
+  s = s.replace(/^[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?^[ \t]*\1[ \t]*$/gm, '');
+  // Strip blockquote lines (> ...)
+  s = s.replace(/^[ \t]*>.*$/gm, '');
+  // Strip inline code spans (`...`)
+  s = s.replace(/`[^`\n]+`/g, '');
+  return s;
+}
+
+function extractStandaloneMarkerLines(text, marker) {
   const cleanMarker = String(marker || '').trim();
-  if (!cleanMarker || !text) return false;
+  if (!cleanMarker || !text) return [];
+  const stripped = stripNonVerdictMarkdown(text);
   const escaped = cleanMarker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const lineRe = new RegExp(`^\\s*(?:[-*>#]+\\s*)*(?:[*_\`]{1,3})?${escaped}(?:[*_\`]{1,3})?\\s*$`, 'im');
-  return lineRe.test(String(text));
+  const lineRe = new RegExp(`^\\s*(?:[-*#]+\\s*)?(?:[*_]{1,3})?${escaped}(?:[*_]{1,3})?\\s*$`, 'i');
+  const lines = stripped.split('\n').map(l => l.trim()).filter(Boolean);
+  const hits = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (lineRe.test(lines[i])) hits.push({ index: i, total: lines.length, line: lines[i] });
+  }
+  return { hits, lines };
+}
+
+export function hasDualMarkerSignal(text, marker) {
+  const res = extractStandaloneMarkerLines(text, marker);
+  if (!res || !res.hits || !res.hits.length) return false;
+  const { hits, lines } = res;
+  // Must appear at the final concluding standalone line (never overridden by subsequent contradictory failure lines!)
+  const lastHit = hits[hits.length - 1];
+  if (lastHit.index !== lines.length - 1) {
+    // Allow at most 1 non-contradictory short closing line if no failure/rejection text follows
+    const trailing = lines.slice(lastHit.index + 1).join(' ');
+    const contradictoryTrailing = /(?:不通过|未通过|仍然失败|仍失败|回归失败|测试失败|必须修复|仍需整改|尚未通过|实际不通过|打回|失败|fail|failed|rejected|needs_fix|not\s+pass)/i;
+    if (contradictoryTrailing.test(trailing) || lines.length - 1 - lastHit.index > 1) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function detectDualAuditVerdict(text, passMarker = '[AUDIT_PASS]', blockedMarker = '[AUDIT_BLOCKED]') {
-  if (hasDualMarkerSignal(text, blockedMarker)) return 'blocked';
-  if (hasDualMarkerSignal(text, passMarker)) return 'passed';
+  const passSignal = hasDualMarkerSignal(text, passMarker);
+  const blockedSignal = hasDualMarkerSignal(text, blockedMarker);
+  // Conflicting verdict signals in the same reply MUST NOT auto-pass or auto-block!
+  if (passSignal && blockedSignal) return 'needs_fix';
+  // Also check if BOTH markers appear as standalone lines anywhere in non-quoted body (conflicting instructions/verdicts)
+  const passAny = extractStandaloneMarkerLines(text, passMarker);
+  const blockedAny = extractStandaloneMarkerLines(text, blockedMarker);
+  if (passSignal && blockedAny?.hits?.length > 0) return 'needs_fix';
+  if (blockedSignal && passAny?.hits?.length > 0) return 'needs_fix';
+  if (blockedSignal) return 'blocked';
+  if (passSignal) return 'passed';
   return 'needs_fix';
+}
+
+function isLazyNonInvestigationBlock(text) {
+  const clean = stripNonVerdictMarkdown(text);
+  const lazyRe = /(?:尚未排查|还没排查|没排查|未排查|暂未排查|未做排查|等开发安排|尚未开始排查|还没开始核查|还没看|暂未核查|no\s+investigation|haven't\s+investigated)/i;
+  const genuineExternalRe = /(?:业务口径|口径.*选择|负责人选择|负责人拍板|人工拍板|人工确认|需要.*选择|外部权限|账号权限|密钥|授权缺失|配额|预算|额度|审批|物理卡|无可用机器|需求变更|计费|permission|credential|business\s+decision|policy\s+decision|approval)/i;
+  return lazyRe.test(clean) && !genuineExternalRe.test(clean);
+}
+
+function isSyntheticDualBindText(text) {
+  const s = String(text || '').trim();
+  if (!s) return true;
+  return /^\[?(?:DSH|AGY|Codex)\]?\s*(?:交接包已就绪|会话已就绪|已绑定会话)|^已(?:通过\s+(?:AGY|Codex|DSH)\s+会话|绑定\s+(?:AGY|Codex|DSH)\s+会话|中止\s+(?:AGY|Codex|DSH))|未执行模型轮次|等待首次打开|已安全入队最新指令|交接包已就绪，待首次打开/i.test(s);
 }
 
 function clipDualRelayText(text, maxChars = DUAL_MAX_RELAY_CHARS) {
@@ -933,6 +1100,9 @@ function makeDualSnippet(text) {
 }
 
 export function buildDualDevKickoffPrompt(workflow, dualLoop) {
+  if (isDualPeerMode(dualLoop)) {
+    return buildDualDevGoalObjective(workflow, dualLoop);
+  }
   const goalPrompt = String(workflow.objective_json?.goal_prompt || '').trim();
   const cands = Array.isArray(workflow.candidate_resources_json) ? workflow.candidate_resources_json : [];
   const auditWho = dualLoop?.audit_mode === 'colleague' && dualLoop?.audit_member_id
@@ -999,6 +1169,11 @@ export async function relayDualAuditTurnTx(cx, workflowId, actorId, {
   sourceText,
   forceSend = false,
   triggerSource = 'auto',
+  dispatchId = null,
+  nativeTurnId = null,
+  deliveryId = null,
+  isHumanNudge = false,
+  auditorMemberId = null,
 } = {}) {
   const wf = await one(
     `SELECT w.*, t.number AS task_number FROM tuning_workflows w JOIN tasks t ON t.id = w.task_id WHERE w.id=$1 FOR UPDATE OF w`,
@@ -1007,6 +1182,9 @@ export async function relayDualAuditTurnTx(cx, workflowId, actorId, {
   );
   if (!wf || wf.objective_json?.workflow_mode !== 'dual_audit') {
     return { skipped: 'not_dual_audit' };
+  }
+  if (['completed', 'cancelled'].includes(wf.status) || wf.stage === 'completed') {
+    return { skipped: 'workflow_terminal' };
   }
   const obj = wf.objective_json && typeof wf.objective_json === 'object' ? { ...wf.objective_json } : {};
   const loop = obj.dual_loop && typeof obj.dual_loop === 'object' ? { ...obj.dual_loop } : null;
@@ -1024,36 +1202,91 @@ export async function relayDualAuditTurnTx(cx, workflowId, actorId, {
 
   const cleanText = String(sourceText || '').trim();
   const hash = dualTextHash(cleanText);
-  if (!cleanText || !hash) return { skipped: 'empty_output' };
+  if (!cleanText || !hash || isSyntheticDualBindText(cleanText)) return { skipped: 'empty_or_synthetic_output' };
+
+  // T06: Human supplementary nudges are discussion-only and NEVER produce formal audit verdicts!
+  if (isHumanNudge) {
+    await emitTuningEvent(cx, wf, actorId || wf.created_by, direction === 'audit_to_dev' ? 'audit' : 'dev', 'dual_audit_nudge_replied',
+      `双核补充指令回复已留档（不替代本轮正式交付/正式审计结论）`,
+      { round: loop.round, dispatch_id: dispatchId || null, snippet: makeDualSnippet(cleanText) });
+    return { skipped: 'human_nudge_discussion_only' };
+  }
 
   const nowIso = new Date().toISOString();
   const prevHistory = Array.isArray(loop.history) ? [...loop.history] : [];
+  const prevTotalHist = Math.max(prevHistory.length, Number(loop.history_total_count || 0));
+  const processedKeys = Array.isArray(loop.processed_turn_keys) ? [...loop.processed_turn_keys] : [];
   const effectiveActor = actorId || wf.created_by;
+  const turnKey = dispatchId
+    ? `${direction}:${dispatchId}${nativeTurnId ? `:${nativeTurnId}` : ''}`
+    : (nativeTurnId ? `${direction}:turn:${nativeTurnId}` : null);
+
+  // S05: Deduplicate strictly by (direction, dispatch_id, native_turn_id) — NEVER reject a genuinely new round solely because text hash matches!
+  if (!forceSend && turnKey && processedKeys.includes(turnKey)) {
+    return { skipped: 'duplicate_turn_replay' };
+  }
+
+  const appendProcessedKey = (arr) => (turnKey ? [...arr.filter(k => k !== turnKey), turnKey].slice(-120) : arr);
 
   if (direction === 'dev_to_audit') {
-    if (!forceSend && hash === String(loop.last_dev_hash || '')) {
-      return { skipped: 'duplicate_dev_hash' };
+    // Only use hash dedupe when auto_tick has NO dispatchId/turnId (polling the same already-relayed idle reply)
+    if (!forceSend && !turnKey && triggerSource === 'auto_tick' && hash === String(loop.last_dev_hash || '')) {
+      return { skipped: 'already_relayed_idle_reply' };
     }
     if (!forceSend && loop.state !== 'waiting_dev' && loop.state !== 'waiting_accept') {
       return { skipped: `unexpected_state:${loop.state}` };
     }
-    // If colleague auditor hasn't accepted invitation yet, park cleanly in waiting_accept and auto-relay upon acceptance!
-    if (auditBr.delegation_status === 'pending_acceptance') {
+    const curDeliveryId = deliveryId || `del_${randomUUID().slice(0, 12)}`;
+    const isSameTextRepeat = Boolean(loop.last_dev_hash && hash === String(loop.last_dev_hash));
+    const nextRepeatCnt = isSameTextRepeat ? (Number(loop.same_dev_repeat_count || 0) + 1) : 0;
+    const deliveryObj = {
+      delivery_id: curDeliveryId,
+      round: Number(loop.round || 1),
+      digest: hash,
+      dev_dispatch_id: dispatchId || null,
+      native_turn_id: nativeTurnId || null,
+      created_at: nowIso,
+      snippet: makeDualSnippet(cleanText),
+      full_text: clipDualRelayText(cleanText, DUAL_MAX_RELAY_CHARS),
+      full_length: cleanText.length,
+    };
+
+    // T05: In colleague audit mode, NEVER fall back to owner's default channel unless a colleague has ACCEPTED and holds an active grant!
+    const colleagueRequired = loop.audit_mode === 'colleague';
+    const hasAcceptedColleague = Boolean(
+      auditBr.delegation_status === 'accepted'
+      && auditBr.assignee_member_id
+      && auditBr.codexweb_grant_id,
+    );
+    let activeAuditGrant = null;
+    if (auditBr.codexweb_grant_id) {
+      activeAuditGrant = await one(`SELECT * FROM tuning_codexweb_grants WHERE id=$1 AND status='active'`, [auditBr.codexweb_grant_id], cx);
+    }
+    const colleagueNotReady = colleagueRequired && (!hasAcceptedColleague || !activeAuditGrant);
+    if (auditBr.delegation_status === 'pending_acceptance' || colleagueNotReady) {
+      const inviteeId = String(auditBr.delegation_json?.to_member_id || loop.audit_member_id || '').trim();
+      const declinedBy = auditBr.delegation_json?.last_declined?.by || loop.audit_declined?.by || null;
+      const waitSummary = auditBr.delegation_status === 'pending_acceptance'
+        ? `第 ${loop.round}/${loop.max_rounds} 轮开发已完成（交付 #${curDeliveryId}），等待受邀同事 @${inviteeId || '同事'} 接收审计邀请后自动转交`
+        : `第 ${loop.round}/${loop.max_rounds} 轮开发已完成（交付 #${curDeliveryId}），原审计同事${declinedBy ? ` (@${declinedBy}) ` : ''}已拒绝/未授权，请重新邀请同事或显式切换为同账号双核互审`;
       const nextLoop = {
         ...loop,
         enabled: true,
         state: 'waiting_accept',
         last_dev_hash: hash,
-        pending_dev_output: clipDualRelayText(cleanText),
+        last_dev_dispatch_id: dispatchId || loop.last_dev_dispatch_id || null,
+        same_dev_repeat_count: nextRepeatCnt,
+        processed_turn_keys: appendProcessedKey(processedKeys),
+        current_delivery: deliveryObj,
+        pending_dev_output: clipDualRelayText(cleanText, DUAL_MAX_RELAY_CHARS),
         last_error: null,
-        last_summary: `第 ${loop.round}/${loop.max_rounds} 轮开发已完成，等待受邀同事 @${auditBr.delegation_json?.to_member_id || loop.audit_member_id || '同事'} 接收审计邀请后自动转交`,
+        last_summary: waitSummary,
       };
       obj.dual_loop = nextLoop;
       await cx.query(`UPDATE tuning_workflows SET objective_json=$2, updated_at=now() WHERE id=$1`, [wf.id, JSON.stringify(obj)]);
       await cx.query(`UPDATE tuning_branches SET status='idle', updated_at=now() WHERE id=$1`, [devBr.id]);
-      const inviteeId = String(auditBr.delegation_json?.to_member_id || loop.audit_member_id || '').trim();
-      if (inviteeId) {
-        await notify(cx, wf.task_id, inviteeId, 'tuning_delegation_invite', `tuning:dual_ready:${wf.id}:r${loop.round}`, {
+      if (auditBr.delegation_status === 'pending_acceptance' && inviteeId) {
+        await notify(cx, wf.task_id, inviteeId, 'tuning_delegation_invite', `tuning:dual_ready:${wf.id}:r${loop.round}:${curDeliveryId}`, {
           workflow_id: wf.id,
           task_number: wf.task_number,
           branch_key: 'audit',
@@ -1061,99 +1294,224 @@ export async function relayDualAuditTurnTx(cx, workflowId, actorId, {
           message: `双核对抗审计任务 TASK-${wf.task_number}（${wf.title}）第 ${loop.round} 轮开发已完成交付，等待您接收审计邀请并开启独立对抗审查`,
           url: `/tuning/${wf.id}`,
         });
+      } else if (colleagueNotReady) {
+        await notify(cx, wf.task_id, wf.created_by, 'tuning_delegation_declined', `tuning:dual_reinvite:${wf.id}:r${loop.round}:${curDeliveryId}`, {
+          workflow_id: wf.id,
+          task_number: wf.task_number,
+          branch_key: 'audit',
+          by_member_id: declinedBy || 'system',
+          message: waitSummary,
+          url: `/tuning/${wf.id}`,
+        });
       }
-      await emitTuningEvent(cx, wf, effectiveActor, 'dev', 'dual_audit_waiting_accept', nextLoop.last_summary, { round: loop.round, invitee: inviteeId || null });
-      return { ok: true, state: 'waiting_accept', loop: nextLoop };
+      await emitTuningEvent(cx, wf, effectiveActor, 'dev', 'dual_audit_waiting_accept', waitSummary, {
+        round: loop.round,
+        delivery_id: curDeliveryId,
+        invitee: inviteeId || null,
+        colleague_declined: !inviteeId && colleagueNotReady,
+      });
+      return { ok: true, state: 'waiting_accept', delivery_id: curDeliveryId, loop: nextLoop };
     }
 
-    const msg = buildDualAuditHandoffMessage(wf, loop, devBr, cleanText);
+    const repeatPrefix = isSameTextRepeat
+      ? `⚠️ 注意：开发方第 ${loop.round} 轮输出与上一轮文本完全相同（第 ${nextRepeatCnt} 次重复，未体现新改动），请严格指出未修复项或要求更换假设。\n\n`
+      : '';
+    const msg = buildDualAuditHandoffMessage(wf, loop, devBr, `${repeatPrefix}${cleanText}`);
+    const entryId = `dh_${randomUUID().slice(0, 12)}`;
+    const activeAuditorId = auditBr.assignee_member_id || wf.created_by;
     const disp = await enqueueDispatch(cx, wf, wf.task_number, auditBr, 'dsh_turn', {
       dual_audit_relay: true,
+      is_formal_audit: true,
       dual_round: loop.round,
       dual_direction: 'dev_to_audit',
+      dual_delivery_id: curDeliveryId,
+      dual_delivery_digest: hash,
+      auditor_member_id: activeAuditorId,
+      auditor_branch_epoch: Number(auditBr.epoch || 1),
       dsh_prompt: msg,
       prompt: msg,
       run_label: `双核对抗审计 · 第 ${loop.round}/${loop.max_rounds} 轮`,
-      dedupe_suffix: `dual-d2a-r${loop.round}-${hash.slice(0, 10)}${forceSend ? `-${Date.now().toString(36)}` : ''}`,
+      dedupe_suffix: `dual-d2a-r${loop.round}-${curDeliveryId}-${Number(auditBr.epoch || 1)}${forceSend ? `-${Date.now().toString(36)}` : ''}`,
     });
-    let grantForPush = null;
-    if (auditBr.codexweb_grant_id) {
-      grantForPush = await one(`SELECT * FROM tuning_codexweb_grants WHERE id=$1 AND status='active'`, [auditBr.codexweb_grant_id], cx);
-    }
-    const nextHistory = [
-      ...prevHistory,
-      {
-        round: loop.round,
-        from: 'dev',
-        to: 'audit',
-        at: nowIso,
-        trigger: triggerSource,
-        snippet: makeDualSnippet(cleanText),
-        full_text: clipDualRelayText(cleanText, 24000),
-      },
-    ].slice(-40);
+    const histEntry = {
+      entry_id: entryId,
+      round: loop.round,
+      delivery_id: curDeliveryId,
+      dispatch_id: disp?.id || null,
+      source_dispatch_id: dispatchId || null,
+      from: 'dev',
+      to: 'audit',
+      auditor_member_id: activeAuditorId,
+      at: nowIso,
+      trigger: triggerSource,
+      same_text_repeat: isSameTextRepeat,
+      snippet: makeDualSnippet(cleanText),
+      full_text: clipDualRelayText(cleanText, DUAL_MAX_RELAY_CHARS),
+      full_length: cleanText.length,
+      truncated: cleanText.length > DUAL_MAX_RELAY_CHARS,
+    };
+    const nextHistory = [...prevHistory, histEntry].slice(-DUAL_MAX_HISTORY_ITEMS);
     const nextLoop = {
       ...loop,
       enabled: true,
       state: 'waiting_audit',
       last_dev_hash: hash,
+      last_dev_dispatch_id: dispatchId || loop.last_dev_dispatch_id || null,
+      same_dev_repeat_count: nextRepeatCnt,
+      processed_turn_keys: appendProcessedKey(processedKeys),
+      current_delivery: deliveryObj,
+      active_audit_dispatch_id: disp?.id || null,
       last_relay_at: nowIso,
       last_error: null,
-      last_summary: `第 ${loop.round}/${loop.max_rounds} 轮 · 已自动将开发交付转交审计方，等待独立对抗审计结论`,
+      last_summary: `第 ${loop.round}/${loop.max_rounds} 轮 · 已将开发交付 (#${curDeliveryId}) 转交${loop.audit_mode === 'colleague' ? `同事 @${activeAuditorId}` : '审计方'}，等待独立对抗审计结论`,
       history: nextHistory,
+      history_total_count: prevTotalHist + 1,
     };
     delete nextLoop.pending_dev_output;
     obj.dual_loop = nextLoop;
     await cx.query(`UPDATE tuning_workflows SET status='running', objective_json=$2, updated_at=now() WHERE id=$1`, [wf.id, JSON.stringify(obj)]);
     await cx.query(`UPDATE tuning_branches SET status='idle', updated_at=now() WHERE id=$1`, [devBr.id]);
-    await cx.query(`UPDATE tuning_branches SET status='running', last_summary=$2, updated_at=now() WHERE id=$1`, [auditBr.id, `第 ${loop.round} 轮对抗审计已下发，等待审计方回复`]);
-    await emitTuningEvent(cx, wf, effectiveActor, 'audit', 'dual_audit_relayed', nextLoop.last_summary, { round: loop.round, direction: 'dev_to_audit', dispatch_id: disp?.id || null });
+    await cx.query(`UPDATE tuning_branches SET status='running', last_summary=$2, updated_at=now() WHERE id=$1`, [auditBr.id, `第 ${loop.round} 轮对抗审计已下发（交付 #${curDeliveryId}），等待审计方回复`]);
+    await emitTuningEvent(cx, wf, effectiveActor, 'audit', 'dual_audit_relayed', nextLoop.last_summary, {
+      entry_id: entryId,
+      round: loop.round,
+      direction: 'dev_to_audit',
+      delivery_id: curDeliveryId,
+      delivery_digest: hash,
+      auditor_member_id: activeAuditorId,
+      dispatch_id: disp?.id || null,
+      source_dispatch_id: dispatchId || null,
+      full_text: cleanText,
+      full_length: cleanText.length,
+    });
     return {
       ok: true,
       state: 'waiting_audit',
+      delivery_id: curDeliveryId,
       loop: nextLoop,
       dispatch: disp,
-      ...(disp && grantForPush ? { pushItem: { grant: grantForPush, dispatch: disp } } : {}),
+      ...(disp && activeAuditGrant ? { pushItem: { grant: activeAuditGrant, dispatch: disp } } : {}),
     };
   }
 
   if (direction === 'audit_to_dev') {
-    if (!forceSend && hash === String(loop.last_audit_hash || '')) {
-      return { skipped: 'duplicate_audit_hash' };
+    if (!forceSend && !turnKey && triggerSource === 'auto_tick' && hash === String(loop.last_audit_hash || '')) {
+      return { skipped: 'already_relayed_idle_reply' };
     }
     if (!forceSend && loop.state !== 'waiting_audit') {
       return { skipped: `unexpected_state:${loop.state}` };
     }
-    const verdict = detectDualAuditVerdict(cleanText, loop.pass_marker || '[AUDIT_PASS]', loop.blocked_marker || '[AUDIT_BLOCKED]');
+    // T05: Verify colleague auditor identity & active authorization BEFORE accepting any verdict!
+    if (loop.audit_mode === 'colleague') {
+      const hasAcceptedColleague = Boolean(
+        auditBr.delegation_status === 'accepted'
+        && auditBr.assignee_member_id
+        && auditBr.codexweb_grant_id,
+      );
+      const activeGrant = auditBr.codexweb_grant_id
+        ? await one(`SELECT id FROM tuning_codexweb_grants WHERE id=$1 AND status='active'`, [auditBr.codexweb_grant_id], cx)
+        : null;
+      const memberMismatch = Boolean(auditorMemberId && String(auditorMemberId) !== String(auditBr.assignee_member_id || ''));
+      if (!hasAcceptedColleague || !activeGrant || memberMismatch) {
+        return { skipped: 'auditor_not_authorized' };
+      }
+    }
+    // T06: Require an actual immutable dev delivery for THIS round AND matching delivery_id (zero delivery NEVER passes!)
+    const curDel = loop.current_delivery && typeof loop.current_delivery === 'object' ? loop.current_delivery : null;
+    if (!forceSend) {
+      if (!curDel || !curDel.delivery_id || !curDel.digest || Number(curDel.round) !== Number(loop.round)) {
+        return { skipped: 'no_dev_delivery_for_round' };
+      }
+      if (deliveryId && String(deliveryId) !== String(curDel.delivery_id)) {
+        return { skipped: 'stale_delivery_verdict' };
+      }
+      if (dispatchId && loop.active_audit_dispatch_id && String(dispatchId) !== String(loop.active_audit_dispatch_id)) {
+        // Verify this dispatch actually references curDel.delivery_id
+        const dRow = await one(`SELECT payload_json FROM tuning_dispatches WHERE id=$1`, [dispatchId], cx);
+        const dDelId = dRow?.payload_json?.extra?.dual_delivery_id || '';
+        const dIsFormal = dRow?.payload_json?.extra?.is_formal_audit === true;
+        if (!dIsFormal || (dDelId && String(dDelId) !== String(curDel.delivery_id))) {
+          return { skipped: 'non_formal_or_stale_audit_dispatch' };
+        }
+      }
+    }
+
+    let verdict = detectDualAuditVerdict(cleanText, loop.pass_marker || '[AUDIT_PASS]', loop.blocked_marker || '[AUDIT_BLOCKED]');
+    const isSameAuditRepeat = Boolean(loop.last_audit_hash && hash === String(loop.last_audit_hash));
+    const nextAuditRepeatCnt = isSameAuditRepeat ? (Number(loop.same_audit_repeat_count || 0) + 1) : 0;
+    const activeAuditorId = auditBr.assignee_member_id || wf.created_by;
+    const entryId = `dh_${randomUUID().slice(0, 12)}`;
+
+    // T06: Double-check no unfinished dev turn is still in-flight before accepting 'passed'!
+    if (verdict === 'passed' && !forceSend) {
+      const openDevDisp = await one(
+        `SELECT id FROM tuning_dispatches WHERE workflow_id=$1 AND branch_key='dev' AND status IN ('pending','claimed') LIMIT 1`,
+        [wf.id],
+        cx,
+      );
+      if (openDevDisp || devBr.status === 'running') {
+        return { skipped: 'dev_turn_still_in_flight' };
+      }
+    }
+
+    // S07: Reject lazy non-investigation [AUDIT_BLOCKED] ("尚未排查，等开发安排") and bounce actionable request back instead of halting!
+    let bouncedLazyBlock = false;
+    if (verdict === 'blocked' && !forceSend && isLazyNonInvestigationBlock(cleanText)) {
+      bouncedLazyBlock = true;
+      verdict = 'needs_fix';
+      await emitTuningEvent(cx, wf, effectiveActor, 'audit', 'dual_audit_block_bounced',
+        `审计方未排查即标记硬阻塞，已驳回停机请求并转回继续整改/核查（仅真实权限/资源/业务口径边界允许触发人工阻塞）`,
+        { round: loop.round, delivery_id: curDel?.delivery_id || null, snippet: makeDualSnippet(cleanText) });
+    }
 
     if (verdict === 'passed' && !forceSend) {
-      const nextHistory = [
-        ...prevHistory,
-        {
-          round: loop.round,
-          from: 'audit',
-          to: 'done',
-          verdict: 'passed',
-          at: nowIso,
-          trigger: triggerSource,
-          snippet: makeDualSnippet(cleanText),
-          full_text: clipDualRelayText(cleanText, 24000),
-        },
-      ].slice(-40);
+      const histEntry = {
+        entry_id: entryId,
+        round: loop.round,
+        delivery_id: curDel?.delivery_id || null,
+        dispatch_id: dispatchId || null,
+        from: 'audit',
+        to: 'done',
+        verdict: 'passed',
+        auditor_member_id: activeAuditorId,
+        at: nowIso,
+        trigger: triggerSource,
+        snippet: makeDualSnippet(cleanText),
+        full_text: clipDualRelayText(cleanText, DUAL_MAX_RELAY_CHARS),
+        full_length: cleanText.length,
+        truncated: cleanText.length > DUAL_MAX_RELAY_CHARS,
+      };
+      const nextHistory = [...prevHistory, histEntry].slice(-DUAL_MAX_HISTORY_ITEMS);
       const nextLoop = {
         ...loop,
         enabled: false,
         state: 'passed',
         last_audit_hash: hash,
+        last_audit_output: clipDualRelayText(cleanText, DUAL_MAX_RELAY_CHARS),
+        same_audit_repeat_count: nextAuditRepeatCnt,
+        processed_turn_keys: appendProcessedKey(processedKeys),
+        passed_delivery_id: curDel?.delivery_id || null,
+        passed_by_member_id: activeAuditorId,
+        active_audit_dispatch_id: null,
         last_relay_at: nowIso,
         last_error: null,
-        last_summary: `第 ${loop.round}/${loop.max_rounds} 轮 · 审计通过（${loop.pass_marker || '[AUDIT_PASS]'}），双核自动闭环完成`,
+        last_summary: `第 ${loop.round}/${loop.max_rounds} 轮 · ${loop.audit_mode === 'colleague' ? `同事 @${activeAuditorId} ` : ''}审计通过（${loop.pass_marker || '[AUDIT_PASS]'} · 交付 #${curDel?.delivery_id || '-'}），双核自动闭环完成`,
         history: nextHistory,
+        history_total_count: prevTotalHist + 1,
       };
       obj.dual_loop = nextLoop;
       await cx.query(`UPDATE tuning_workflows SET status='waiting_review', stage='independent_review', objective_json=$2, updated_at=now() WHERE id=$1`, [wf.id, JSON.stringify(obj)]);
       await cx.query(`UPDATE tuning_branches SET status='completed', updated_at=now() WHERE id IN ($1, $2)`, [devBr.id, auditBr.id]);
-      await emitTuningEvent(cx, wf, effectiveActor, 'audit', 'dual_audit_passed', nextLoop.last_summary, { round: loop.round, verdict: 'passed' });
+      await emitTuningEvent(cx, wf, effectiveActor, 'audit', 'dual_audit_passed', nextLoop.last_summary, {
+        entry_id: entryId,
+        round: loop.round,
+        verdict: 'passed',
+        delivery_id: curDel?.delivery_id || null,
+        auditor_member_id: activeAuditorId,
+        dispatch_id: dispatchId || null,
+        full_text: cleanText,
+        full_length: cleanText.length,
+      });
       await notify(cx, wf.task_id, wf.created_by, 'tuning_delivery_ready', `tuning:dual_pass:${wf.id}:r${loop.round}`, {
         workflow_id: wf.id,
         task_number: wf.task_number,
@@ -1164,33 +1522,51 @@ export async function relayDualAuditTurnTx(cx, workflowId, actorId, {
     }
 
     if (verdict === 'blocked' && !forceSend) {
-      const nextHistory = [
-        ...prevHistory,
-        {
-          round: loop.round,
-          from: 'audit',
-          to: 'blocked',
-          verdict: 'blocked',
-          at: nowIso,
-          trigger: triggerSource,
-          snippet: makeDualSnippet(cleanText),
-          full_text: clipDualRelayText(cleanText, 24000),
-        },
-      ].slice(-40);
+      const histEntry = {
+        entry_id: entryId,
+        round: loop.round,
+        delivery_id: curDel?.delivery_id || null,
+        dispatch_id: dispatchId || null,
+        from: 'audit',
+        to: 'blocked',
+        verdict: 'blocked',
+        auditor_member_id: activeAuditorId,
+        at: nowIso,
+        trigger: triggerSource,
+        snippet: makeDualSnippet(cleanText),
+        full_text: clipDualRelayText(cleanText, DUAL_MAX_RELAY_CHARS),
+        full_length: cleanText.length,
+        truncated: cleanText.length > DUAL_MAX_RELAY_CHARS,
+      };
+      const nextHistory = [...prevHistory, histEntry].slice(-DUAL_MAX_HISTORY_ITEMS);
       const nextLoop = {
         ...loop,
         enabled: false,
         state: 'blocked',
         last_audit_hash: hash,
+        last_audit_output: clipDualRelayText(cleanText, DUAL_MAX_RELAY_CHARS),
+        same_audit_repeat_count: nextAuditRepeatCnt,
+        processed_turn_keys: appendProcessedKey(processedKeys),
+        active_audit_dispatch_id: null,
         last_relay_at: nowIso,
         last_error: null,
         last_summary: `第 ${loop.round}/${loop.max_rounds} 轮 · 审计标记硬阻塞（${loop.blocked_marker || '[AUDIT_BLOCKED]'}），请人工拍板`,
         history: nextHistory,
+        history_total_count: prevTotalHist + 1,
       };
       obj.dual_loop = nextLoop;
       await cx.query(`UPDATE tuning_workflows SET objective_json=$2, updated_at=now() WHERE id=$1`, [wf.id, JSON.stringify(obj)]);
       await cx.query(`UPDATE tuning_branches SET status='idle', updated_at=now() WHERE id IN ($1, $2)`, [devBr.id, auditBr.id]);
-      await emitTuningEvent(cx, wf, effectiveActor, 'audit', 'dual_audit_blocked', nextLoop.last_summary, { round: loop.round, verdict: 'blocked' });
+      await emitTuningEvent(cx, wf, effectiveActor, 'audit', 'dual_audit_blocked', nextLoop.last_summary, {
+        entry_id: entryId,
+        round: loop.round,
+        verdict: 'blocked',
+        delivery_id: curDel?.delivery_id || null,
+        auditor_member_id: activeAuditorId,
+        dispatch_id: dispatchId || null,
+        full_text: cleanText,
+        full_length: cleanText.length,
+      });
       await notify(cx, wf.task_id, wf.created_by, 'tuning_human_escalation', `tuning:dual_blk:${wf.id}:r${loop.round}`, {
         workflow_id: wf.id,
         task_number: wf.task_number,
@@ -1201,40 +1577,63 @@ export async function relayDualAuditTurnTx(cx, workflowId, actorId, {
       return { ok: true, state: 'blocked', verdict: 'blocked', loop: nextLoop };
     }
 
+    // S05: ALWAYS check max_rounds (never skipped due to same-text reply!)
     if (loop.round >= loop.max_rounds && !forceSend) {
-      const nextHistory = [
-        ...prevHistory,
-        {
-          round: loop.round,
-          from: 'audit',
-          to: 'max_rounds',
-          verdict: 'needs_fix',
-          at: nowIso,
-          trigger: triggerSource,
-          snippet: makeDualSnippet(cleanText),
-          full_text: clipDualRelayText(cleanText, 24000),
-        },
-      ].slice(-40);
+      const histEntry = {
+        entry_id: entryId,
+        round: loop.round,
+        delivery_id: curDel?.delivery_id || null,
+        dispatch_id: dispatchId || null,
+        from: 'audit',
+        to: 'max_rounds',
+        verdict: 'needs_fix',
+        auditor_member_id: activeAuditorId,
+        at: nowIso,
+        trigger: triggerSource,
+        same_text_repeat: isSameAuditRepeat,
+        snippet: makeDualSnippet(cleanText),
+        full_text: clipDualRelayText(cleanText, DUAL_MAX_RELAY_CHARS),
+        full_length: cleanText.length,
+        truncated: cleanText.length > DUAL_MAX_RELAY_CHARS,
+      };
+      const nextHistory = [...prevHistory, histEntry].slice(-DUAL_MAX_HISTORY_ITEMS);
       const nextLoop = {
         ...loop,
         enabled: false,
         state: 'max_rounds',
         last_audit_hash: hash,
+        last_audit_output: clipDualRelayText(cleanText, DUAL_MAX_RELAY_CHARS),
+        same_audit_repeat_count: nextAuditRepeatCnt,
+        processed_turn_keys: appendProcessedKey(processedKeys),
+        active_audit_dispatch_id: null,
         last_relay_at: nowIso,
         last_error: null,
         last_summary: `已达最大交替轮次（${loop.round}/${loop.max_rounds}），可一键增加轮次后继续`,
         history: nextHistory,
+        history_total_count: prevTotalHist + 1,
       };
       obj.dual_loop = nextLoop;
       await cx.query(`UPDATE tuning_workflows SET objective_json=$2, updated_at=now() WHERE id=$1`, [wf.id, JSON.stringify(obj)]);
       await cx.query(`UPDATE tuning_branches SET status='idle', updated_at=now() WHERE id IN ($1, $2)`, [devBr.id, auditBr.id]);
-      await emitTuningEvent(cx, wf, effectiveActor, 'audit', 'dual_audit_max_rounds', nextLoop.last_summary, { round: loop.round, max_rounds: loop.max_rounds });
+      await emitTuningEvent(cx, wf, effectiveActor, 'audit', 'dual_audit_max_rounds', nextLoop.last_summary, {
+        entry_id: entryId,
+        round: loop.round,
+        max_rounds: loop.max_rounds,
+        delivery_id: curDel?.delivery_id || null,
+        full_text: cleanText,
+        full_length: cleanText.length,
+      });
       return { ok: true, state: 'max_rounds', verdict: 'needs_fix', loop: nextLoop };
     }
 
     const nextRound = Number(loop.round || 1) + 1;
     const nextMax = Math.max(Number(loop.max_rounds || 5), nextRound);
-    const msg = buildDualFixHandoffMessage(wf, { ...loop, max_rounds: nextMax }, nextRound, auditBr, cleanText);
+    const bounceNote = bouncedLazyBlock
+      ? '【系统纠偏】上一轮审计未给出根因排查即标记阻塞，已驳回停机；请开发方先提供一手复现日志、最小修复与回归验证证据再送审。\n\n'
+      : isSameAuditRepeat
+        ? `【注意】审计方第 ${loop.round} 轮反馈与上一轮一致（同一缺陷尚未闭环），请更换修复方案并附可复验证据。\n\n`
+        : '';
+    const msg = buildDualFixHandoffMessage(wf, { ...loop, max_rounds: nextMax }, nextRound, auditBr, `${bounceNote}${cleanText}`);
     const disp = await enqueueDispatch(cx, wf, wf.task_number, devBr, 'dsh_turn', {
       dual_audit_relay: true,
       dual_round: nextRound,
@@ -1242,21 +1641,27 @@ export async function relayDualAuditTurnTx(cx, workflowId, actorId, {
       dsh_prompt: msg,
       prompt: msg,
       run_label: `双核对抗整改 · 第 ${nextRound}/${nextMax} 轮`,
-      dedupe_suffix: `dual-a2d-r${nextRound}-${hash.slice(0, 10)}${forceSend ? `-${Date.now().toString(36)}` : ''}`,
+      dedupe_suffix: `dual-a2d-r${nextRound}-${entryId.slice(3, 11)}${forceSend ? `-${Date.now().toString(36)}` : ''}`,
     });
-    const nextHistory = [
-      ...prevHistory,
-      {
-        round: loop.round,
-        from: 'audit',
-        to: 'dev',
-        verdict: 'needs_fix',
-        at: nowIso,
-        trigger: triggerSource,
-        snippet: makeDualSnippet(cleanText),
-        full_text: clipDualRelayText(cleanText, 24000),
-      },
-    ].slice(-40);
+    const histEntry = {
+      entry_id: entryId,
+      round: loop.round,
+      delivery_id: curDel?.delivery_id || null,
+      dispatch_id: dispatchId || null,
+      from: 'audit',
+      to: 'dev',
+      verdict: 'needs_fix',
+      auditor_member_id: activeAuditorId,
+      bounced_lazy_block: bouncedLazyBlock,
+      same_text_repeat: isSameAuditRepeat,
+      at: nowIso,
+      trigger: triggerSource,
+      snippet: makeDualSnippet(cleanText),
+      full_text: clipDualRelayText(cleanText, DUAL_MAX_RELAY_CHARS),
+      full_length: cleanText.length,
+      truncated: cleanText.length > DUAL_MAX_RELAY_CHARS,
+    };
+    const nextHistory = [...prevHistory, histEntry].slice(-DUAL_MAX_HISTORY_ITEMS);
     const nextLoop = {
       ...loop,
       enabled: true,
@@ -1264,20 +1669,407 @@ export async function relayDualAuditTurnTx(cx, workflowId, actorId, {
       max_rounds: nextMax,
       state: 'waiting_dev',
       last_audit_hash: hash,
+      last_audit_output: clipDualRelayText(cleanText, DUAL_MAX_RELAY_CHARS),
+      same_audit_repeat_count: nextAuditRepeatCnt,
+      processed_turn_keys: appendProcessedKey(processedKeys),
+      current_delivery: null,
+      active_audit_dispatch_id: null,
+      active_dev_dispatch_id: disp?.id || null,
       last_relay_at: nowIso,
       last_error: null,
       last_summary: `第 ${nextRound}/${nextMax} 轮 · 已将审计问题发回开发方整改`,
       history: nextHistory,
+      history_total_count: prevTotalHist + 1,
     };
     obj.dual_loop = nextLoop;
     await cx.query(`UPDATE tuning_workflows SET status='running', objective_json=$2, updated_at=now() WHERE id=$1`, [wf.id, JSON.stringify(obj)]);
     await cx.query(`UPDATE tuning_branches SET status='idle', updated_at=now() WHERE id=$1`, [auditBr.id]);
     await cx.query(`UPDATE tuning_branches SET status='running', last_summary=$2, updated_at=now() WHERE id=$1`, [devBr.id, `第 ${nextRound} 轮按审计意见整改中`]);
-    await emitTuningEvent(cx, wf, effectiveActor, 'dev', 'dual_audit_relayed', nextLoop.last_summary, { round: nextRound, direction: 'audit_to_dev', dispatch_id: disp?.id || null });
+    await emitTuningEvent(cx, wf, effectiveActor, 'dev', 'dual_audit_relayed', nextLoop.last_summary, {
+      entry_id: entryId,
+      round: nextRound,
+      direction: 'audit_to_dev',
+      delivery_id: curDel?.delivery_id || null,
+      dispatch_id: disp?.id || null,
+      bounced_lazy_block: bouncedLazyBlock,
+      full_text: cleanText,
+      full_length: cleanText.length,
+    });
     return { ok: true, state: 'waiting_dev', verdict: 'needs_fix', loop: nextLoop, dispatch: disp };
   }
 
   return { skipped: 'invalid_direction' };
+}
+
+export async function sendDualPeerMessageTx(cx, workflowId, actor, rawInput = {}) {
+  const wf = await one(
+    `SELECT w.*, t.number AS task_number FROM tuning_workflows w JOIN tasks t ON t.id = w.task_id WHERE w.id=$1 FOR UPDATE OF w`,
+    [workflowId],
+    cx,
+  );
+  ensure(wf, 'NOT_FOUND', '未找到双核对抗审计工作流', 404);
+  ensure(wf.objective_json?.workflow_mode === 'dual_audit', 'NOT_DUAL_AUDIT', '仅双核对抗审计模式支持双边插消息互发', 400);
+  ensure(!['completed', 'cancelled'].includes(wf.status), 'WORKFLOW_COMPLETED', '该双核对抗审计工作流已结项，无法再互发消息', 409);
+
+  const obj = wf.objective_json && typeof wf.objective_json === 'object' ? { ...wf.objective_json } : {};
+  const loop = obj.dual_loop && typeof obj.dual_loop === 'object' ? { ...obj.dual_loop } : null;
+  ensure(loop, 'LOOP_NOT_CONFIGURED', '未找到双核协同配置', 400);
+
+  const branches = await many(
+    `SELECT * FROM tuning_branches WHERE workflow_id=$1 ORDER BY id FOR UPDATE`,
+    [workflowId],
+    cx,
+  );
+  const devBr = branches.find(b => b.branch_key === 'dev');
+  const auditBr = branches.find(b => b.branch_key === 'audit');
+  ensure(devBr && auditBr, 'MISSING_BRANCHES', '双核分支配置不完整', 500);
+
+  const to = String(rawInput.to || '').trim().toLowerCase();
+  ensure(to === 'audit' || to === 'dev', 'INVALID_TARGET', '目标角色 to 必须为 "audit" 或 "dev"', 400);
+
+  const actorId = String(actor?.id || wf.created_by);
+  const isAdminOrOwner = actor?.role === 'admin' || actor?.role === 'owner' || actorId === String(wf.created_by);
+  const isDevParty = isAdminOrOwner || actorId === String(devBr.assignee_member_id || '');
+  const isAuditParty = isAdminOrOwner
+    || (auditBr.delegation_status === 'accepted' && actorId === String(auditBr.assignee_member_id || ''));
+
+  if (to === 'audit') {
+    ensure(isDevParty, 'FORBIDDEN', '仅开发方负责人或管理员可向审计方提交送审消息', 403);
+  } else {
+    ensure(isAuditParty, 'FORBIDDEN', '仅已接入的审计方成员或管理员可向开发方发送审计反馈', 403);
+  }
+
+  const cleanText = String(rawInput.message || '').trim();
+  ensure(cleanText.length >= 2, 'EMPTY_MESSAGE', '发送给对方的消息内容不能为空', 400);
+  const steer = rawInput.steer !== false;
+  const triggerSource = String(rawInput.trigger_source || 'mcp_peer_send').trim() || 'mcp_peer_send';
+  const nowIso = new Date().toISOString();
+  const prevHistory = Array.isArray(loop.history) ? [...loop.history] : [];
+  const prevTotalHist = Math.max(prevHistory.length, Number(loop.history_total_count || 0));
+  const exchangeCount = Number(loop.exchange_count || prevTotalHist || 0) + 1;
+  const entryId = `dp_${randomUUID().slice(0, 12)}`;
+  const hash = dualTextHash(cleanText);
+  const activeAuditorId = auditBr.assignee_member_id || wf.created_by;
+
+  if (to === 'audit') {
+    const submissionSeq = Number(loop.submission_count || 0) + 1;
+    const curDeliveryId = `del_${randomUUID().slice(0, 12)}`;
+    const deliveryObj = {
+      delivery_id: curDeliveryId,
+      round: submissionSeq,
+      digest: hash,
+      created_at: nowIso,
+      snippet: makeDualSnippet(rawInput.summary || cleanText),
+      full_text: clipDualRelayText(cleanText, DUAL_MAX_RELAY_CHARS),
+      full_length: cleanText.length,
+    };
+
+    const colleagueRequired = loop.audit_mode === 'colleague';
+    const hasAcceptedColleague = Boolean(
+      auditBr.delegation_status === 'accepted'
+      && auditBr.assignee_member_id
+      && auditBr.codexweb_grant_id,
+    );
+    const activeAuditGrant = auditBr.codexweb_grant_id
+      ? await one(`SELECT * FROM tuning_codexweb_grants WHERE id=$1 AND status='active'`, [auditBr.codexweb_grant_id], cx)
+      : null;
+    const colleagueNotReady = colleagueRequired && (!hasAcceptedColleague || !activeAuditGrant);
+
+    const histEntry = {
+      entry_id: entryId,
+      round: submissionSeq,
+      delivery_id: curDeliveryId,
+      from: 'dev',
+      to: 'audit',
+      verdict: 'submit',
+      steer,
+      by_member_id: actorId,
+      auditor_member_id: activeAuditorId,
+      at: nowIso,
+      trigger: triggerSource,
+      snippet: makeDualSnippet(rawInput.summary || cleanText),
+      full_text: clipDualRelayText(cleanText, DUAL_MAX_RELAY_CHARS),
+      full_length: cleanText.length,
+      truncated: cleanText.length > DUAL_MAX_RELAY_CHARS,
+      queued_for_acceptance: Boolean(auditBr.delegation_status === 'pending_acceptance' || colleagueNotReady),
+    };
+    const nextHistory = [...prevHistory, histEntry].slice(-DUAL_MAX_HISTORY_ITEMS);
+
+    if (auditBr.delegation_status === 'pending_acceptance' || colleagueNotReady) {
+      const inviteeId = String(auditBr.delegation_json?.to_member_id || loop.audit_member_id || '').trim();
+      const prevPending = Array.isArray(loop.pending_deliveries) ? loop.pending_deliveries : [];
+      const nextPending = [...prevPending, { delivery_id: curDeliveryId, seq: submissionSeq, text: clipDualRelayText(cleanText, DUAL_MAX_RELAY_CHARS), at: nowIso }].slice(-10);
+      const waitSummary = auditBr.delegation_status === 'pending_acceptance'
+        ? `开发方已提交里程碑 #${submissionSeq} 送审（开发继续推进不阻塞），待受邀同事 @${inviteeId || '同事'} 接收审计邀请后自动送达`
+        : `开发方已提交里程碑 #${submissionSeq} 送审（开发继续推进），请重新邀请审计同事或切换为同账号双核互审`;
+      const nextLoop = {
+        ...loop,
+        mode: 'peer_goal_steer',
+        enabled: true,
+        state: 'waiting_accept',
+        round: submissionSeq,
+        submission_count: submissionSeq,
+        exchange_count: exchangeCount,
+        last_dev_hash: hash,
+        current_delivery: deliveryObj,
+        pending_dev_output: clipDualRelayText(cleanText, DUAL_MAX_RELAY_CHARS),
+        pending_deliveries: nextPending,
+        last_relay_at: nowIso,
+        last_error: null,
+        last_summary: waitSummary,
+        history: nextHistory,
+        history_total_count: prevTotalHist + 1,
+      };
+      obj.dual_loop = nextLoop;
+      const wf2 = await one(`UPDATE tuning_workflows SET objective_json=$2, updated_at=now() WHERE id=$1 RETURNING *`, [wf.id, JSON.stringify(obj)], cx);
+      if (auditBr.delegation_status === 'pending_acceptance' && inviteeId) {
+        await notify(cx, wf.task_id, inviteeId, 'tuning_delegation_invite', `tuning:dual_peer_ready:${wf.id}:s${submissionSeq}:${curDeliveryId}`, {
+          workflow_id: wf.id,
+          task_number: wf.task_number,
+          branch_key: 'audit',
+          from_member_id: wf.created_by,
+          message: `双核协同任务 TASK-${wf.task_number}（${wf.title}）开发方已提交里程碑 #${submissionSeq} 送审，接收后将自动送达您的审计会话（开发方持续推进中）`,
+          url: `/tuning/${wf.id}`,
+        });
+      }
+      await emitTuningEvent(cx, wf, actorId, 'dev', 'dual_audit_waiting_accept', waitSummary, {
+        entry_id: entryId,
+        round: submissionSeq,
+        direction: 'dev_to_audit',
+        delivery_id: curDeliveryId,
+        from: 'dev',
+        to: 'audit',
+        verdict: 'submit',
+        full_text: cleanText,
+        full_length: cleanText.length,
+        queued_for_acceptance: true,
+      });
+      return {
+        ok: true,
+        queued_for_acceptance: true,
+        direction: 'dev_to_audit',
+        submission_seq: submissionSeq,
+        delivery_id: curDeliveryId,
+        workflow: wf2,
+        dual_loop: nextLoop,
+        note: '里程碑已登记送审，同事接收审计邀请后将自动送达；请继续推进后续开发，无需停机等待。',
+      };
+    }
+
+    const peerMsg = buildDualAuditPeerMessage(wf, loop, devBr, cleanText, submissionSeq);
+    const disp = await enqueueDispatch(cx, wf, wf.task_number, auditBr, 'dsh_turn', {
+      dual_audit_relay: true,
+      dual_peer_mode: true,
+      is_formal_audit: true,
+      steer_now: steer,
+      dual_round: submissionSeq,
+      dual_direction: 'dev_to_audit',
+      dual_delivery_id: curDeliveryId,
+      dual_delivery_digest: hash,
+      auditor_member_id: activeAuditorId,
+      auditor_branch_epoch: Number(auditBr.epoch || 1),
+      dsh_prompt: peerMsg,
+      prompt: peerMsg,
+      run_label: `双核实时送审 · 里程碑 #${submissionSeq}`,
+      dedupe_suffix: `dual-peer-d2a-s${submissionSeq}-${entryId.slice(3, 11)}`,
+    });
+    histEntry.dispatch_id = disp?.id || null;
+    const nextLoop = {
+      ...loop,
+      mode: 'peer_goal_steer',
+      enabled: true,
+      state: 'collaborating',
+      round: submissionSeq,
+      submission_count: submissionSeq,
+      exchange_count: exchangeCount,
+      last_dev_hash: hash,
+      current_delivery: deliveryObj,
+      pending_deliveries: [],
+      active_audit_dispatch_id: disp?.id || null,
+      last_relay_at: nowIso,
+      last_error: null,
+      last_summary: `里程碑 #${submissionSeq} 已实时送审给${loop.audit_mode === 'colleague' ? `同事 @${activeAuditorId}` : '审计核'}（开发继续推进，不阻塞）`,
+      history: nextHistory,
+      history_total_count: prevTotalHist + 1,
+    };
+    delete nextLoop.pending_dev_output;
+    obj.dual_loop = nextLoop;
+    const wf2 = await one(`UPDATE tuning_workflows SET status='running', objective_json=$2, updated_at=now() WHERE id=$1 RETURNING *`, [wf.id, JSON.stringify(obj)], cx);
+    await cx.query(`UPDATE tuning_branches SET status='running', last_summary=$2, updated_at=now() WHERE id=$1`, [auditBr.id, `已收到里程碑 #${submissionSeq} 实时送审，独立核查中`]);
+    await emitTuningEvent(cx, wf, actorId, 'audit', 'dual_audit_relayed', nextLoop.last_summary, {
+      entry_id: entryId,
+      round: submissionSeq,
+      direction: 'dev_to_audit',
+      from: 'dev',
+      to: 'audit',
+      verdict: 'submit',
+      steer,
+      delivery_id: curDeliveryId,
+      auditor_member_id: activeAuditorId,
+      dispatch_id: disp?.id || null,
+      full_text: cleanText,
+      full_length: cleanText.length,
+    });
+    return {
+      ok: true,
+      direction: 'dev_to_audit',
+      submission_seq: submissionSeq,
+      delivery_id: curDeliveryId,
+      workflow: wf2,
+      dual_loop: nextLoop,
+      dispatch: disp,
+      note: '已实时送达审计方，你可以继续推进后续开发与验证，无需停机等待。',
+      ...(disp && activeAuditGrant ? { __postA2APushes: [{ grant: activeAuditGrant, dispatch: disp }] } : {}),
+    };
+  }
+
+  // to === 'dev' (Auditor -> Developer live steer feedback / pass / blocked)
+  let verdict = rawInput.verdict ? String(rawInput.verdict).trim().toLowerCase() : '';
+  if (!['fix', 'pass', 'blocked'].includes(verdict)) {
+    const detected = detectDualAuditVerdict(cleanText, loop.pass_marker || '[AUDIT_PASS]', loop.blocked_marker || '[AUDIT_BLOCKED]');
+    verdict = detected === 'passed' ? 'pass' : detected === 'blocked' ? 'blocked' : 'fix';
+  }
+  const normalizedVerdict = verdict === 'pass' ? 'passed' : verdict === 'blocked' ? 'blocked' : 'needs_fix';
+  const feedbackRound = Math.max(1, Number(loop.submission_count || loop.round || 1));
+  const curDelId = loop.current_delivery?.delivery_id || null;
+  const feedbackMsg = buildDualDevPeerFeedbackMessage(wf, loop, auditBr, cleanText, verdict);
+
+  const disp = await enqueueDispatch(cx, wf, wf.task_number, devBr, 'dsh_turn', {
+    dual_audit_relay: true,
+    dual_peer_mode: true,
+    steer_now: steer,
+    ...(verdict === 'pass' ? { goal_action: 'clear', allow_in_waiting_review: true } : {}),
+    dual_round: feedbackRound,
+    dual_direction: 'audit_to_dev',
+    dual_verdict: verdict,
+    dsh_prompt: feedbackMsg,
+    prompt: feedbackMsg,
+    run_label: verdict === 'pass'
+      ? `双核审计通过 · 通知开发收敛 (#${feedbackRound})`
+      : verdict === 'blocked'
+        ? `双核审计硬阻塞提醒 (#${feedbackRound})`
+        : `双核实时插话反馈 · 审计整改意见 (#${feedbackRound})`,
+    dedupe_suffix: `dual-peer-a2d-${verdict}-${entryId.slice(3, 11)}`,
+  });
+
+  const histEntry = {
+    entry_id: entryId,
+    round: feedbackRound,
+    delivery_id: curDelId,
+    dispatch_id: disp?.id || null,
+    from: 'audit',
+    to: verdict === 'pass' ? 'done' : verdict === 'blocked' ? 'blocked' : 'dev',
+    verdict: normalizedVerdict,
+    steer,
+    by_member_id: actorId,
+    auditor_member_id: activeAuditorId,
+    at: nowIso,
+    trigger: triggerSource,
+    snippet: makeDualSnippet(rawInput.summary || cleanText),
+    full_text: clipDualRelayText(cleanText, DUAL_MAX_RELAY_CHARS),
+    full_length: cleanText.length,
+    truncated: cleanText.length > DUAL_MAX_RELAY_CHARS,
+  };
+  const nextHistory = [...prevHistory, histEntry].slice(-DUAL_MAX_HISTORY_ITEMS);
+
+  const nextState = verdict === 'pass' ? 'passed' : verdict === 'blocked' ? 'blocked' : 'collaborating';
+  const nextSummary = verdict === 'pass'
+    ? `✅ ${loop.audit_mode === 'colleague' ? `同事 @${activeAuditorId} ` : '审计方'}确认验收通过（共 ${exchangeCount} 次双边互发），已通知开发方收敛并等待一键结项`
+    : verdict === 'blocked'
+      ? `🚫 ${loop.audit_mode === 'colleague' ? `同事 @${activeAuditorId} ` : '审计方'}标记硬阻塞，已插话通知开发方并升级负责人拍板`
+      : `🔧 ${loop.audit_mode === 'colleague' ? `同事 @${activeAuditorId} ` : '审计方'}已实时插话反馈整改意见给开发方（第 ${exchangeCount} 次双边互发）`;
+
+  const nextLoop = {
+    ...loop,
+    mode: 'peer_goal_steer',
+    enabled: verdict !== 'pass' && verdict !== 'blocked',
+    state: nextState,
+    verdict: normalizedVerdict,
+    round: feedbackRound,
+    exchange_count: exchangeCount,
+    last_audit_hash: hash,
+    last_audit_output: clipDualRelayText(cleanText, DUAL_MAX_RELAY_CHARS),
+    ...(verdict === 'pass' ? { passed_delivery_id: curDelId, passed_by_member_id: activeAuditorId } : {}),
+    active_dev_dispatch_id: disp?.id || null,
+    last_relay_at: nowIso,
+    last_error: null,
+    last_summary: nextSummary,
+    history: nextHistory,
+    history_total_count: prevTotalHist + 1,
+  };
+  obj.dual_loop = nextLoop;
+
+  const wf2 = verdict === 'pass'
+    ? await one(`UPDATE tuning_workflows SET status='waiting_review', stage='independent_review', objective_json=$2, updated_at=now() WHERE id=$1 RETURNING *`, [wf.id, JSON.stringify(obj)], cx)
+    : await one(`UPDATE tuning_workflows SET objective_json=$2, updated_at=now() WHERE id=$1 RETURNING *`, [wf.id, JSON.stringify(obj)], cx);
+
+  if (verdict !== 'pass') {
+    await cx.query(`UPDATE tuning_branches SET status='running', last_summary=$2, updated_at=now() WHERE id=$1`, [devBr.id, `已收到审计方实时插话反馈（${verdict === 'blocked' ? '硬阻塞提醒' : '整改意见'}）`]);
+  }
+  const evKind = verdict === 'pass' ? 'dual_audit_passed' : verdict === 'blocked' ? 'dual_audit_blocked' : 'dual_audit_relayed';
+  await emitTuningEvent(cx, wf, actorId, 'dev', evKind, nextSummary, {
+    entry_id: entryId,
+    round: feedbackRound,
+    direction: 'audit_to_dev',
+    from: 'audit',
+    to: histEntry.to,
+    verdict: normalizedVerdict,
+    steer,
+    delivery_id: curDelId,
+    auditor_member_id: activeAuditorId,
+    dispatch_id: disp?.id || null,
+    full_text: cleanText,
+    full_length: cleanText.length,
+  });
+
+  if (verdict === 'pass') {
+    await notify(cx, wf.task_id, wf.created_by, 'tuning_delivery_ready', `tuning:dual_peer_pass:${wf.id}:${entryId}`, {
+      workflow_id: wf.id,
+      task_number: wf.task_number,
+      message: `✅ 双核对抗审计 TASK-${wf.task_number}（${wf.title}）已由审计方确认通过，可前往工作台查看记录并一键验收结项`,
+      url: `/tuning/${wf.id}`,
+    });
+  } else if (verdict === 'blocked') {
+    await notify(cx, wf.task_id, wf.created_by, 'tuning_human_escalation', `tuning:dual_peer_blk:${wf.id}:${entryId}`, {
+      workflow_id: wf.id,
+      task_number: wf.task_number,
+      summary: nextSummary,
+      message: `🚫 双核对抗审计 TASK-${wf.task_number} 被审计方标记硬阻塞，请前往工作台人工拍板`,
+      url: `/tuning/${wf.id}`,
+    });
+  }
+
+  let devGrant = null;
+  if (devBr.codexweb_grant_id) {
+    devGrant = await one(`SELECT * FROM tuning_codexweb_grants WHERE id=$1 AND status='active'`, [devBr.codexweb_grant_id], cx);
+  }
+  return {
+    ok: true,
+    direction: 'audit_to_dev',
+    verdict,
+    exchange_count: exchangeCount,
+    workflow: wf2,
+    dual_loop: nextLoop,
+    dispatch: disp,
+    note: verdict === 'pass'
+      ? '已登记审计通过并通知开发方收敛收尾。'
+      : verdict === 'blocked'
+        ? '已登记硬阻塞、插话提醒开发方并通知负责人拍板。'
+        : '已实时插话送达开发方会话，开发方将边推进边整改。',
+    ...(disp && devGrant ? { __postA2APushes: [{ grant: devGrant, dispatch: disp }] } : {}),
+  };
+}
+
+export async function sendDualPeerMessage(actor, workflowId, input = {}) {
+  await ensureTuningSchema();
+  const out = await transaction(async cx => sendDualPeerMessageTx(cx, workflowId, actor, input));
+  const pushes = Array.isArray(out?.__postA2APushes) ? out.__postA2APushes : [];
+  if (pushes.length) {
+    await drainA2ADispatchPushes(actor, pushes).catch(() => {});
+  }
+  const clean = { ...out };
+  delete clean.__postA2APushes;
+  return clean;
 }
 
 export async function runDualAuditTickForWorkflow(workflowId) {
@@ -1288,7 +2080,7 @@ export async function runDualAuditTickForWorkflow(workflowId) {
       return null;
     }
     const loop = wf.objective_json?.dual_loop;
-    if (!loop || !loop.enabled) return null;
+    if (!loop || !loop.enabled || isDualPeerMode(loop)) return null;
     if (loop.state !== 'waiting_dev' && loop.state !== 'waiting_audit') return null;
 
     const targetKey = loop.state === 'waiting_dev' ? 'dev' : 'audit';
@@ -1301,10 +2093,17 @@ export async function runDualAuditTickForWorkflow(workflowId) {
     );
     if (pendingDisp) return null;
     const replyText = String(br.runtime_context_json?.last_full_reply || '').trim();
-    if (!replyText) return null;
-    // Ignore synthetic session-bind / handoff placeholder stubs (never mistake an unexecuted session bind for a real model reply!)
-    if (/^\[?(?:DSH|AGY|Codex)\]?\s*(?:交接包已就绪|会话已就绪|已绑定会话)|未执行模型轮次|等待首次打开/i.test(replyText)) {
+    if (!replyText || isSyntheticDualBindText(replyText)) {
       return null;
+    }
+    const lastSyncDispId = br.runtime_context_json?.last_full_reply_dispatch_id || null;
+    const lastSyncTurnId = br.runtime_context_json?.last_full_reply_turn_id || null;
+    // Check if the latest completed dispatch on this branch was a human_nudge (T06: NEVER pass from nudge!)
+    if (lastSyncDispId) {
+      const dMeta = await one(`SELECT payload_json FROM tuning_dispatches WHERE id=$1`, [lastSyncDispId], cx);
+      if (dMeta?.payload_json?.extra?.is_human_nudge === true || String(dMeta?.payload_json?.extra?.dual_direction || '').startsWith('human_nudge_')) {
+        return null;
+      }
     }
     const direction = targetKey === 'dev' ? 'dev_to_audit' : 'audit_to_dev';
     return relayDualAuditTurnTx(cx, workflowId, wf.created_by, {
@@ -1312,6 +2111,10 @@ export async function runDualAuditTickForWorkflow(workflowId) {
       sourceText: replyText,
       forceSend: false,
       triggerSource: 'auto_tick',
+      dispatchId: lastSyncDispId,
+      nativeTurnId: lastSyncTurnId,
+      deliveryId: direction === 'audit_to_dev' ? (loop.current_delivery?.delivery_id || null) : null,
+      auditorMemberId: direction === 'audit_to_dev' ? (br.assignee_member_id || wf.created_by) : null,
     });
   });
   if (txRes?.pushItem) {
@@ -1319,6 +2122,148 @@ export async function runDualAuditTickForWorkflow(workflowId) {
     await drainA2ADispatchPushes(actor, [txRes.pushItem]).catch(() => {});
   }
   return txRes;
+}
+
+export const costGuardSchema = z.object({
+  auto_rotate_context: z.boolean().optional(),
+  context_rotate_threshold: z.number().int().min(0).max(1_000_000).optional(),
+  plateau_alert_enabled: z.boolean().optional(),
+  plateau_window_exps: z.number().int().min(3).max(50).optional(),
+  plateau_min_gain_pct: z.number().finite().min(0).max(100).optional(),
+  max_explore_experiments: z.number().int().min(0).max(500).optional(),
+}).strict();
+
+export const DEFAULT_COST_GUARD = Object.freeze({
+  auto_rotate_context: true,
+  context_rotate_threshold: 180_000,
+  plateau_alert_enabled: true,
+  plateau_window_exps: 6,
+  plateau_min_gain_pct: 2.0,
+  max_explore_experiments: 0,
+});
+
+export function resolveCostGuard(objective) {
+  const raw = (objective && typeof objective === 'object' && objective.cost_guard && typeof objective.cost_guard === 'object')
+    ? objective.cost_guard
+    : {};
+  const threshold = raw.context_rotate_threshold != null && Number.isFinite(Number(raw.context_rotate_threshold))
+    ? Math.max(0, Math.min(1_000_000, Math.round(Number(raw.context_rotate_threshold))))
+    : DEFAULT_COST_GUARD.context_rotate_threshold;
+  const windowExps = raw.plateau_window_exps != null && Number.isFinite(Number(raw.plateau_window_exps))
+    ? Math.max(3, Math.min(50, Math.round(Number(raw.plateau_window_exps))))
+    : DEFAULT_COST_GUARD.plateau_window_exps;
+  const minGain = raw.plateau_min_gain_pct != null && Number.isFinite(Number(raw.plateau_min_gain_pct))
+    ? Math.max(0, Math.min(100, Number(Number(raw.plateau_min_gain_pct).toFixed(2))))
+    : DEFAULT_COST_GUARD.plateau_min_gain_pct;
+  const maxExps = raw.max_explore_experiments != null && Number.isFinite(Number(raw.max_explore_experiments))
+    ? Math.max(0, Math.min(500, Math.round(Number(raw.max_explore_experiments))))
+    : DEFAULT_COST_GUARD.max_explore_experiments;
+  return {
+    auto_rotate_context: raw.auto_rotate_context !== false,
+    context_rotate_threshold: threshold,
+    plateau_alert_enabled: raw.plateau_alert_enabled !== false,
+    plateau_window_exps: windowExps,
+    plateau_min_gain_pct: minGain,
+    max_explore_experiments: maxExps,
+  };
+}
+
+export function evaluatePlateauGuard(expsChronological = [], objective = {}, costGuard = DEFAULT_COST_GUARD, prevAlert = null) {
+  if (!costGuard || costGuard.plateau_alert_enabled === false) return { triggered: false };
+  const valid = (Array.isArray(expsChronological) ? expsChronological : []).filter(e =>
+    e && e.accuracy_ok === true
+    && e.stale_for_objective !== true
+    && e.config_json?.is_reference_baseline !== true
+    && (e.throughput_tps != null || e.tpot_ms != null || e.ttft_ms != null),
+  );
+  const total = valid.length;
+  if (total === 0) return { triggered: false };
+  const W = Math.max(3, Number(costGuard.plateau_window_exps || 6));
+  const minGainPct = Number(costGuard.plateau_min_gain_pct ?? 2.0);
+  const maxExps = Math.max(0, Number(costGuard.max_explore_experiments || 0));
+
+  const metricKey = valid.some(e => Number(e.throughput_tps) > 0)
+    ? 'throughput_tps'
+    : valid.some(e => Number(e.tpot_ms) > 0)
+      ? 'tpot_ms'
+      : 'ttft_ms';
+  const higherBetter = metricKey === 'throughput_tps';
+  const pickBest = (arr) => {
+    let best = null;
+    for (const r of arr) {
+      const v = Number(r[metricKey]);
+      if (!Number.isFinite(v) || v <= 0) continue;
+      if (!best) { best = r; continue; }
+      const bv = Number(best[metricKey]);
+      if (higherBetter ? v > bv : v < bv) best = r;
+    }
+    return best;
+  };
+  const overallBest = pickBest(valid);
+  const dismissedAtCount = Number(prevAlert?.dismissed_at_count || 0);
+  const alertedAtCount = Number(prevAlert?.alerted_at_count || 0);
+  const lastMarker = Math.max(dismissedAtCount, alertedAtCount);
+
+  if (maxExps > 0 && total >= maxExps) {
+    if (prevAlert?.reason === 'max_experiments_reached' && lastMarker >= maxExps && (total - lastMarker) < W) {
+      return { triggered: false };
+    }
+    return {
+      triggered: true,
+      reason: 'max_experiments_reached',
+      metric_key: metricKey,
+      gain_pct: null,
+      total_experiments: total,
+      window_size: W,
+      max_explore_experiments: maxExps,
+      best_candidate: overallBest ? {
+        experiment_id: overallBest.id,
+        run_label: overallBest.run_label,
+        branch_key: overallBest.branch_key,
+        ttft_ms: overallBest.ttft_ms ?? null,
+        tpot_ms: overallBest.tpot_ms ?? null,
+        throughput_tps: overallBest.throughput_tps ?? null,
+        evidence_ref: overallBest.evidence_ref || '',
+      } : null,
+      summary: `已达到探索轮次提醒线（累计 ${total} 轮 ≥ 设定 ${maxExps} 轮），当前最优为「${overallBest?.run_label || '当前候选'}」`,
+    };
+  }
+
+  if (total < W + 2) return { triggered: false };
+  if (lastMarker > 0 && (total - lastMarker) < W) return { triggered: false };
+
+  const recent = valid.slice(-W);
+  const earlier = valid.slice(0, -W);
+  const bestRecent = pickBest(recent);
+  const bestEarlier = pickBest(earlier);
+  if (!bestRecent || !bestEarlier) return { triggered: false };
+  const vr = Number(bestRecent[metricKey]);
+  const ve = Number(bestEarlier[metricKey]);
+  if (!Number.isFinite(vr) || !Number.isFinite(ve) || ve <= 0) return { triggered: false };
+  const gainPct = higherBetter
+    ? Number((((vr - ve) / ve) * 100).toFixed(2))
+    : Number((((ve - vr) / ve) * 100).toFixed(2));
+  if (gainPct >= minGainPct) return { triggered: false };
+
+  return {
+    triggered: true,
+    reason: 'diminishing_returns',
+    metric_key: metricKey,
+    gain_pct: gainPct,
+    min_gain_pct: minGainPct,
+    total_experiments: total,
+    window_size: W,
+    best_candidate: overallBest ? {
+      experiment_id: overallBest.id,
+      run_label: overallBest.run_label,
+      branch_key: overallBest.branch_key,
+      ttft_ms: overallBest.ttft_ms ?? null,
+      tpot_ms: overallBest.tpot_ms ?? null,
+      throughput_tps: overallBest.throughput_tps ?? null,
+      evidence_ref: overallBest.evidence_ref || '',
+    } : null,
+    summary: `近 ${W} 轮实验相对此前最优的 ${metricKey} 净提升仅 ${gainPct}%（< ${minGainPct}% 平台期阈值），累计已跑 ${total} 轮，当前最优为「${overallBest?.run_label || '当前候选'}」`,
+  };
 }
 
 export const objectiveSchema = z.object({
@@ -1335,8 +2280,11 @@ export const objectiveSchema = z.object({
   orchestration_rules_updated_at: z.string().max(80).optional(),
   remote_storage_root: z.string().trim().max(300).optional(),
   auto_kickoff: z.boolean().optional(),
+  auto_patrol: z.boolean().optional(),
   delivery_kind: z.enum(['auto', 'inference_service', 'file_artifact']).optional(),
   require_image: z.boolean().optional(),
+  cost_guard: costGuardSchema.optional(),
+  forced_closeout_lock: z.record(z.string(), z.unknown()).optional(),
 }).strict();
 
 export const metricSchema = z.object({
@@ -1345,6 +2293,8 @@ export const metricSchema = z.object({
   throughput_tps: z.number().finite().positive().max(10_000_000).nullable().optional(),
   accuracy_ok: z.boolean().nullable().optional(),
   accuracy_note: z.string().trim().max(400).default(''),
+  goal_achieved: z.boolean().optional(),
+  diagnostic_only: z.boolean().optional(),
 }).strict();
 
 export const backupDelegateSpecSchema = z.object({
@@ -1480,7 +2430,9 @@ export const candidateResourceSchema = z.object({
 }).strict();
 
 export const dualAuditConfigSchema = z.object({
-  max_rounds: z.number().int().min(1).max(200).default(5),
+  mode: z.enum(['peer_goal_steer', 'legacy_loop']).optional().default('peer_goal_steer'),
+  dev_goal_mode: z.boolean().optional().default(true),
+  max_rounds: z.number().int().min(1).max(200).optional().default(5),
   audit_prompt: z.string().trim().max(16000).optional().default(''),
   fix_prompt: z.string().trim().max(16000).optional().default(''),
   pass_marker: z.string().trim().min(2).max(64).optional().default('[AUDIT_PASS]'),
@@ -1599,6 +2551,42 @@ export function isMetricWithinBounds(metric) {
     && check(metric.throughput_tps == null ? null : Number(metric.throughput_tps), 10_000_000);
 }
 
+function isDiagnosticOrNonGoalCandidate(metric, cfgOverride = null) {
+  if (!metric || typeof metric !== 'object') return { disqualified: false, reason: '' };
+  const cfg = (cfgOverride && typeof cfgOverride === 'object')
+    ? cfgOverride
+    : ((metric.config_json && typeof metric.config_json === 'object') ? metric.config_json : ((metric.config && typeof metric.config === 'object') ? metric.config : {}));
+  if (
+    metric.diagnostic_only === true
+    || cfg.diagnostic_only === true
+    || cfg.scored?.diagnostic_only === true
+    || cfg.preliminary === true
+    || cfg.allow_auto_closeout === false
+    || metric.goal_achieved === false
+    || cfg.goal_achieved === false
+    || cfg.objective_met === false
+    || cfg.overall_goal_met === false
+    || cfg.goal_met === false
+  ) {
+    return { disqualified: true, reason: '标记为诊断/中间实验 (diagnostic_only / 禁止自动收尾 / 未达标)，不可自动判定整体目标达标' };
+  }
+  const sw = cfg.scored?.strict_wins;
+  const st = cfg.scored?.strict_total;
+  if (sw != null && st != null && Number.isFinite(Number(sw)) && Number.isFinite(Number(st)) && Number(st) > 0 && Number(sw) < Number(st)) {
+    return { disqualified: true, reason: `中间实测仅胜出 ${sw}/${st} 项，整体目标尚未达成，禁止自动推进交付收尾` };
+  }
+  const metaText = [metric.run_label || '', metric.accuracy_note || '', metric.summary || ''].join('\n');
+  if (/(?:diagnostic_only|禁止自动收尾|不代表.{0,12}(?:四档|整体|统一|正式)?验收|暂不进入收尾|非最终验收)/i.test(metaText)) {
+    return { disqualified: true, reason: '实验标注 diagnostic_only / 禁止自动收尾，不可误判为整体目标达标' };
+  }
+  if (metric.goal_achieved !== true && cfg.goal_achieved !== true && cfg.objective_met !== true && cfg.overall_goal_met !== true) {
+    if (/(?:未通过|未达标|未达成|暂未达标|仍未达标|失分|尚有差距|仅完成部分|中间实验|诊断实验)/i.test(metaText)) {
+      return { disqualified: true, reason: '实验记录标注「未通过/未达标/中间诊断」，不可自动判定整体目标达标' };
+    }
+  }
+  return { disqualified: false, reason: '' };
+}
+
 export function evaluateGoalMet(objective, metric, expectedObjectiveVersion = null) {
   if (!objective || !metric || typeof metric !== 'object' || Object.keys(metric).length === 0) {
     return { met: false, reasons: ['缺少当前目标版本的有效实测指标，禁止自动达标'], satisfied_count: 0, total_constraints: 0 };
@@ -1612,6 +2600,10 @@ export function evaluateGoalMet(objective, metric, expectedObjectiveVersion = nu
   }
   if (metric.stale_for_objective === true) {
     reasons.push('已有成绩均属于旧目标版本且已失效，请在新目标下重新实测或登记人工豁免');
+  }
+  const diagCheck = isDiagnosticOrNonGoalCandidate(metric);
+  if (diagCheck.disqualified) {
+    reasons.push(diagCheck.reason);
   }
   if (expectedObjectiveVersion != null) {
     const mv = metric.objective_version ?? metric.evaluated_at_version ?? null;
@@ -1660,6 +2652,23 @@ export function evaluateGoalMet(objective, metric, expectedObjectiveVersion = nu
     reasons.push(checkedNumeric === 0 && hasGoalPrompt ? '自然语言目标交付验证未通过 (accuracy_ok != true)' : '精度门禁未实测通过 (accuracy_ok != true)');
   } else {
     satisfied++;
+  }
+  // NL-01: For pure natural-language objectives (no hard numeric thresholds), prevent intermediate sub-branch performance runs
+  // from automatically tripping goal_met/delivery_closeout unless explicitly declared goal_achieved=true!
+  if (checkedNumeric === 0 && hasGoalPrompt && reasons.length === 0) {
+    const cfg = (metric.config_json && typeof metric.config_json === 'object') ? metric.config_json : ((metric.config && typeof metric.config === 'object') ? metric.config : {});
+    const explicitAchieved = metric.goal_achieved === true
+      || cfg.goal_achieved === true
+      || cfg.objective_met === true
+      || cfg.overall_goal_met === true;
+    const isSubBranchPerfRun = Boolean(
+      metric.branch_key
+      && String(metric.branch_key) !== 'lead'
+      && (metric.ttft_ms != null || metric.tpot_ms != null || metric.throughput_tps != null),
+    );
+    if (isSubBranchPerfRun && !explicitAchieved) {
+      reasons.push('纯自然语言目标需由主控或执行分支明确声明整体目标已达成 (goal_achieved=true)，单条子任务中间性能实验不自动触发交付收尾');
+    }
   }
   return { met: reasons.length === 0, reasons, satisfied_count: satisfied, total_constraints: checkedNumeric + 1 };
 }
@@ -2000,43 +3009,117 @@ function sanitizeStabilityRuns(rawRuns, objective, candidateMetrics) {
   };
 }
 
-// AR13 & AR10: Distinguish inference-service delivery (needs Docker image_ref) from generic/file-artifact delivery
+// AR13 & AR10 & BR14: Distinguish inference-service delivery (needs Docker image_ref) from generic/file-artifact delivery.
+// Explicit delivery_kind ('file_artifact' / 'inference_service') ALWAYS takes strict precedence; text inference ONLY runs in 'auto' mode and respects negations & column-name references!
 export function resolveDeliveryKind(workflow, objective) {
   const obj = (objective && typeof objective === 'object') ? objective : (workflow?.objective_json || {});
   if (obj.require_image === true) return 'inference_service';
   if (obj.delivery_kind === 'inference_service' || obj.delivery_kind === 'file_artifact') {
-    const goalTxt = `${obj.goal_prompt || ''}\n${obj.custom_notes || ''}`;
-    if (obj.delivery_kind === 'file_artifact' && /(?:docker\s*镜像|必须提供镜像|交付镜像|image_ref)/i.test(goalTxt)) {
-      return 'inference_service';
-    }
     return obj.delivery_kind;
   }
   const hasNumericKpi = obj.ttft_ms != null || obj.tpot_ms != null || obj.throughput_tps != null;
   const hasComputePool = Array.isArray(workflow?.candidate_resources_json) && workflow.candidate_resources_json.length > 0;
-  const combined = [
+  const rawCombined = [
     obj.goal_prompt || '',
     obj.custom_notes || '',
     workflow?.hardware_profile || '',
     workflow?.model_name || '',
     workflow?.framework_name || '',
   ].join('\n');
-  const explicitOffline = /(?:禁止联网|禁止登录|不得联网|不得登录|不登录机器|离线工作区|本地目录|只读当前目录)/i.test(combined);
-  if (explicitOffline && !hasNumericKpi && !hasComputePool && !/(?:docker\s*镜像|推理镜像|镜像包)/i.test(combined)) {
+  // Strip negated image statements ("不需要 Docker 镜像") and CSV/table column references ("image_ref 列") before inference!
+  const sanitizedCombined = rawCombined
+    .replace(/(?:不需要|无需|不要求|不交付|不要|不必|禁建|跳过)[^\n。！？!?;；]{0,18}(?:docker\s*)?镜像/gi, '')
+    .replace(/(?:字段|列|列名|表头|column|field|header)[^\n。！？!?;；]{0,20}image_ref/gi, '')
+    .replace(/image_ref[^\n。！？!?;；]{0,12}(?:一?列|字段|列名|表头)/gi, '');
+  const explicitOffline = /(?:禁止联网|禁止登录|不得联网|不得登录|不登录机器|离线工作区|本地目录|只读当前目录)/i.test(rawCombined);
+  if (explicitOffline && !hasNumericKpi && !hasComputePool && !/(?:docker\s*镜像|推理镜像|镜像包)/i.test(sanitizedCombined)) {
     return 'file_artifact';
   }
-  if (hasNumericKpi || hasComputePool || /(?:910[bc]|npu|gpu|vllm|sglang|deepinfer|triton|ascend|推理框架|推理服务|docker\s*镜像|镜像包|吞吐|ttft|tpot)/i.test(combined)) {
+  if (hasNumericKpi || hasComputePool || /(?:910[bc]|npu|gpu|vllm|sglang|deepinfer|triton|ascend|推理框架|推理服务|docker\s*镜像|镜像包|吞吐|ttft|tpot)/i.test(sanitizedCombined)) {
     return 'inference_service';
   }
   return 'file_artifact';
 }
 
-// AR08: Detect contradiction between self-reported accuracy_ok=true and raw failure log/config/summary
+function inspectEvidenceFileIntegrity(evidenceRef) {
+  const ref = String(evidenceRef || '').trim();
+  const makeRes = (checked, error, digest = null, parsed = null, exitCode = null) => ({
+    checked,
+    ok: !error,
+    error,
+    reason: error,
+    digest,
+    file_sha256: digest,
+    exit_code: exitCode,
+    parsed,
+  });
+  if (!ref || ref.includes('..') || ref.length >= 400) return makeRes(false, null);
+  // Skip remote URI schemes (dsh://, http://, https://, s3://) and remote host:/path prefixes (BAAI-184:/data/...)
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(ref) || /^[A-Za-z0-9._-]+:\//.test(ref)) {
+    return makeRes(false, null);
+  }
+  const looksLocalArtifactFile = ref.startsWith('/') || /\.(?:json|jsonl|log|txt|csv)$/i.test(ref);
+  if (!looksLocalArtifactFile) return makeRes(false, null);
+  try {
+    if (fs.existsSync(ref)) {
+      const st = fs.statSync(ref);
+      if (!st.isFile()) return makeRes(true, `证据路径 ${ref} 不是有效文件`);
+      if (st.size === 0) return makeRes(true, `证据文件 ${ref} 为空文件（0 字节）`);
+      if (st.size > 2 * 1024 * 1024) return makeRes(true, null, `size:${st.size}:m:${Math.floor(st.mtimeMs)}`);
+      const raw = fs.readFileSync(ref, 'utf8');
+      const digest = createHash('sha256').update(raw).digest('hex');
+      if (ref.endsWith('.json') || raw.trim().startsWith('{') || raw.trim().startsWith('[')) {
+        let parsed;
+        try {
+          parsed = JSON.parse(raw);
+        } catch {
+          return makeRes(true, `证据文件 ${ref} JSON 损坏或截断，无法解析，暂缓判定通过`, digest);
+        }
+        let detectedExit = null;
+        if (parsed && typeof parsed === 'object') {
+          for (const k of ['exit', 'exit_code', 'returncode', 'rc', 'status_code']) {
+            if (parsed[k] !== undefined && parsed[k] !== null && Number.isFinite(Number(parsed[k]))) {
+              detectedExit = Number(parsed[k]);
+              if (detectedExit !== 0) {
+                return makeRes(true, `证据文件 ${ref} 记录 ${k}=${parsed[k]}（非零退出码），与 accuracy_ok=true 矛盾`, digest, parsed, detectedExit);
+              }
+            }
+          }
+          if (parsed.signal !== undefined && parsed.signal !== null && String(parsed.signal).trim() !== '' && Number(parsed.signal) !== 0) {
+            return makeRes(true, `证据文件 ${ref} 记录异常终止信号 signal=${parsed.signal}，与 accuracy_ok=true 矛盾`, digest, parsed, detectedExit);
+          }
+          if (parsed.ok === false || parsed.passed === false || parsed.verified === false) {
+            return makeRes(true, `证据文件 ${ref} 记录 ok/passed/verified=false，与 accuracy_ok=true 矛盾`, digest, parsed, detectedExit);
+          }
+          if (typeof parsed.status === 'string' && /^(?:fail|failed|error|crashed|broken)$/i.test(parsed.status.trim())) {
+            return makeRes(true, `证据文件 ${ref} 记录 status=${parsed.status}，与 accuracy_ok=true 矛盾`, digest, parsed, detectedExit);
+          }
+        }
+        return makeRes(true, null, digest, parsed, detectedExit);
+      }
+      return makeRes(true, null, digest);
+    }
+    // File does NOT exist locally: if its parent directory IS a real local workspace directory (e.g. "job/absent.json" when "job/" exists), flag missing artifact!
+    const parentDir = path.dirname(ref);
+    if (parentDir && parentDir !== '.' && fs.existsSync(parentDir)) {
+      return makeRes(true, `证据文件 ${ref} 不存在（原件缺失），暂缓判定通过`);
+    }
+  } catch (e) {
+    return makeRes(true, `读取证据文件 ${ref} 失败: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  return makeRes(false, null);
+}
+
+// AR08 & BR02: Detect contradiction between self-reported accuracy_ok=true and raw failure log/config/summary/missing/malformed artifact
 export function detectEvidenceContradiction({ summary = '', accuracyNote = '', config = {}, evidenceRef = '' } = {}) {
   const cfg = (config && typeof config === 'object') ? config : {};
-  for (const k of ['exit_code', 'returncode', 'rc']) {
+  for (const k of ['exit', 'exit_code', 'returncode', 'rc', 'status_code']) {
     if (cfg[k] !== undefined && cfg[k] !== null && Number.isFinite(Number(cfg[k])) && Number(cfg[k]) !== 0) {
       return `config.${k}=${cfg[k]} 非 0（原始执行失败），与 accuracy_ok=true 矛盾`;
     }
+  }
+  if (cfg.signal !== undefined && cfg.signal !== null && String(cfg.signal).trim() !== '' && Number(cfg.signal) !== 0) {
+    return `config.signal=${cfg.signal}（异常终止信号），与 accuracy_ok=true 矛盾`;
   }
   if (cfg.passed === false || cfg.ok === false || cfg.verified === false) {
     return 'config 标注 passed/ok/verified=false，与 accuracy_ok=true 矛盾';
@@ -2044,46 +3127,26 @@ export function detectEvidenceContradiction({ summary = '', accuracyNote = '', c
   if (typeof cfg.status === 'string' && /^(?:fail|failed|error|crashed|broken)$/i.test(cfg.status.trim())) {
     return `config.status=${cfg.status}，与 accuracy_ok=true 矛盾`;
   }
+  // Clause-level contradiction check so "列名已修复，但回归测试失败" is ALWAYS caught!
   const text = `${String(summary || '')}\n${String(accuracyNote || '')}`;
-  const hasFixNegation = /(?:已修复|修复通过|回归通过|不再报错|已解决.*(?:报错|失败)|fixed|all\s+tests?\s+passed|regression\s+passed)/i.test(text);
-  const explicitFailureRe = /(?:报错退出|失败退出|字段未修复|尚未修复|未修复|测试失败|回归失败|校验失败|断言失败|未通过验证|exit\s*(?:code)?\s*[=:]?\s*[1-9]\d*|returncode\s*[=:]?\s*[1-9]\d*|Traceback\s*\(most recent call last\)|KeyError\s*:)/i;
-  if (explicitFailureRe.test(text) && !hasFixNegation) {
-    return '上报摘要/备注明确记录执行报错或尚未修复，与 accuracy_ok=true 矛盾';
+  const clauses = text.split(/[。！？!?\n；;，,]+/).map(s => s.trim()).filter(Boolean);
+  const clauseFixNegationRe = /(?:已修复.*(?:通过|不再报错)|修复通过|回归通过|不再报错|已解决.*(?:报错|失败)|fixed\s+and\s+passed|all\s+tests?\s+passed|regression\s+passed)/i;
+  const explicitFailureRe = /(?:报错退出|失败退出|字段未修复|尚未修复|未修复|测试失败|回归测试失败|回归失败|校验失败|断言失败|未通过验证|输出仍不正确|结果仍不正确|exit\s*(?:code)?\s*[=:]?\s*[1-9]\d*|returncode\s*[=:]?\s*[1-9]\d*|Traceback\s*\(most recent call last\)|KeyError\s*:)/i;
+  for (const cl of clauses) {
+    if (explicitFailureRe.test(cl) && !clauseFixNegationRe.test(cl)) {
+      return `上报摘要/备注明确记录「${cl.slice(0, 60)}」，与 accuracy_ok=true 矛盾`;
+    }
   }
-  const ref = String(evidenceRef || '').trim();
-  if (ref && !ref.includes('..') && (ref.startsWith('/') || ref.endsWith('.json')) && ref.length < 400) {
-    try {
-      if (fs.existsSync(ref)) {
-        const st = fs.statSync(ref);
-        if (st.isFile() && st.size > 0 && st.size <= 262144) {
-          const raw = fs.readFileSync(ref, 'utf8');
-          if (ref.endsWith('.json') || raw.trim().startsWith('{')) {
-            const parsed = JSON.parse(raw);
-            if (parsed && typeof parsed === 'object') {
-              for (const k of ['exit_code', 'returncode', 'rc']) {
-                if (parsed[k] !== undefined && parsed[k] !== null && Number.isFinite(Number(parsed[k])) && Number(parsed[k]) !== 0) {
-                  return `证据文件 ${ref} 记录 ${k}=${parsed[k]}（非零退出码），与 accuracy_ok=true 矛盾`;
-                }
-              }
-              if (parsed.ok === false || parsed.passed === false || parsed.verified === false) {
-                return `证据文件 ${ref} 记录 ok/passed/verified=false，与 accuracy_ok=true 矛盾`;
-              }
-              if (typeof parsed.status === 'string' && /^(?:fail|failed|error|crashed|broken)$/i.test(parsed.status.trim())) {
-                return `证据文件 ${ref} 记录 status=${parsed.status}，与 accuracy_ok=true 矛盾`;
-              }
-            }
-          }
-        }
-      }
-    } catch { /* ignore unreadable/non-json external path */ }
-  }
+  const fileCheck = inspectEvidenceFileIntegrity(evidenceRef);
+  if (fileCheck.error) return fileCheck.error;
   return null;
 }
 
-// AR06: Reject duplicate/boilerplate/passive self-healing claims when escalating engineering blockers to human
+// AR06 & BR12: Reject duplicate/boilerplate/passive/future-tense self-healing claims when escalating engineering blockers to human
 function validateEngineeringSelfHealingAttempts(attempts) {
   const list = Array.isArray(attempts) ? attempts : [];
   const passiveOnlyRe = /^(?:查看日志|看日志|检查日志|稍后处理|等待别人|等人工|再看看|重试|重试一次|重新运行|暂未处理|无法解决|处理失败|报错了|需要人工|check\s*logs?|wait|retry|later|todo|tbd|none|n\/a)[\s。，.!?！？]*$/i;
+  const futureOrUnexecutedRe = /(?:后续拟|拟查看|拟执行|拟尝试|计划查看|计划执行|计划尝试|准备查看|准备尝试|打算|将要|将会|尚未操作|目前尚未操作|还未操作|暂未操作|还没有操作|还没试|尚未尝试|未实际执行|待执行|待排查|稍后再|will\s+check|will\s+try|going\s+to|planned\s+to|not\s+yet\s+(?:tried|executed|run))/i;
   const concreteActionOrEvidenceRe = /(?:错误|报错|返回|退出|exit|rc=|code|http|50[0-9]|40[0-9]|diff|对照|修改|补丁|patch|参数|配置|镜像|容器|权限|脚本|日志|文件|路径|测试|命令|--[a-z0-9-]+|\.[a-z0-9]{2,5}|\/[a-z0-9._-]+|:[0-9]+)/i;
   const seenNorm = new Set();
   const valid = [];
@@ -2091,8 +3154,14 @@ function validateEngineeringSelfHealingAttempts(attempts) {
     const clean = String(raw || '').trim();
     if (clean.length < 12) continue;
     if (passiveOnlyRe.test(clean)) continue;
+    if (futureOrUnexecutedRe.test(clean)) continue;
     if (!concreteActionOrEvidenceRe.test(clean)) continue;
-    const norm = clean.toLowerCase().replace(/[\s，。、；：,.!！?？"'`()（）\[\]【】_-]+/g, '');
+    // Strip round/attempt ordinal numbering & parenthetical counters BEFORE deduping so "查看脚本日志（第一轮）" and "（第二轮）" collapse to 1!
+    const stripped = clean
+      .replace(/[（(][^()（）]{0,18}(?:第[一二三四五六七八九十\d]+[轮次遍回项步]|round\s*\d+|attempt\s*\d+|try\s*\d+|#\d+)[^()（）]{0,10}[)）]/gi, '')
+      .replace(/第\s*[一二三四五六七八九十\d]+\s*[轮次遍回项步]/g, '')
+      .replace(/\b(?:round|attempt|try|step|run)\s*#?\d+\b/gi, '');
+    const norm = stripped.toLowerCase().replace(/[\s，。、；：,.!！?？"'`()（）\[\]【】_-]+/g, '');
     if (norm.length < 8 || seenNorm.has(norm)) continue;
     seenNorm.add(norm);
     valid.push(clean);
@@ -2100,12 +3169,16 @@ function validateEngineeringSelfHealingAttempts(attempts) {
   return valid;
 }
 
-// AR03: Authoritative distinct verified progress count (eligible non-duplicate experiments + distinct non-duplicate engineering milestones)
+// AR03 & BR04: Authoritative distinct verified progress count (eligible non-duplicate experiments + distinct non-duplicate engineering milestones)
 export async function computeWorkflowProgressCountTx(cx, workflowId, objectiveVersion) {
   const expRow = await one(
     `SELECT COUNT(DISTINCT md5(
        COALESCE(branch_key, '') || '|' ||
        COALESCE(evidence_ref, '') || '|' ||
+       COALESCE(config_json->>'artifact_sha256', '') || '|' ||
+       COALESCE(config_json->>'patch_sha256', '') || '|' ||
+       COALESCE(config_json->>'_file_sha256', '') || '|' ||
+       COALESCE(config_json->>'exit', config_json->>'exit_code', config_json->>'returncode', '') || '|' ||
        COALESCE(ttft_ms::text, '') || '|' ||
        COALESCE(tpot_ms::text, '') || '|' ||
        COALESCE(throughput_tps::text, '') || '|' ||
@@ -2140,7 +3213,7 @@ export async function computeWorkflowProgressCountTx(cx, workflowId, objectiveVe
   };
 }
 
-// AR04: Unified branch termination/cancellation guard (protects sole executable primary trunk across terminate_branch & cancel_trial)
+// AR04 & BR03: Unified branch termination/cancellation guard (protects sole executable primary trunk across terminate_branch & cancel_trial)
 async function assertCanTerminateOrCancelBranchTx(cx, workflow, b, { outcome = 'unspecified', reason = '', actor = null, forceManual = false } = {}) {
   const allOtherWorkers = await many(
     `SELECT b2.*
@@ -2156,10 +3229,16 @@ async function assertCanTerminateOrCancelBranchTx(cx, workflow, b, { outcome = '
     cx,
   );
   const waitingOnB = new Set(openWaitsTargetingB.map(w => String(w.from_branch)));
+  const narrowReadOnlyRe = /(?:仅列出|只列出|列举.*文件名|只核对.*名称|只读|盘点目录|不执行主业务|不负责主业务|read[- ]?only)/i;
   const realExecutableSuccessors = allOtherWorkers.filter(w => {
     if (w.track === 'track_formal' && !w.design_ready) return false;
     if (w.runtime_context_json?.never_started === true) return false;
     if (w.status === 'waiting_answer' && waitingOnB.has(String(w.branch_key))) return false;
+    // BR03: When terminating a primary trunk (!b.parent_branch_key), a child shard spawned from b or a narrow read-only shard is NOT a full-goal successor unless explicitly promoted as takeover!
+    if (!b.parent_branch_key) {
+      if (w.parent_branch_key && w.runtime_context_json?.takeover_primary !== true) return false;
+      if (narrowReadOnlyRe.test(`${w.scope_contract || ''} ${w.title || ''}`)) return false;
+    }
     return true;
   });
   const isSoleExecutableTrunk = !b.parent_branch_key && realExecutableSuccessors.length === 0;
@@ -2175,21 +3254,50 @@ async function assertCanTerminateOrCancelBranchTx(cx, workflow, b, { outcome = '
       [workflow.id, b.branch_key, Number(workflow.objective_version || 1)],
       cx,
     ));
-    const hasBranchVerifiedMs = Boolean(await one(
-      `SELECT id FROM tuning_events
+    // BR03: Failure-reproduction milestones (accuracy_ok=false, exit!=0, or "已复现错误/尚未修复") are progress signals, NEVER branch convergence proof!
+    const branchMsRows = await many(
+      `SELECT detail_json
+       FROM tuning_events
        WHERE workflow_id=$1 AND branch_key=$2 AND kind='milestone'
          AND COALESCE((detail_json->>'objective_version')::int, $3) = $3
          AND COALESCE((detail_json->>'has_real_progress')::boolean, false) = true
          AND COALESCE(detail_json->>'evidence_ref', '') <> ''
-       LIMIT 1`,
+       ORDER BY id DESC LIMIT 12`,
       [workflow.id, b.branch_key, Number(workflow.objective_version || 1)],
       cx,
-    ));
+    );
+    const failureReproRe = /(?:尚未改动代码|尚未修复|未完成修复|仅复现|已复现.{0,12}(?:错误|报错|失败|KeyError|bug)|KeyError|Traceback|回归失败|测试失败|校验失败|报错退出)/i;
+    // Latest milestone on this branch must NOT be an unresolved failure after an earlier pass, and there must be at least one genuinely passing milestone!
+    let hasBranchVerifiedPassMs = false;
+    const latestMs = branchMsRows[0]?.detail_json || null;
+    const latestIsFailure = Boolean(
+      latestMs && (
+        latestMs.metric?.accuracy_ok === false
+        || latestMs.evidence_exit_nonzero === true
+        || failureReproRe.test(String(latestMs.summary || ''))
+      ),
+    );
+    if (!latestIsFailure) {
+      for (const r of branchMsRows) {
+        const dj = r.detail_json || {};
+        if (dj.metric?.accuracy_ok === false) continue;
+        if (dj.evidence_exit_nonzero === true) continue;
+        if (dj.contradiction_reason) continue;
+        if (failureReproRe.test(String(dj.summary || ''))) continue;
+        // Require either passing metric, exit=0 verified file, or explicit passing verification text
+        const fileOk = dj.evidence_exit_zero === true;
+        const passText = /(?:已修复|修复通过|回归通过|测试通过|验证通过|全部通过|验收通过|passed|fixed|verified)/i.test(String(dj.summary || ''));
+        if (dj.metric?.accuracy_ok === true || fileOk || passText) {
+          hasBranchVerifiedPassMs = true;
+          break;
+        }
+      }
+    }
     const reasonIndicatesFailure = /(?:报错|失败|未修复|无法修复|没修|卡死|阻塞|error|failed|broken|aborted)/i.test(String(reason || ''));
     ensure(
-      (goalEval.met || hasBranchVerifiedExp || hasBranchVerifiedMs) && !reasonIndicatesFailure,
+      (goalEval.met || hasBranchVerifiedExp || hasBranchVerifiedPassMs) && !reasonIndicatesFailure,
       'CONVERGENCE_EVIDENCE_REQUIRED',
-      `「${b.branch_key}」是当前工作流唯一可执行主干，且尚未登记可验证通过成果（或终止理由表明仍存在未修复错误），禁止直接标记为 converged 完成！请先继续修复并提交可验证证据，或先建立可接手的替代分支后再终止。`,
+      `「${b.branch_key}」是当前工作流唯一可执行主干，且尚未登记可验证通过成果（仅复现失败或存在未修复错误不构成完成依据），禁止直接标记为 converged 完成！请先继续修复并提交通过验证证据，或先建立明确接手未完成目标的替代主干后再终止。`,
       409,
       { branch_key: b.branch_key, is_last_primary_trunk: true },
     );
@@ -2199,7 +3307,7 @@ async function assertCanTerminateOrCancelBranchTx(cx, workflow, b, { outcome = '
   ensure(
     false,
     'LAST_PRIMARY_BRANCH_PROTECTED',
-    `「${b.branch_key}」是当前工作流唯一剩余的可执行主干分支（其余分支均未准入、已停止或正依赖本分支答复），禁止无接手人地终止或取消！请先建立具备执行资格的替代分支，或由负责人通过工作台人工强停/显式确认。`,
+    `「${b.branch_key}」是当前工作流唯一剩余的可执行主干分支（其余分支均未准入、已停止、仅承担局部辅助子范围或正依赖本分支答复），禁止无接手人地终止或取消！请先建立具备主目标执行资格的替代分支，或由负责人通过工作台人工强停/显式确认。`,
     409,
     { branch_key: b.branch_key, is_last_primary_trunk: true, outcome },
   );
@@ -2287,7 +3395,14 @@ function validateCloseoutCompleteness(closeout, objective, workflow = null) {
   if (rep.verified !== true) reproMissing.push('尚未确认复现包可独立拉起并复现成绩 (independent_repro.verified)');
   if (String(rep.clean_env_note || '').trim().length < 3) reproMissing.push('缺少独立复现环境说明 (clean_env_note)');
   if (rep.accuracy_reproduced !== true) reproMissing.push('尚未确认独立复现精度无退化 (accuracy_reproduced)');
-  if (!isValidEvidenceRef(rep.evidence_ref)) reproMissing.push('缺少独立复现证据引用 (independent_repro.evidence_ref)');
+  if (!isValidEvidenceRef(rep.evidence_ref)) {
+    reproMissing.push('缺少独立复现证据引用 (independent_repro.evidence_ref)');
+  } else {
+    const repIntegrity = inspectEvidenceFileIntegrity(rep.evidence_ref);
+    if (!repIntegrity.ok) {
+      reproMissing.push(`独立复现证据核验失败：${repIntegrity.reason}`);
+    }
+  }
   if (pkgDigest && rep.bound_package_digest && String(rep.bound_package_digest) !== pkgDigest) {
     reproMissing.push('交付包已变更，独立复现验证未绑定当前最新包摘要');
   }
@@ -2310,6 +3425,11 @@ function validateCloseoutCompleteness(closeout, objective, workflow = null) {
       }
       if (!isValidEvidenceRef(r.evidence_ref)) {
         stabMissing.push(`稳定性复测第 ${idx + 1} 轮缺少可追踪日志引用 (evidence_ref)`);
+      } else {
+        const runIntegrity = inspectEvidenceFileIntegrity(r.evidence_ref);
+        if (!runIntegrity.ok) {
+          stabMissing.push(`稳定性复测第 ${idx + 1} 轮证据核验失败：${runIntegrity.reason}`);
+        }
       }
     });
   }
@@ -3126,16 +4246,22 @@ function pickBestCandidateFromRows(rows, objective, objectiveVersion) {
   for (const r of rows) {
     if (!isValidEvidenceRef(r.evidence_ref)) continue;
     if (isExploratoryConfig(r.config_json)) continue;
+    const cfg = (r.config_json && typeof r.config_json === 'object') ? r.config_json : {};
     const candidate = {
       ttft_ms: r.ttft_ms == null ? null : Number(r.ttft_ms),
       tpot_ms: r.tpot_ms == null ? null : Number(r.tpot_ms),
       throughput_tps: r.throughput_tps == null ? null : Number(r.throughput_tps),
       accuracy_ok: r.accuracy_ok === true,
       accuracy_note: r.accuracy_note || '',
+      run_label: r.run_label || '',
+      branch_key: r.branch_key || '',
       objective_version: Number(r.objective_version),
       stale_for_objective: false,
       evidence_ref: String(r.evidence_ref || '').trim(),
-      scope: String(r.config_json?.scope || ''),
+      scope: String(cfg.scope || ''),
+      diagnostic_only: Boolean(cfg.diagnostic_only === true || cfg.scored?.diagnostic_only === true),
+      goal_achieved: cfg.goal_achieved === true || cfg.objective_met === true || cfg.overall_goal_met === true ? true : (cfg.goal_achieved === false ? false : undefined),
+      config_json: cfg,
     };
     if (!isMetricWithinBounds(candidate)) continue;
     const ev = evaluateGoalMet(objective, candidate, objectiveVersion);
@@ -3171,6 +4297,8 @@ function pickBestCandidateFromRows(rows, objective, objectiveVersion) {
     accuracy_note: best.candidate.accuracy_note,
     evidence_ref: best.candidate.evidence_ref,
     scope: best.candidate.scope,
+    diagnostic_only: best.candidate.diagnostic_only || undefined,
+    ...(best.candidate.goal_achieved !== undefined ? { goal_achieved: best.candidate.goal_achieved } : {}),
     experiment_id: best.row.id,
     branch_key: best.row.branch_key,
     run_label: best.row.run_label,
@@ -3210,6 +4338,35 @@ async function fetchEligibleExperiments(cx, workflowId, objectiveVersion) {
 }
 
 async function recomputeCurrentBest(cx, workflowId, objectiveVersion, objective) {
+  const lockedCandId = objective?.forced_closeout_lock?.locked === true
+    ? String(objective.forced_closeout_lock.candidate_experiment_id || '').trim()
+    : '';
+  if (lockedCandId) {
+    const lockedRow = await one(
+      `SELECT * FROM tuning_experiments WHERE workflow_id=$1 AND id=$2 AND objective_version=$3`,
+      [workflowId, lockedCandId, objectiveVersion],
+      cx,
+    );
+    if (lockedRow) {
+      return {
+        experiment_id: lockedRow.id,
+        branch_key: lockedRow.branch_key,
+        run_label: lockedRow.run_label,
+        objective_version: Number(objectiveVersion),
+        stale_for_objective: false,
+        ttft_ms: lockedRow.ttft_ms != null ? Number(lockedRow.ttft_ms) : null,
+        tpot_ms: lockedRow.tpot_ms != null ? Number(lockedRow.tpot_ms) : null,
+        throughput_tps: lockedRow.throughput_tps != null ? Number(lockedRow.throughput_tps) : null,
+        accuracy_ok: lockedRow.accuracy_ok,
+        accuracy_note: lockedRow.accuracy_note || '',
+        evidence_ref: lockedRow.evidence_ref || '',
+        diagnostic_only: Boolean(lockedRow.config_json?.diagnostic_only),
+        scope: String(lockedRow.config_json?.scope || ''),
+        forced_locked: true,
+        updated_at: lockedRow.created_at || new Date().toISOString(),
+      };
+    }
+  }
   const rows = await fetchEligibleExperiments(cx, workflowId, objectiveVersion);
   return pickBestCandidateFromRows(rows, objective, objectiveVersion);
 }
@@ -3859,7 +5016,7 @@ function buildOversightReviewPrompt({
         summary: '一句核心审查结论',
         findings: reverifyFinding
           ? [{ action: 'resolve', finding_id: reverifyFinding.id, resolution_note: '若整改充分则填闭环理由；若不通过则把 action 改为留空数组并将 verdict 设为 reopen_challenge' }]
-          : [{ action: 'open', target_scope: targetScope, category: focus === 'verification_recheck' ? 'evidence_audit' : focus, severity: 'blocker | warning | advice', title: '仅发现明确问题时填写，无问题则 findings 置空数组 []', critique: '具体证据与批判依据', recommended_action: '明确纠偏/补测动作', evidence_ref: '证据路径或实验名' }],
+          : [{ action: 'open | resolve', finding_id: '仅当 action=resolve 闭环已有发现时填写对应 id', target_scope: targetScope, category: focus === 'verification_recheck' ? 'evidence_audit' : focus, severity: 'blocker | warning | advice', title: '仅发现明确新问题时填写，无新问题或放行则 findings 置空数组 []（收尾复审返回 pass 将自动闭环本监管此前开启的收尾阻断）', critique: '具体证据与批判依据', recommended_action: '明确纠偏/补测动作', evidence_ref: '证据路径或实验名' }],
         a2a_challenge: {
           target_branch: 'lead',
           affected_branch: targetScope,
@@ -3981,6 +5138,7 @@ async function enqueueOversightReviewTx(cx, workflow, ov, grant, {
     [workflow.id],
     cx,
   );
+  const overseerEpoch = Math.max(1, Number(prevState0.overseer_epoch || 1));
   const payload = {
     overlay_only: true,
     origin_tag: 'agentmesh',
@@ -4010,7 +5168,7 @@ async function enqueueOversightReviewTx(cx, workflow, ov, grant, {
     am_category_project: ovWs.is_am_managed ? ovWs.project_path : null,
     skill_ref: ovSkills[0] || 'agent-led-inference-tuner',
     skills: ovSkills,
-    epoch: 1,
+    epoch: overseerEpoch,
     session_id: ov.session_id || null,
     action: 'dsh_turn',
     brief: oversightPrompt,
@@ -4018,6 +5176,7 @@ async function enqueueOversightReviewTx(cx, workflow, ov, grant, {
       oversight_mode: true,
       overseer_id: ov.id,
       overseer_member_id: ov.overseer_member_id,
+      overseer_epoch: overseerEpoch,
       focus,
       target_scope: effectiveScope,
       trigger_kind: triggerKind,
@@ -4043,8 +5202,8 @@ async function enqueueOversightReviewTx(cx, workflow, ov, grant, {
   };
   const disp = await one(
     `INSERT INTO tuning_dispatches(workflow_id, branch_key, epoch, objective_version, action, dedupe_key, target_agent_id, harness, payload_json)
-     VALUES($1,$2,1,$3,'dsh_turn',$4,$5,$6,$7) RETURNING *`,
-    [workflow.id, ovBranchKey, Number(workflow.objective_version || 1), dedupeKey, grant.agent_id, ov.harness || 'dsh', JSON.stringify(payload)],
+     VALUES($1,$2,$8,$3,'dsh_turn',$4,$5,$6,$7) RETURNING *`,
+    [workflow.id, ovBranchKey, Number(workflow.objective_version || 1), dedupeKey, grant.agent_id, ov.harness || 'dsh', JSON.stringify(payload), overseerEpoch],
     cx,
   );
 
@@ -4687,18 +5846,22 @@ async function drainA2ADispatchPushes(actor, pushList) {
   for (const item of pushList) {
     if (!item?.grant || !item?.dispatch) continue;
     const d = item.dispatch;
-    const p = d.payload_json || {};
+    const p = { ...(d.payload_json || {}), dispatch_id: d.id };
     const requiresModelTurn = d.action === 'dsh_turn'
       || (d.action === 'handoff_resume' && p.extra?.auto_resume !== false);
     const pushed = await pushAuthorizedCodexWebDispatch(item.grant, p)
       .catch(err => ({ pushed: false, mode: 'outbound_runner', lifecycle_stage: 'push_error', error: err instanceof Error ? err.message : String(err) }));
     if (pushed.pushed && pushed.session_id) {
       if (requiresModelTurn || pushed.requires_model_receipt) {
-        // A07: Record session_bound / turn_dispatched WITHOUT terminating dispatch as 'acked'!
+        // T03: ONLY claim dispatch when a genuine model turn actually started (`turn_started === true`)!
+        // Bind-only responses (`turn_started === false`) record session metadata while leaving status='pending' so tuning-worker executes the actual model turn!
+        const didStartTurn = pushed.turn_started === true;
+        const dispatchHarness = String(d.harness || p.harness || '').toLowerCase();
         await db.query(
           `UPDATE tuning_dispatches
-           SET status=CASE WHEN status='pending' THEN 'claimed' ELSE status END,
-               claimed_by=COALESCE(claimed_by, $2),
+           SET status=CASE WHEN $4::boolean AND status='pending' THEN 'claimed' ELSE status END,
+               claimed_by=CASE WHEN $4::boolean THEN COALESCE(claimed_by, $2) ELSE claimed_by END,
+               payload_json=jsonb_set(COALESCE(payload_json, '{}'::jsonb), '{session_id}', to_jsonb($5::text), true),
                result_json=COALESCE(result_json, '{}'::jsonb) || $3::jsonb,
                updated_at=now()
            WHERE id=$1 AND status IN ('pending','claimed')`,
@@ -4706,24 +5869,54 @@ async function drainA2ADispatchPushes(actor, pushList) {
             d.id,
             `direct_push:${item.grant.agent_id}`,
             JSON.stringify({
-              lifecycle_stage: pushed.lifecycle_stage || 'turn_dispatched',
+              lifecycle_stage: pushed.lifecycle_stage || (didStartTurn ? 'turn_dispatched' : 'session_bound'),
               session_id: pushed.session_id,
               session_url: pushed.session_url || null,
               delivery_mode: pushed.mode,
-              turn_started: Boolean(pushed.turn_started),
+              turn_started: didStartTurn,
+              live_running: didStartTurn,
               bound_at: new Date().toISOString(),
             }),
+            didStartTurn,
+            String(pushed.session_id),
           ],
         ).catch(() => {});
         if (p.extra?.oversight_mode && p.extra?.overseer_id) {
-          await db.query(
-            `UPDATE tuning_overseers SET session_id=COALESCE($2, session_id), session_url=COALESCE($3, session_url), updated_at=now() WHERE id=$1`,
-            [p.extra.overseer_id, pushed.session_id, pushed.session_url || null],
-          ).catch(() => {});
+          if (didStartTurn && ['codex', 'agy'].includes(dispatchHarness)) {
+            // T01 & T02 & T03: Register pending_async_review + in_flight receipt via runnerAckDispatch so async poller finalizes the verdict cleanly!
+            const ovRow = await one(`SELECT overseer_member_id, harness, auto_state_json FROM tuning_overseers WHERE id=$1`, [p.extra.overseer_id]).catch(() => null);
+            const ovEp = Math.max(1, Number(p.extra?.overseer_epoch || d.epoch || 1));
+            const curOvEp = Math.max(1, Number(ovRow?.auto_state_json?.overseer_epoch || 1));
+            if (ovRow && ovRow.harness === dispatchHarness && ovEp === curOvEp) {
+              await runnerAckDispatch(actor, d.id, {
+                ok: true,
+                ack_epoch: Number(d.epoch || ovEp),
+                overseer_epoch: ovEp,
+                ...(pushed.target_user_ordinal != null ? { target_user_ordinal: Number(pushed.target_user_ordinal) } : {}),
+                ...(pushed.model_fallback_note ? { model_fallback_note: String(pushed.model_fallback_note).slice(0, 480) } : {}),
+                session_id: String(pushed.session_id),
+                session_url: pushed.session_url || undefined,
+                model_turn_executed: true,
+                live_running: true,
+                summary: `${dispatchHarness.toUpperCase()} 已通过直连通道启动异步独立监管审查…`,
+              }).catch(() => {});
+            }
+          } else {
+            await db.query(
+              `UPDATE tuning_overseers SET session_id=COALESCE($2, session_id), session_url=COALESCE($3, session_url), updated_at=now()
+               WHERE id=$1 AND harness=$4 AND COALESCE((auto_state_json->>'overseer_epoch')::int, 1) = $5`,
+              [p.extra.overseer_id, pushed.session_id, pushed.session_url || null, dispatchHarness || 'dsh', Math.max(1, Number(p.extra?.overseer_epoch || d.epoch || 1))],
+            ).catch(() => {});
+          }
         } else {
           await db.query(
-            `UPDATE tuning_branches SET session_id=COALESCE($3, session_id), session_url=COALESCE($4, session_url), updated_at=now() WHERE workflow_id=$1 AND branch_key=$2`,
-            [d.workflow_id, d.branch_key, pushed.session_id, pushed.session_url || null],
+            `UPDATE tuning_branches
+             SET session_id=COALESCE($3, session_id),
+                 session_url=COALESCE($4, session_url),
+                 status=CASE WHEN $5::boolean AND status='idle' THEN 'running' ELSE status END,
+                 updated_at=now()
+             WHERE workflow_id=$1 AND branch_key=$2 AND epoch=$6`,
+            [d.workflow_id, d.branch_key, pushed.session_id, pushed.session_url || null, didStartTurn, Number(d.epoch || 1)],
           ).catch(() => {});
         }
       } else {
@@ -4740,6 +5933,7 @@ async function drainA2ADispatchPushes(actor, pushList) {
     results.push({
       dispatch_id: d.id,
       pushed: Boolean(pushed.pushed),
+      turn_started: Boolean(pushed.turn_started),
       mode: pushed.mode || 'outbound_runner',
       lifecycle_stage: pushed.lifecycle_stage || (pushed.pushed ? 'turn_dispatched' : 'queued_for_runner'),
       error: pushed.error || null,
@@ -5000,6 +6194,7 @@ async function assertControlActionPermissionTx(cx, actor, workflow, action, rawI
     'release_branch_leases',
     'switch_resource',
     'handoff_harness',
+    'rotate_branch_context',
     'update_branch_step',
     'report_external_job',
     'update_runtime_context',
@@ -5161,9 +6356,13 @@ async function assertControlActionPermissionTx(cx, actor, workflow, action, rawI
     const sub = String(rawInput?.sub_action || '').trim();
     const isAcceptedAudit = ownsBranch('audit');
     ensure(
-      isAcceptedAudit && (sub === 'relay_now' || (sub === 'nudge' && String(rawInput?.target || '') === 'audit')),
+      isAcceptedAudit && (
+        sub === 'relay_now'
+        || (sub === 'send_peer' && String(rawInput?.to || '') === 'dev')
+        || (sub === 'nudge' && String(rawInput?.target || '') === 'audit')
+      ),
       'FORBIDDEN',
-      '仅管理员、任务创建人（开发方）可执行该双核闭环控制；受邀审计同事可执行审计侧立即交接或向审计侧补充指令',
+      '仅管理员、任务创建人（开发方）可执行该双核控制；受邀审计同事可执行向开发方发送审计反馈或向审计侧补充指令',
       403,
     );
     return;
@@ -5365,8 +6564,12 @@ async function computeWorkflowTokenLedger(cx, workflowId) {
 
 async function refreshGuardrailTotals(cx, workflowId) {
   const state = await computeWorkflowTokenLedger(cx, workflowId);
-  await cx.query('UPDATE tuning_workflows SET guardrail_state=$2, updated_at=now() WHERE id=$1', [workflowId, JSON.stringify(state)]);
-  return state;
+  const row = await one(
+    `UPDATE tuning_workflows SET guardrail_state = COALESCE(guardrail_state, '{}'::jsonb) || $2::jsonb, updated_at=now() WHERE id=$1 RETURNING guardrail_state`,
+    [workflowId, JSON.stringify(state)],
+    cx,
+  );
+  return row?.guardrail_state || state;
 }
 
 function hydrateBranch(branch, taskNumber) {
@@ -5512,7 +6715,8 @@ export async function listWorkflows(actor) {
                 COALESCE(SUM(CASE WHEN status IN ('superseded','failed')
                                  THEN COALESCE((result_json->>'tokens_delta')::bigint, 0) ELSE 0 END), 0)::bigint AS retry_tokens,
                 COUNT(*) FILTER (WHERE COALESCE((result_json->>'usage_unconfirmed')::boolean, false))::int AS disp_unconfirmed,
-                COUNT(*) FILTER (WHERE status IN ('pending','claimed'))::int AS pending_dispatches
+                COUNT(*) FILTER (WHERE status IN ('pending','claimed'))::int AS pending_dispatches,
+                COALESCE(array_agg(DISTINCT branch_key) FILTER (WHERE status IN ('pending','claimed') AND COALESCE((payload_json->'extra'->>'closeout_mode')::boolean, false)), ARRAY[]::text[]) AS active_closeout_branches
          FROM tuning_dispatches
          WHERE workflow_id = ANY($1::uuid[])
          GROUP BY workflow_id`,
@@ -5549,7 +6753,7 @@ export async function listWorkflows(actor) {
         ? w.delivery_review_json.snapshot.candidate
         : w.current_best_json;
       const gEval = evaluateGoalMet(w.objective_json, liveCand, w.objective_version);
-      const coState = evaluateCloseoutState(w, gEval, liveCand, { useFrozenSnapshot: ['waiting_review', 'completed'].includes(w.status) });
+      const coStateRaw = evaluateCloseoutState(w, gEval, liveCand, { useFrozenSnapshot: ['waiting_review', 'completed'].includes(w.status) });
       const wfBranches = byWf.get(w.id) || [];
       const wfOverseers = overseersByWf.get(w.id) || [];
       const perms = resolveWorkflowPermission(actor, w, wfBranches, wfOverseers);
@@ -5558,6 +6762,15 @@ export async function listWorkflows(actor) {
       const pendingDelegationsForMe = wfBranches.filter(b => b.delegation_status === 'pending_acceptance' && b.delegation_json?.to_member_id === actor.id);
       const pendingOversightForMe = wfOverseers.filter(ov => ov.status === 'pending_acceptance' && ov.overseer_member_id === actor.id);
       const dt = dispTokByWf.get(w.id) || {};
+      const coOwnerKey = coStateRaw.owner_branch_key || w.closeout_json?.owner_branch_key || liveCand?.branch_key || 'lead';
+      const coOwnerBr = wfBranches.find(b => b.branch_key === coOwnerKey) || null;
+      const activeCoBranches = Array.isArray(dt.active_closeout_branches) ? dt.active_closeout_branches : [];
+      const coState = {
+        ...coStateRaw,
+        owner_branch_status: coOwnerBr?.status || null,
+        owner_has_active_closeout_dispatch: activeCoBranches.includes(coOwnerKey),
+        owner_external_job_active: Boolean(coOwnerBr && inspectExternalJobState(coOwnerBr).active),
+      };
       const branchTokSum = wfBranches.reduce((s, b) => s + Number(b.tokens_used || 0), 0);
       const execTok = branchTokSum + Number(dt.exec_unapplied_retry_tokens || 0);
       const ovLiveSum = wfOverseers.reduce((s, ov) => s + Math.max(0, Number(ov.auto_state_json?.live_tokens_used || 0)), 0);
@@ -6097,10 +7310,23 @@ export async function getWorkflowDetail(actor, workflowId) {
     const effectiveCand = (['waiting_review', 'completed'].includes(workflow.status) && workflow.delivery_review_json?.snapshot?.candidate)
       ? workflow.delivery_review_json.snapshot.candidate
       : workflow.current_best_json;
-    const closeoutState = evaluateCloseoutState(workflow, goalEval, effectiveCand, {
+    const closeoutStateRaw = evaluateCloseoutState(workflow, goalEval, effectiveCand, {
       useFrozenSnapshot: ['waiting_review', 'completed'].includes(workflow.status),
       currentFingerprint: acceptanceEligibility.eligibility_fingerprint,
     });
+    const coOwnerKeyDetail = closeoutStateRaw.owner_branch_key || workflow.closeout_json?.owner_branch_key || effectiveCand?.branch_key || 'lead';
+    const coOwnerBrDetail = hydratedBranches.find(b => b.branch_key === coOwnerKeyDetail) || null;
+    const ownerHasActiveCoDisp = dispatches.some(d => (
+      ['pending', 'claimed'].includes(d.status)
+      && d.branch_key === coOwnerKeyDetail
+      && d.payload_json?.extra?.closeout_mode === true
+    ));
+    const closeoutState = {
+      ...closeoutStateRaw,
+      owner_branch_status: coOwnerBrDetail?.status || null,
+      owner_has_active_closeout_dispatch: ownerHasActiveCoDisp,
+      owner_external_job_active: Boolean(coOwnerBrDetail && inspectExternalJobState(coOwnerBrDetail).active),
+    };
     // A12 & Strategy 4: Live authoritative Token Ledger (includes oversight + retry tokens even for historical workflows without mutating DB)
     const tokenLedger = await computeWorkflowTokenLedger(cx, workflowId);
     const isWorkflowOwnerViewer = String(actor.id) === String(workflow.created_by || '');
@@ -6119,6 +7345,8 @@ export async function getWorkflowDetail(actor, workflowId) {
       orchestration_rules_is_custom: wfRulesResolved.is_custom,
       effective_remote_storage_root: wfRulesResolved.storage_root,
       default_remote_storage_root: wfRulesResolved.default_storage_root,
+      cost_guard: resolveCostGuard(workflow.objective_json),
+      forced_closeout_lock: workflow.objective_json?.forced_closeout_lock || null,
       guardrail_state: {
         ...(workflow.guardrail_state || {}),
         ...tokenLedger,
@@ -6735,11 +7963,18 @@ export async function createWorkflow(actor, rawInput) {
       ensure(String(dc.audit_member_id || '').trim().length > 0, 'AUDIT_COLLEAGUE_REQUIRED', '双核对抗审计邀请同事模式必须选择一位同事成员账号担任审计方', 400);
       ensure(String(dc.audit_member_id).trim() !== String(actor.id), 'CANNOT_DELEGATE_TO_SELF', '邀请同事担任审计方不能选择自己；如需同账号双核互审请切换为「自己双核互审」模式', 400);
     }
+    const dualMode = dc?.mode === 'legacy_loop' ? 'legacy_loop' : 'peer_goal_steer';
+    const devGoalMode = dc ? (dc.dev_goal_mode !== false && dc.dev_harness !== 'dsh') : false;
     const initDualLoop = isDualAudit ? {
+      mode: dualMode,
+      dev_goal_mode: devGoalMode,
       enabled: input.objective?.auto_kickoff !== false,
-      state: input.objective?.auto_kickoff === false ? 'paused' : 'waiting_dev',
+      state: input.objective?.auto_kickoff === false ? 'paused' : (dualMode === 'peer_goal_steer' ? 'collaborating' : 'waiting_dev'),
       round: 1,
       max_rounds: dc.max_rounds,
+      submission_count: 0,
+      exchange_count: 0,
+      pending_deliveries: [],
       audit_mode: dc.audit_mode,
       audit_member_id: dc.audit_mode === 'colleague' ? String(dc.audit_member_id).trim() : actor.id,
       audit_prompt: String(dc.audit_prompt || '').trim() || DEFAULT_DUAL_AUDIT_PROMPT,
@@ -6750,8 +7985,12 @@ export async function createWorkflow(actor, rawInput) {
       last_audit_hash: '',
       last_relay_at: null,
       last_summary: input.objective?.auto_kickoff === false
-        ? `已创建双核对抗审计（当前暂停）· 最大 ${dc.max_rounds} 轮`
-        : `第 1/${dc.max_rounds} 轮 · 开发方启动中，完成后自动转交${dc.audit_mode === 'colleague' ? `同事 @${dc.audit_member_id}` : '审计核'}对抗审计`,
+        ? (dualMode === 'peer_goal_steer'
+            ? '已创建双核协同任务（目标模式 + 插消息送审，当前暂停）'
+            : `已创建双核对抗审计（当前暂停）· 最大 ${dc.max_rounds} 轮`)
+        : (dualMode === 'peer_goal_steer'
+            ? `开发方已启动${devGoalMode ? '（目标模式持续推进）' : ''}，达到阶段里程碑将主动插消息送审给${dc.audit_mode === 'colleague' ? `同事 @${dc.audit_member_id}` : '审计核'}，审计不耽误开发`
+            : `第 1/${dc.max_rounds} 轮 · 开发方启动中，完成后自动转交${dc.audit_mode === 'colleague' ? `同事 @${dc.audit_member_id}` : '审计核'}对抗审计`),
       last_error: null,
       history: [],
     } : null;
@@ -6989,17 +8228,28 @@ export async function createWorkflow(actor, rawInput) {
     }
     for (const nonAmBr of deferredNonAmBranches) {
       if (isDualAudit && nonAmBr.branch_key === 'dev' && input.objective?.auto_kickoff !== false) {
-        const dualKickPrompt = buildDualDevKickoffPrompt({ ...workflow, task_number: task.number }, initDualLoop);
+        const wfWithNum = { ...workflow, task_number: task.number };
+        const dualKickPrompt = buildDualDevKickoffPrompt(wfWithNum, initDualLoop);
+        const useGoalMode = isDualPeerMode(initDualLoop) && initDualLoop.dev_goal_mode !== false && ['agy', 'codex'].includes(String(nonAmBr.harness || ''));
         const disp = await enqueueDispatch(cx, workflow, task.number, nonAmBr, 'dsh_turn', {
           dual_audit_relay: true,
+          dual_peer_mode: isDualPeerMode(initDualLoop),
+          ...(useGoalMode ? { goal_mode: true, goal_action: 'set', goal_objective: buildDualDevGoalObjective(wfWithNum, initDualLoop) } : {}),
           dual_round: 1,
           dual_direction: 'kickoff_dev',
           dsh_prompt: dualKickPrompt,
           prompt: dualKickPrompt,
-          run_label: `双核开发启动 · 第 1/${initDualLoop.max_rounds} 轮`,
+          run_label: isDualPeerMode(initDualLoop)
+            ? `双核开发启动${useGoalMode ? ' · 目标模式' : ''}`
+            : `双核开发启动 · 第 1/${initDualLoop.max_rounds} 轮`,
           dedupe_suffix: 'dual-kickoff-r1',
         });
-        await cx.query(`UPDATE tuning_branches SET status='running', last_summary=$2, updated_at=now() WHERE id=$1`, [nonAmBr.id, `第 1/${initDualLoop.max_rounds} 轮开发已启动`]);
+        await cx.query(`UPDATE tuning_branches SET status='running', last_summary=$2, updated_at=now() WHERE id=$1`, [
+          nonAmBr.id,
+          isDualPeerMode(initDualLoop)
+            ? `开发方已启动${useGoalMode ? '（目标模式持续推进 · 里程碑主动送审）' : '（双边插消息协同）'}`
+            : `第 1/${initDualLoop.max_rounds} 轮开发已启动`,
+        ]);
         createdDispatches.push(disp);
       } else {
         const disp = await enqueueDispatch(cx, workflow, task.number, nonAmBr, 'spawn_session', { note: '工作流初始化启动' });
@@ -7064,7 +8314,9 @@ export async function createWorkflow(actor, rawInput) {
 
     await emitTuningEvent(cx, workflow, actor.id, isDualAudit ? 'dev' : 'lead', 'workflow_created',
       isDualAudit
-        ? `启动双核对抗审计任务 TASK-${task.number}: ${workflow.title}（开发方 @${actor.id} ⇄ 审计方 ${dc.audit_mode === 'colleague' ? `@${dc.audit_member_id}` : '同账号异构核'} · 最大 ${initDualLoop.max_rounds} 轮）`
+        ? (isDualPeerMode(initDualLoop)
+            ? `启动双核对抗审计任务 TASK-${task.number}: ${workflow.title}（目标模式 + 插消息协同 · 开发方 @${actor.id} ⇄ 审计方 ${dc.audit_mode === 'colleague' ? `@${dc.audit_member_id}` : '同账号异构核'}）`
+            : `启动双核对抗审计任务 TASK-${task.number}: ${workflow.title}（开发方 @${actor.id} ⇄ 审计方 ${dc.audit_mode === 'colleague' ? `@${dc.audit_member_id}` : '同账号异构核'} · 最大 ${initDualLoop.max_rounds} 轮）`)
         : `启动调优工作流 TASK-${task.number}: ${workflow.title}`,
       {
         workflow_mode: isDualAudit ? 'dual_audit' : 'free_collab',
@@ -7086,16 +8338,26 @@ export async function createWorkflow(actor, rawInput) {
         const freshBr = await one(`SELECT * FROM tuning_branches WHERE id=$1`, [dbBr.id], cx) || dbBr;
         if (createdOut.isDualAudit && freshBr.branch_key === 'dev' && createdOut.autoKickoff) {
           const dualKickPrompt = buildDualDevKickoffPrompt(createdOut.workflow, createdOut.initDualLoop);
+          const useGoalMode = isDualPeerMode(createdOut.initDualLoop) && createdOut.initDualLoop.dev_goal_mode !== false && ['agy', 'codex'].includes(String(freshBr.harness || ''));
           const disp = await enqueueDispatch(cx, createdOut.workflow, createdOut.workflow.task_number, freshBr, 'dsh_turn', {
             dual_audit_relay: true,
+            dual_peer_mode: isDualPeerMode(createdOut.initDualLoop),
+            ...(useGoalMode ? { goal_mode: true, goal_action: 'set', goal_objective: buildDualDevGoalObjective(createdOut.workflow, createdOut.initDualLoop) } : {}),
             dual_round: 1,
             dual_direction: 'kickoff_dev',
             dsh_prompt: dualKickPrompt,
             prompt: dualKickPrompt,
-            run_label: `双核开发启动 · 第 1/${createdOut.initDualLoop.max_rounds} 轮`,
+            run_label: isDualPeerMode(createdOut.initDualLoop)
+              ? `双核开发启动${useGoalMode ? ' · 目标模式' : ''}`
+              : `双核开发启动 · 第 1/${createdOut.initDualLoop.max_rounds} 轮`,
             dedupe_suffix: 'dual-kickoff-r1',
           });
-          await cx.query(`UPDATE tuning_branches SET status='running', last_summary=$2, updated_at=now() WHERE id=$1`, [freshBr.id, `第 1/${createdOut.initDualLoop.max_rounds} 轮开发已启动`]);
+          await cx.query(`UPDATE tuning_branches SET status='running', last_summary=$2, updated_at=now() WHERE id=$1`, [
+            freshBr.id,
+            isDualPeerMode(createdOut.initDualLoop)
+              ? `开发方已启动${useGoalMode ? '（目标模式持续推进 · 里程碑主动送审）' : '（双边插消息协同）'}`
+              : `第 1/${createdOut.initDualLoop.max_rounds} 轮开发已启动`,
+          ]);
           if (disp) out.push(disp);
         } else {
           const disp = await enqueueDispatch(cx, createdOut.workflow, createdOut.workflow.task_number, freshBr, 'spawn_session', { note: '工作流初始化启动' });
@@ -7157,8 +8419,166 @@ export async function dispatchBranchFromMcp(actor, workflowId, rawInput) {
     run_label: rawInput?.run_label ? String(rawInput.run_label).slice(0, 140) : `主控 A2A 派活 · ${branchKey}`,
     expected_objective_version: Number(meta.objective_version || 1),
     expected_branch_epoch: Number(meta.epoch || 1),
+    ...(rawInput?.hypothesis ? { hypothesis: String(rawInput.hypothesis).slice(0, 400) } : {}),
+    ...(rawInput?.input_digest ? { input_digest: String(rawInput.input_digest).slice(0, 160) } : {}),
+    ...(rawInput?.change_summary ? { change_summary: String(rawInput.change_summary).slice(0, 400) } : {}),
+    ...(rawInput?.retest_reason ? { retest_reason: String(rawInput.retest_reason).slice(0, 400) } : {}),
+    ...(rawInput?.related_failure_id ? { related_failure_id: String(rawInput.related_failure_id).slice(0, 120) } : {}),
     ...(rawInput?.silence_pulse_stage != null ? { silence_pulse_stage: Number(rawInput.silence_pulse_stage) } : {}),
   });
+}
+
+/**
+ * BR08: Unified open-wait reconciler — prevents orphaned waiting_answer branches when:
+ * - target branch is cancelled / terminated -> reroute to active lead or escalate to human;
+ * - workflow objective version upgrades -> withdraw stale-objective open waits and release waiting_answer branches;
+ * - a wakeup_branch dispatch permanently fails -> reroute open wait to lead or escalate to human.
+ */
+async function reconcileOpenWaitsTx(cx, workflow, actorId, {
+  cancelledBranchKey = null,
+  objectiveChangedTo = null,
+  failedWakeupWaitId = null,
+  reason = '',
+} = {}) {
+  const reconciled = [];
+  const wfId = workflow.id;
+  if (objectiveChangedTo != null) {
+    const staleWaits = await many(
+      `SELECT * FROM tuning_waits
+       WHERE workflow_id=$1 AND status='open'
+         AND COALESCE((metadata_json->>'objective_version')::int, 0) < $2
+       FOR UPDATE`,
+      [wfId, Number(objectiveChangedTo)],
+      cx,
+    );
+    const affectedSenders = new Set();
+    for (const w of staleWaits) {
+      const withdrawMsg = `[目标升级至 v${objectiveChangedTo} 自动撤回旧目标待答问题] ${reason || '请基于最新目标重新确认'}`;
+      await cx.query(
+        `UPDATE tuning_waits SET status='cancelled', answer=$2, answered_by=$3, answered_at=now() WHERE id=$1`,
+        [w.id, withdrawMsg, actorId || workflow.created_by || 'system'],
+      );
+      await cx.query(
+        `UPDATE tuning_dispatches SET status='superseded', updated_at=now()
+         WHERE workflow_id=$1 AND status='pending' AND action='wakeup_branch' AND payload_json->'extra'->>'wait_id' = $2`,
+        [wfId, w.id],
+      );
+      affectedSenders.add(w.from_branch);
+      reconciled.push({ wait_id: w.id, action: 'withdrawn_objective_change', from_branch: w.from_branch, to_branch: w.to_branch });
+    }
+    for (const fromKey of affectedSenders) {
+      const rem = Number((await one(`SELECT count(*)::int AS cnt FROM tuning_waits WHERE workflow_id=$1 AND from_branch=$2 AND status='open'`, [wfId, fromKey], cx))?.cnt || 0);
+      if (rem === 0) {
+        await cx.query(
+          `UPDATE tuning_branches
+           SET status=CASE WHEN status='waiting_answer' THEN (CASE WHEN $3='paused' THEN 'paused' ELSE 'idle' END) ELSE status END,
+               last_summary=CASE WHEN status='waiting_answer' THEN $4 ELSE last_summary END,
+               updated_at=now()
+           WHERE workflow_id=$1 AND branch_key=$2`,
+          [wfId, fromKey, workflow.status, `目标升级至 v${objectiveChangedTo}，旧待答问题已自动撤回并解除等待`],
+        );
+      }
+    }
+    return reconciled;
+  }
+
+  const targetWaits = cancelledBranchKey
+    ? await many(
+        `SELECT * FROM tuning_waits WHERE workflow_id=$1 AND status='open' AND (from_branch=$2 OR to_branch=$2) FOR UPDATE`,
+        [wfId, cancelledBranchKey],
+        cx,
+      )
+    : failedWakeupWaitId
+      ? await many(`SELECT * FROM tuning_waits WHERE workflow_id=$1 AND id=$2 AND status='open' FOR UPDATE`, [wfId, failedWakeupWaitId], cx)
+      : [];
+  if (!targetWaits.length) return reconciled;
+
+  const leadBr = await one(`SELECT * FROM tuning_branches WHERE workflow_id=$1 AND branch_key='lead'`, [wfId], cx);
+  const leadExecutable = Boolean(leadBr && ['idle', 'running'].includes(leadBr.status) && workflow.status === 'running');
+  const openEdges = await many(`SELECT from_branch, to_branch FROM tuning_waits WHERE workflow_id=$1 AND status='open'`, [wfId], cx);
+
+  for (const w of targetWaits) {
+    if (cancelledBranchKey && w.from_branch === cancelledBranchKey) {
+      await cx.query(
+        `UPDATE tuning_waits SET status='cancelled', answer=$2, answered_by=$3, answered_at=now() WHERE id=$1`,
+        [w.id, `[提问分支 ${cancelledBranchKey} 已终止自动撤回] ${reason}`, actorId || workflow.created_by || 'system'],
+      );
+      await cx.query(
+        `UPDATE tuning_dispatches SET status='superseded', updated_at=now()
+         WHERE workflow_id=$1 AND status='pending' AND action='wakeup_branch' AND payload_json->'extra'->>'wait_id' = $2`,
+        [wfId, w.id],
+      );
+      reconciled.push({ wait_id: w.id, action: 'withdrawn_sender_terminated', from_branch: w.from_branch, to_branch: w.to_branch });
+      continue;
+    }
+    // Wait targets cancelledBranchKey or its wakeup failed -> reroute to active lead (if acyclic & different) or escalate to human!
+    const prevTarget = w.to_branch;
+    const filteredEdges = openEdges.filter(e => !(e.from_branch === w.from_branch && e.to_branch === prevTarget));
+    const canRerouteLead = Boolean(
+      leadExecutable
+      && prevTarget !== 'lead'
+      && prevTarget !== 'human'
+      && w.from_branch !== 'lead'
+      && !detectWaitCycle(filteredEdges, w.from_branch, 'lead'),
+    );
+    const nextTarget = canRerouteLead ? 'lead' : 'human';
+    const nextMeta = {
+      ...(w.metadata_json && typeof w.metadata_json === 'object' ? w.metadata_json : {}),
+      rerouted_from_branch: prevTarget,
+      rerouted_at: new Date().toISOString(),
+      rerouted_reason: cancelledBranchKey ? `target_branch_terminated:${cancelledBranchKey}` : 'wakeup_dispatch_failed',
+      ...(nextTarget === 'human' ? { escalation_target: 'human', owner_member_id: workflow.created_by } : {}),
+    };
+    await cx.query(
+      `UPDATE tuning_waits SET to_branch=$2, kind=CASE WHEN $2='human' THEN 'escalation' ELSE kind END, metadata_json=$3 WHERE id=$1`,
+      [w.id, nextTarget, JSON.stringify(nextMeta)],
+    );
+    await cx.query(
+      `UPDATE tuning_dispatches SET status='superseded', updated_at=now()
+       WHERE workflow_id=$1 AND status='pending' AND action='wakeup_branch' AND payload_json->'extra'->>'wait_id' = $2`,
+      [wfId, w.id],
+    );
+    const rerouteSummary = nextTarget === 'human'
+      ? `[自动改派待人工确认] 原答复方 ${prevTarget} 不可用，等待负责人 (@${workflow.created_by}) 裁决: ${String(w.question || '').slice(0, 90)}`
+      : `[自动改派待主控回复] 原答复方 ${prevTarget} 不可用，已自动改派由 lead 回复: ${String(w.question || '').slice(0, 90)}`;
+    await cx.query(
+      `UPDATE tuning_branches SET last_summary=$3, updated_at=now() WHERE workflow_id=$1 AND branch_key=$2 AND status='waiting_answer'`,
+      [wfId, w.from_branch, rerouteSummary],
+    );
+    if (nextTarget === 'lead' && leadBr) {
+      const reroutePrompt = [
+        `[AM·TASK-${workflow.task_number} · 跨分支提问自动改派主控 (wait_id="${w.id}")]`,
+        `原答复方「${prevTarget}」已不可用（${reason || '已终止或唤醒投递失败'}），系统自动将来自「${w.from_branch}」的未决提问改派给主控处理：`,
+        String(w.question || ''),
+        `请立即调用 MCP \`tuning_answer(workflow_id="${wfId}", wait_id="${w.id}", answer="<明确答复>")\` 解除「${w.from_branch}」的等待状态。`,
+      ].join('\n');
+      await enqueueDispatch(cx, workflow, workflow.task_number, leadBr, 'wakeup_branch', {
+        wait_id: w.id,
+        kind: w.kind || 'question',
+        from_branch: w.from_branch,
+        question: w.question,
+        prompt: reroutePrompt,
+        dsh_prompt: reroutePrompt,
+        steer_now: true,
+        dedupe_suffix: `reroute-${w.id.slice(0, 12)}-${Date.now().toString(36)}`,
+      });
+    } else {
+      await notify(cx, workflow.task_id, workflow.created_by, 'tuning_human_escalation', `tuning:wait_reroute:${w.id}`, {
+        workflow_id: wfId,
+        task_number: workflow.task_number,
+        wait_id: w.id,
+        from_branch: w.from_branch,
+        summary: rerouteSummary,
+        message: rerouteSummary,
+        url: `/tuning/${wfId}?tab=waits`,
+      });
+    }
+    await emitTuningEvent(cx, workflow, actorId || workflow.created_by || 'system', w.from_branch, 'wait_rerouted',
+      `未决提问 (${w.from_branch} → ${prevTarget}) 因原答复方不可用已自动改派至 ${nextTarget === 'human' ? '人工负责人' : '主控 lead'}`,
+      { wait_id: w.id, from_branch: w.from_branch, old_to_branch: prevTarget, new_to_branch: nextTarget, reason });
+    reconciled.push({ wait_id: w.id, action: `rerouted_to_${nextTarget}`, from_branch: w.from_branch, old_to_branch: prevTarget, new_to_branch: nextTarget });
+  }
+  return reconciled;
 }
 
 export async function splitBranchFromMcp(actor, workflowId, rawInput) {
@@ -8002,6 +9422,7 @@ export async function executeControlAction(actor, workflowId, rawInput) {
       if (nextSt === 'cancelled') {
         await autoCloseBranchNonBlockerFindingsTx(cx, workflow, b2.branch_key, actor.id, `分支 ${b2.branch_key} 已取消试验（${reason}），遗留非阻断监管提醒自动归档`);
       }
+      await reconcileOpenWaitsTx(cx, workflow, actor.id, { cancelledBranchKey: b2.branch_key, reason });
       await emitTuningEvent(cx, workflow, actor.id, b2.branch_key, stopRes.stale_job_quarantined ? 'branch_quarantined' : 'trial_cancelled',
         stopRes.stale_job_quarantined
           ? `取消试验 ${b2.branch_key} 时外部作业失联，已冻结 ${quarantined.length} 卡转入隔离`
@@ -8168,6 +9589,7 @@ export async function executeControlAction(actor, workflowId, rawInput) {
           await enqueueDispatch(cx, nextWf, workflow.task_number, b, 'sync_objective', { reason, objective_version: nextVersion, dedupe_suffix: `objv${nextVersion}` });
         }
       }
+      await reconcileOpenWaitsTx(cx, nextWf, actor.id, { objectiveChangedTo: nextVersion, reason });
       await emitTuningEvent(cx, nextWf, actor.id, 'lead', 'objective_changed',
         `目标已变更为 v${nextVersion}（旧成绩与 ${unsigned.length} 个旧局部签收已失效${supersededOld.length ? `，挂起作废 ${supersededOld.length} 条旧目标排队指令` : ''}${autoConvergedRows.length ? `；另有 ${autoConvergedRows.length} 个因旧目标达标自动收敛的探索分支可按需重开` : ''}）`,
         {
@@ -8386,6 +9808,449 @@ export async function executeControlAction(actor, workflowId, rawInput) {
         remote_storage_root: cleanRoot,
         lead_notification: leadNotification,
         dispatch: notifyDispatch,
+      };
+    }
+
+    if (action === 'update_cost_guard') {
+      ensure(workflow.status !== 'completed', 'WORKFLOW_COMPLETED', '工作流已验收结项，不可再修改成本与止损策略', 409);
+      const curCg = resolveCostGuard(workflow.objective_json);
+      const patchCg = costGuardSchema.parse({
+        ...(rawInput.auto_rotate_context !== undefined ? { auto_rotate_context: Boolean(rawInput.auto_rotate_context) } : {}),
+        ...(rawInput.context_rotate_threshold !== undefined ? { context_rotate_threshold: Number(rawInput.context_rotate_threshold) } : {}),
+        ...(rawInput.plateau_alert_enabled !== undefined ? { plateau_alert_enabled: Boolean(rawInput.plateau_alert_enabled) } : {}),
+        ...(rawInput.plateau_window_exps !== undefined ? { plateau_window_exps: Number(rawInput.plateau_window_exps) } : {}),
+        ...(rawInput.plateau_min_gain_pct !== undefined ? { plateau_min_gain_pct: Number(rawInput.plateau_min_gain_pct) } : {}),
+        ...(rawInput.max_explore_experiments !== undefined ? { max_explore_experiments: Number(rawInput.max_explore_experiments) } : {}),
+      });
+      const nextCg = resolveCostGuard({ cost_guard: { ...curCg, ...patchCg } });
+      const nextObj = { ...(workflow.objective_json || {}), cost_guard: nextCg };
+      const nextWf = await one(
+        `UPDATE tuning_workflows SET objective_json=$2, updated_at=now() WHERE id=$1 RETURNING *`,
+        [workflowId, JSON.stringify(nextObj)],
+        cx,
+      );
+      await emitTuningEvent(cx, nextWf, actor.id, 'lead', 'cost_guard_updated',
+        `已更新成本与止损策略：上下文自动轮换=${nextCg.auto_rotate_context ? `${Math.round(nextCg.context_rotate_threshold / 1000)}K` : '关闭'} · 平台期提醒=${nextCg.plateau_alert_enabled ? `近${nextCg.plateau_window_exps}轮<${nextCg.plateau_min_gain_pct}%` : '关闭'}${nextCg.max_explore_experiments > 0 ? ` · 轮次提醒=${nextCg.max_explore_experiments}` : ''}`,
+        nextCg);
+      return { workflow: nextWf, cost_guard: nextCg };
+    }
+
+    if (action === 'dismiss_plateau_alert') {
+      const curGs = (workflow.guardrail_state && typeof workflow.guardrail_state === 'object') ? { ...workflow.guardrail_state } : {};
+      const curAlert = curGs.plateau_alert && typeof curGs.plateau_alert === 'object' ? { ...curGs.plateau_alert } : {};
+      const totalCnt = Number((await one(
+        `SELECT count(*)::int AS cnt FROM tuning_experiments WHERE workflow_id=$1 AND objective_version=$2 AND stale_for_objective=false AND accuracy_ok=true`,
+        [workflowId, workflow.objective_version],
+        cx,
+      ))?.cnt || curAlert.total_experiments || 0);
+      curGs.plateau_alert = {
+        ...curAlert,
+        active: false,
+        dismissed_at: new Date().toISOString(),
+        dismissed_by: actor.id,
+        dismissed_at_count: totalCnt,
+      };
+      const nextWf = await one(
+        `UPDATE tuning_workflows SET guardrail_state=$2, updated_at=now() WHERE id=$1 RETURNING *`,
+        [workflowId, JSON.stringify(curGs)],
+        cx,
+      );
+      await emitTuningEvent(cx, nextWf, actor.id, 'lead', 'plateau_alert_dismissed', `已确认继续探索（当前累计 ${totalCnt} 轮有效实验，下一周期自动复检）`, { dismissed_at_count: totalCnt });
+      return { workflow: nextWf, plateau_alert: curGs.plateau_alert };
+    }
+
+    if (action === 'rotate_branch_context') {
+      ensure(workflow.status !== 'completed', 'WORKFLOW_COMPLETED', '工作流已结项，无法轮换上下文', 409);
+      const b = await getBranch(String(rawInput.branch_key || ''));
+      ensure(!['cancelled', 'completed'].includes(b.status), 'INVALID_STATE', `分支 ${b.branch_key} 已处于终态 (${b.status})，无法轮换会话上下文`, 409);
+      const nowIso = new Date().toISOString();
+      const rt = (b.runtime_context_json && typeof b.runtime_context_json === 'object') ? { ...b.runtime_context_json } : {};
+      const prevSid = b.session_id || null;
+      const prevCtx = Number(rt.token_breakdown?.context_used || 0);
+      const reason = String(rawInput.reason || '人工触发上下文瘦身，切换至洁净新会话以降低缓存重读 Token').slice(0, 300);
+      if (b.status === 'running') {
+        rt.pending_context_rotation = {
+          scheduled_at: nowIso,
+          scheduled_by: actor.id,
+          prev_session_id: prevSid,
+          prev_context_used: prevCtx,
+          reason,
+          manual: true,
+        };
+        const b2 = await one(`UPDATE tuning_branches SET runtime_context_json=$2, updated_at=now() WHERE id=$1 RETURNING *`, [b.id, JSON.stringify(rt)], cx);
+        await emitTuningEvent(cx, workflow, actor.id, b.branch_key, 'context_rotation_scheduled',
+          `已预约分支 ${b.branch_key} 在本轮执行完毕后自动切至洁净新会话（当前上下文 ${prevCtx > 0 ? `${Math.round(prevCtx / 1000)}K` : '未知'}，不打断在途操作）`,
+          rt.pending_context_rotation);
+        return { workflow, branch: b2, mode: 'scheduled_after_turn' };
+      }
+      const baselines = (rt.session_token_baselines && typeof rt.session_token_baselines === 'object') ? { ...rt.session_token_baselines } : {};
+      if (prevSid && baselines[prevSid] == null) {
+        const syncedTok = Math.max(Number(rt.codex_total_tokens_synced || 0), Number(b.tokens_used || 0));
+        if (syncedTok > 0) baselines[prevSid] = syncedTok;
+      }
+      const rotated = Array.isArray(rt.rotated_sessions) ? rt.rotated_sessions.slice(-19) : [];
+      if (prevSid) rotated.push({ session_id: prevSid, context_used: prevCtx, rotated_at: nowIso, reason });
+      rt.session_token_baselines = baselines;
+      rt.rotated_sessions = rotated;
+      rt.context_rotations_count = Number(rt.context_rotations_count || 0) + 1;
+      rt.pending_context_rotation = {
+        scheduled_at: nowIso,
+        scheduled_by: actor.id,
+        prev_session_id: prevSid,
+        prev_context_used: prevCtx,
+        reason,
+        manual: true,
+        session_cleared: true,
+      };
+      if (rt.token_breakdown && typeof rt.token_breakdown === 'object') {
+        rt.token_breakdown = { ...rt.token_breakdown, context_used: 0 };
+      }
+      const sumTxt = `已执行上下文瘦身轮换（原会话 ${prevSid || '无'} · ${prevCtx > 0 ? `${Math.round(prevCtx / 1000)}K` : '—'}），下轮将自动在洁净新会话中续跑`;
+      const b2 = await one(
+        `UPDATE tuning_branches SET session_id=NULL, session_url=NULL, runtime_context_json=$2, last_summary=$3, updated_at=now() WHERE id=$1 RETURNING *`,
+        [b.id, JSON.stringify(rt), sumTxt],
+        cx,
+      );
+      await emitTuningEvent(cx, workflow, actor.id, b.branch_key, 'context_rotated', sumTxt, { prev_session_id: prevSid, prev_context_used: prevCtx, reason });
+      return { workflow, branch: b2, mode: 'rotated_immediately' };
+    }
+
+    if (action === 'force_closeout') {
+      ensure(
+        ['running', 'paused'].includes(workflow.status),
+        'INVALID_STATE',
+        `当前工作流状态为 ${workflow.status}，仅运行中或已暂停的工作流可执行强制封版收尾`,
+        409,
+      );
+      const mode = z.enum(['pack_and_close', 'complete_now']).default('pack_and_close').parse(rawInput.mode || 'pack_and_close');
+      const reason = String(rawInput.reason || '').trim();
+      ensure(reason.length >= 4, 'REASON_REQUIRED', '请填写强制封版收尾原因（至少 4 个字符）', 400);
+      const freshSession = rawInput.fresh_session !== false;
+      const ownerKey = String(rawInput.owner_branch_key || 'lead').trim() || 'lead';
+      const nowIso = new Date().toISOString();
+
+      // 1. Pick locked candidate: explicit candidate_experiment_id -> else best accuracy_ok experiment on current version (including diagnostic_only!) -> else current_best_json
+      const requestedCandId = rawInput.candidate_experiment_id ? String(rawInput.candidate_experiment_id).trim() : '';
+      let chosenExp = null;
+      if (requestedCandId) {
+        chosenExp = await one(
+          `SELECT * FROM tuning_experiments WHERE workflow_id=$1 AND id=$2`,
+          [workflowId, requestedCandId],
+          cx,
+        );
+        ensure(chosenExp, 'CANDIDATE_NOT_FOUND', `未找到指定的候选实验 ${requestedCandId}`, 404);
+      } else {
+        const allVerExps = await many(
+          `SELECT * FROM tuning_experiments
+           WHERE workflow_id=$1 AND objective_version=$2 AND stale_for_objective=false AND accuracy_ok=true
+           ORDER BY COALESCE(throughput_tps, -1) DESC, COALESCE(tpot_ms, 999999999) ASC, COALESCE(ttft_ms, 999999999) ASC, created_at DESC`,
+          [workflowId, workflow.objective_version],
+          cx,
+        );
+        chosenExp = allVerExps[0] || null;
+      }
+      const lockedBest = chosenExp
+        ? {
+            experiment_id: chosenExp.id,
+            branch_key: chosenExp.branch_key,
+            run_label: chosenExp.run_label,
+            ttft_ms: chosenExp.ttft_ms ?? null,
+            tpot_ms: chosenExp.tpot_ms ?? null,
+            throughput_tps: chosenExp.throughput_tps ?? null,
+            accuracy_ok: chosenExp.accuracy_ok === true,
+            accuracy_note: chosenExp.accuracy_note || '',
+            evidence_ref: chosenExp.evidence_ref || '',
+            objective_version: Number(workflow.objective_version || 1),
+            stale_for_objective: false,
+            goal_achieved: true,
+            forced_seal: true,
+            diagnostic_only: false,
+            updated_at: nowIso,
+          }
+        : (workflow.current_best_json && typeof workflow.current_best_json === 'object'
+            ? { ...workflow.current_best_json, goal_achieved: true, forced_seal: true, diagnostic_only: false, updated_at: nowIso }
+            : {});
+
+      // 2. Stop ALL exploration branches safely (preserve BR15/S01 lease safety!)
+      const allBranchesFc = await many(`SELECT * FROM tuning_branches WHERE workflow_id=$1 ORDER BY id FOR UPDATE`, [workflowId], cx);
+      const ownerBranch = allBranchesFc.find(b => b.branch_key === ownerKey)
+        || allBranchesFc.find(b => b.role === 'master' || b.branch_key === 'lead')
+        || allBranchesFc[0];
+      ensure(ownerBranch, 'BRANCH_NOT_FOUND', `未找到负责封版收尾的分支 ${ownerKey}`, 404);
+
+      const stoppedBranches = [];
+      let totalStoppingLeases = 0;
+      let totalReleasedLeases = 0;
+      for (const brFc of allBranchesFc) {
+        const isKeepOwnerForPack = mode === 'pack_and_close' && brFc.id === ownerBranch.id;
+        if (isKeepOwnerForPack) {
+          await supersedeExecutionDispatches(cx, workflowId, brFc.branch_key);
+          continue;
+        }
+        if (['cancelled', 'completed'].includes(brFc.status)) continue;
+        const inFlightDisps = await many(
+          `SELECT id FROM tuning_dispatches WHERE workflow_id=$1 AND branch_key=$2 AND status='claimed' AND action IN ('dsh_turn','handoff_resume')`,
+          [workflowId, brFc.branch_key],
+          cx,
+        );
+        const hasInFlightLlm = brFc.status === 'running' || inFlightDisps.length > 0;
+        const stopRes = await transitionBranchLeasesOnStop(cx, workflowId, brFc, {
+          hasInFlightLlm,
+          mode: 'cancel',
+          reason: `强制封版收尾：${reason}`,
+        });
+        totalReleasedLeases += stopRes.released.length;
+        totalStoppingLeases += stopRes.stopping.length;
+        await supersedeExecutionDispatches(cx, workflowId, brFc.branch_key);
+        const hasRemainingLeases = stopRes.stopping.length > 0 || stopRes.quarantined.length > 0;
+        const nextBrStatus = stopRes.stale_job_quarantined ? 'quarantined' : 'cancelled';
+        const stopMsg = `[人工强制封版收尾] 已中止探索分支，禁止继续新实验：${reason}`;
+        const bStopped = await one(
+          `UPDATE tuning_branches
+           SET status=$2, epoch=epoch+1,
+               quarantine_reason=CASE WHEN $2='quarantined' THEN $4 ELSE NULL END,
+               current_resource_node=CASE WHEN $3 THEN current_resource_node ELSE NULL END,
+               last_summary=$5, updated_at=now()
+           WHERE id=$1 RETURNING *`,
+          [brFc.id, nextBrStatus, hasRemainingLeases, stopRes.quarantine_reason || null, stopMsg],
+          cx,
+        );
+        if (hasInFlightLlm && brFc.session_id) {
+          await enqueueDispatch(cx, workflow, workflow.task_number, bStopped, 'cancel_trial', { reason: stopMsg });
+        }
+        await reconcileOpenWaitsTx(cx, workflow, { cancelledBranchKey: brFc.branch_key, actorId: actor.id, reason: stopMsg });
+        stoppedBranches.push(brFc.branch_key);
+      }
+
+      // 3. Build waiver & forced_closeout_lock (blocks any future exploration dispatch/split!)
+      const eligFc = await computeAcceptanceEligibility(cx, workflowId, workflow.objective_version);
+      const waiverFc = {
+        waived_by: actor.id,
+        reason,
+        criteria: [mode === 'complete_now' ? '人工强制封版直接结项（跳过复现打包）' : '人工强制封版收尾（停止探索并基于锁定候选单轮打包）'],
+        objective_version: workflow.objective_version,
+        candidate_experiment_id: lockedBest?.experiment_id ? String(lockedBest.experiment_id) : null,
+        candidate_run_label: lockedBest?.run_label || null,
+        candidate_metrics: lockedBest?.experiment_id ? {
+          ttft_ms: lockedBest.ttft_ms ?? null,
+          tpot_ms: lockedBest.tpot_ms ?? null,
+          throughput_tps: lockedBest.throughput_tps ?? null,
+        } : null,
+        verified_experiments_count: eligFc.verified_count,
+        exploratory_experiments_count: eligFc.exploratory_count,
+        eligibility_fingerprint: eligFc.eligibility_fingerprint,
+        waive_closeout: mode === 'complete_now',
+        forced_closeout: true,
+        waived_at: nowIso,
+      };
+      const forcedLock = {
+        locked: true,
+        mode,
+        owner_branch_key: ownerBranch.branch_key,
+        candidate_experiment_id: lockedBest?.experiment_id || null,
+        candidate_run_label: lockedBest?.run_label || null,
+        locked_by: actor.id,
+        locked_at: nowIso,
+        reason,
+      };
+      const nextObjFc = { ...(workflow.objective_json || {}), forced_closeout_lock: forcedLock };
+      const nextGsFc = {
+        ...(workflow.guardrail_state || {}),
+        ...(workflow.guardrail_state?.plateau_alert ? { plateau_alert: { ...workflow.guardrail_state.plateau_alert, active: false, resolved_by: 'force_closeout', resolved_at: nowIso } } : {}),
+      };
+
+      if (mode === 'complete_now') {
+        const existingCo = workflow.closeout_json && typeof workflow.closeout_json === 'object' ? workflow.closeout_json : null;
+        const preserveCompletedCo = Boolean(
+          existingCo?.status === 'completed'
+          && Number(existingCo.objective_version || 0) === Number(workflow.objective_version || 1)
+          && (!lockedBest?.experiment_id || String(existingCo.candidate_experiment_id || '') === String(lockedBest.experiment_id)),
+        );
+        const nextCoDone = preserveCompletedCo
+          ? {
+              ...existingCo,
+              forced_completed_by: actor.id,
+              forced_completed_at: nowIso,
+              forced_reason: reason,
+            }
+          : {
+              ...(existingCo || {}),
+              status: 'waived_by_force_closeout',
+              objective_version: Number(workflow.objective_version || 1),
+              candidate_experiment_id: lockedBest?.experiment_id || null,
+              candidate_run_label: lockedBest?.run_label || null,
+              forced_completed_by: actor.id,
+              forced_completed_at: nowIso,
+              forced_reason: reason,
+            };
+        const waiverFcDone = preserveCompletedCo
+          ? { ...waiverFc, waive_closeout: false, criteria: ['人工强制封版结项（保留已完成交付收尾与复现包归档）'] }
+          : waiverFc;
+        const ovFindingsDone = await many(
+          `SELECT id, overseer_member_id, target_scope, category, severity, title, status, resolved_by, resolved_at
+           FROM tuning_oversight_findings WHERE workflow_id=$1 AND objective_version=$2 ORDER BY created_at DESC`,
+          [workflowId, workflow.objective_version],
+          cx,
+        );
+        const forcedDeliverySnap = {
+          submission_id: randomUUID(),
+          submitted_by: actor.id,
+          submitted_at: nowIso,
+          reviewed_by: actor.id,
+          reviewed_at: nowIso,
+          decision: 'accepted',
+          forced_completed: true,
+          summary: reason,
+          goal_met: false,
+          waived: true,
+          closeout_completed: preserveCompletedCo,
+          closeout_waived: !preserveCompletedCo,
+          objective_version: workflow.objective_version,
+          snapshot: {
+            objective_version: workflow.objective_version,
+            objective: nextObjFc,
+            candidate: lockedBest,
+            experiment_id: lockedBest?.experiment_id ?? null,
+            branch_key: lockedBest?.branch_key ?? null,
+            run_label: lockedBest?.run_label ?? null,
+            evidence_ref: lockedBest?.evidence_ref ?? '',
+            waiver: waiverFcDone,
+            closeout: preserveCompletedCo ? nextCoDone : null,
+            closeout_waived: !preserveCompletedCo,
+            forced_completed: true,
+            oversight_summary: {
+              total: ovFindingsDone.length,
+              resolved: ovFindingsDone.filter(f => f.status === 'resolved').length,
+              open_warnings: ovFindingsDone.filter(f => f.severity === 'warning' && ['open', 'acknowledged'].includes(f.status)).length,
+              findings: ovFindingsDone,
+            },
+            verified_experiments_count: eligFc.verified_count,
+            exploratory_experiments_count: eligFc.exploratory_count,
+            frozen_at: nowIso,
+          },
+        };
+        const wfDone = await one(
+          `UPDATE tuning_workflows
+           SET status='completed', stage='completed', objective_json=$2, current_best_json=$3,
+               waiver_json=$4, closeout_json=$5, guardrail_state=$6, delivery_review_json=$7, updated_at=now()
+           WHERE id=$1 RETURNING *`,
+          [workflowId, JSON.stringify(nextObjFc), JSON.stringify(lockedBest), JSON.stringify(waiverFcDone), JSON.stringify(nextCoDone), JSON.stringify(nextGsFc), JSON.stringify(forcedDeliverySnap)],
+          cx,
+        );
+        await cx.query(`UPDATE tasks SET status='done', updated_at=now() WHERE id=$1 AND status <> 'done'`, [workflow.task_id]);
+        await emitTuningEvent(cx, wfDone, actor.id, 'lead', 'force_closeout_completed',
+          `已强制封版并直接结项（锁定候选：${lockedBest?.run_label || '当前进展'}${preserveCompletedCo ? ` · 已完整保留 rev ${nextCoDone.revision || 1} 复现包归档` : ''}；已中止 ${stoppedBranches.length} 个探索分支，释放 ${totalReleasedLeases} 卡${totalStoppingLeases > 0 ? `，${totalStoppingLeases} 卡等待在途作业退出` : ''}）：${reason}`,
+          { mode, locked_best: lockedBest, preserved_closeout: preserveCompletedCo, stopped_branches: stoppedBranches, released_leases: totalReleasedLeases, stopping_leases: totalStoppingLeases });
+        return {
+          workflow: wfDone,
+          mode,
+          locked_candidate: lockedBest,
+          preserved_closeout: preserveCompletedCo,
+          stopped_branches: stoppedBranches,
+          released_leases: totalReleasedLeases,
+          stopping_leases: totalStoppingLeases,
+          dispatched: null,
+        };
+      }
+
+      // mode === 'pack_and_close': 1-shot clean closeout packaging turn (with optional fresh clean session!)
+      const ownerRt = (ownerBranch.runtime_context_json && typeof ownerBranch.runtime_context_json === 'object')
+        ? { ...ownerBranch.runtime_context_json }
+        : {};
+      let prevOwnerSid = ownerBranch.session_id || null;
+      if (freshSession && prevOwnerSid) {
+        const baselines = (ownerRt.session_token_baselines && typeof ownerRt.session_token_baselines === 'object') ? { ...ownerRt.session_token_baselines } : {};
+        if (baselines[prevOwnerSid] == null) {
+          const syncedTok = Math.max(Number(ownerRt.codex_total_tokens_synced || 0), Number(ownerBranch.tokens_used || 0));
+          if (syncedTok > 0) baselines[prevOwnerSid] = syncedTok;
+        }
+        const rotated = Array.isArray(ownerRt.rotated_sessions) ? ownerRt.rotated_sessions.slice(-19) : [];
+        rotated.push({ session_id: prevOwnerSid, context_used: Number(ownerRt.token_breakdown?.context_used || 0), rotated_at: nowIso, reason: 'force_closeout_fresh_session' });
+        ownerRt.session_token_baselines = baselines;
+        ownerRt.rotated_sessions = rotated;
+        ownerRt.context_rotations_count = Number(ownerRt.context_rotations_count || 0) + 1;
+        if (ownerRt.token_breakdown && typeof ownerRt.token_breakdown === 'object') {
+          ownerRt.token_breakdown = { ...ownerRt.token_breakdown, context_used: 0 };
+        }
+      }
+      delete ownerRt.pending_context_rotation;
+      delete ownerRt.pause_origin;
+      const nextCoPack = mergeCloseoutPayload(
+        {},
+        { owner_branch_key: ownerBranch.branch_key },
+        { ...workflow, objective_json: nextObjFc, current_best_json: lockedBest },
+        lockedBest,
+        actor,
+        { nextStatus: 'in_progress' },
+      );
+      nextCoPack.forced_closeout = true;
+      nextCoPack.forced_reason = reason;
+      nextCoPack.dispatch_attempt = 1;
+      const wfRulesPack = resolveWorkflowRules({ ...workflow, objective_json: nextObjFc }, workflow.task_number);
+      const packPrompt = [
+        `【🛑 人工强制封版收尾指令（单轮洁净封版 · 严禁继续探索或开任何新实验）· TASK-${workflow.task_number} · 目标 v${workflow.objective_version}】`,
+        `操作人 @${actor.id} 已下达强制封版指令：${reason}`,
+        `系统已中止全部探索子分支（${stoppedBranches.join(', ') || '无'}）并锁定最终交付候选：`,
+        `- workflow_id: ${workflow.id}`,
+        `- expected_objective_version: ${workflow.objective_version}`,
+        `- expected_candidate_id: ${lockedBest?.experiment_id || '无'}`,
+        `- expected_closeout_revision: ${Number(nextCoPack.revision || 0)}`,
+        `- 锁定候选: ${lockedBest?.run_label || '当前最优成果'}（来源分支: ${lockedBest?.branch_key || ownerBranch.branch_key}）`,
+        `- 指标: TTFT=${lockedBest?.ttft_ms ?? '—'}ms / TPOT=${lockedBest?.tpot_ms ?? '—'}ms / TPS=${lockedBest?.throughput_tps ?? '—'} tok/s`,
+        `- 证据路径: ${lockedBest?.evidence_ref || '请直接读取落盘根目录中该候选记录'}`,
+        `- 统一落盘根目录: ${wfRulesPack.storage_root}/`,
+        `【铁律 · 省 Token 单轮直出】`,
+        `1. **严禁**启动任何新的调优实验、**严禁**重新跑多轮冷窗稳态复测、**严禁**扫描历史探索分支目录；`,
+        `2. 直接基于上述已锁定候选的现存补丁/镜像/脚本与日志，整理最终交付说明（Markdown 成果总结 + 复现命令 + SHA256），然后直接调用 MCP \`tuning_closeout_complete(workflow_id="${workflow.id}", expected_objective_version=${workflow.objective_version}${lockedBest?.experiment_id ? `, expected_candidate_id="${lockedBest.experiment_id}"` : ''}, expected_closeout_revision=${Number(nextCoPack.revision || 0)}, ...)\` 完成回填；`,
+        `3. 回填后即可交由人工一键验收结项。`,
+      ].join('\n');
+
+      const ownerSummaryPack = `已进入强制封版收尾（锁定候选：${lockedBest?.run_label || '当前最优'}${freshSession ? ' · 已切换洁净新会话省 Token' : ''}）：仅执行单轮复现包与报告整理，禁止再开新实验`;
+      const ownerUpdated = await one(
+        `UPDATE tuning_branches
+         SET status='running', epoch=epoch+1, quarantine_reason=NULL,
+             session_id=CASE WHEN $4::boolean THEN NULL ELSE session_id END,
+             session_url=CASE WHEN $4::boolean THEN NULL ELSE session_url END,
+             runtime_context_json=$2, last_summary=$3, updated_at=now()
+         WHERE id=$1 RETURNING *`,
+        [ownerBranch.id, JSON.stringify(ownerRt), ownerSummaryPack, Boolean(freshSession)],
+        cx,
+      );
+      const wfPack = await one(
+        `UPDATE tuning_workflows
+         SET status='running', stage='delivery_closeout', objective_json=$2, current_best_json=$3,
+             waiver_json=$4, closeout_json=$5, guardrail_state=$6, updated_at=now()
+         WHERE id=$1 RETURNING *`,
+        [workflowId, JSON.stringify(nextObjFc), JSON.stringify(lockedBest), JSON.stringify(waiverFc), JSON.stringify(nextCoPack), JSON.stringify(nextGsFc)],
+        cx,
+      );
+      const packDispatch = await enqueueDispatch(cx, wfPack, workflow.task_number, ownerUpdated, 'dsh_turn', {
+        dsh_prompt: packPrompt,
+        prompt: packPrompt,
+        run_label: `🛑 强制封版收尾 · ${lockedBest?.run_label || `v${workflow.objective_version}`}`.slice(0, 140),
+        objective_version: workflow.objective_version,
+        candidate_experiment_id: lockedBest?.experiment_id || null,
+        closeout_mode: true,
+        forced_closeout: true,
+        ...(freshSession ? {
+          force_new_session: true,
+          session_rotation_index: Number(ownerRt.context_rotations_count || 1),
+          ...(prevOwnerSid ? { rotated_from_session_id: prevOwnerSid } : {}),
+        } : {}),
+        dedupe_suffix: `fco-${Date.now().toString(36)}`,
+      });
+      await emitTuningEvent(cx, wfPack, actor.id, ownerUpdated.branch_key, 'force_closeout_started',
+        `已启动强制封版收尾（锁定候选：${lockedBest?.run_label || '当前最优'}；已中止 ${stoppedBranches.length} 个探索分支${freshSession ? '；已切洁净新会话' : ''}）：${reason}`,
+        { mode, locked_best: lockedBest, stopped_branches: stoppedBranches, owner_branch_key: ownerUpdated.branch_key, fresh_session: freshSession, dispatch_id: packDispatch?.id || null });
+      return {
+        workflow: wfPack,
+        mode,
+        locked_candidate: lockedBest,
+        stopped_branches: stoppedBranches,
+        released_leases: totalReleasedLeases,
+        stopping_leases: totalStoppingLeases,
+        dispatched: packDispatch,
+        fresh_session_rotated: freshSession && Boolean(prevOwnerSid),
       };
     }
 
@@ -9377,8 +11242,12 @@ export async function executeControlAction(actor, workflowId, rawInput) {
           '子任务遇到阻塞请先调用 tuning_ask(..., to_branch="lead") 上报主控裁决，由主控穷尽自愈后再决定是否向人工 (to_branch="human") 升级确认',
           400,
         );
-        // AR06 & AR10: Enforce self-healing proof across ALL kinds targeting 'human' via MCP, EXCEPT genuine business/permission decisions!
-        const isDirectDecisionCategory = escalationCategory === 'business_decision' || escalationCategory === 'permission_required';
+        // AR06 & AR10 & BR12: Enforce self-healing proof across ALL kinds targeting 'human' via MCP, EXCEPT genuine business/permission decisions!
+        const looksGenuineDecisionWithoutCrash = !/(?:traceback|exception|keyerror|importerror|syntaxerror|segfault|oom|exit\s*[=:：]?\s*[1-9]|报错|崩溃|异常|编译失败|容器启动失败|依赖缺失)/i.test(question)
+          && /(?:请确认|请拍板|授权|开通权限|预算|付费|额度|配额|验收口径|二选一|采用哪个方案|是否允许|业务选择|approval|permission|billing|quota|budget)/i.test(question);
+        const isDirectDecisionCategory = escalationCategory === 'business_decision'
+          || escalationCategory === 'permission_required'
+          || (escalationCategory === '' && looksGenuineDecisionWithoutCrash);
         if (actor?.source === 'mcp' && effectiveKind !== 'auto_stall_escalation' && effectiveKind !== 'session_input_required' && !isDirectDecisionCategory) {
           validatedAttemptedFixes = validateEngineeringSelfHealingAttempts(rawAttemptedFixes);
           ensure(
@@ -9426,6 +11295,7 @@ export async function executeControlAction(actor, workflowId, rawInput) {
         ensure(!cycle, 'WAIT_CYCLE_DETECTED', `检测到跨分支等待环路 (${cycle?.join(' -> ')})，已拦截以防死锁`, 409, { cycle });
       }
       const waitMeta = {
+        objective_version: Number(workflow.objective_version || 1),
         ...(resourceHint ? { resource_hint: resourceHint } : {}),
         ...(validatedAttemptedFixes.length ? { attempted_fixes: validatedAttemptedFixes } : {}),
         ...(escalationCategory ? { escalation_category: escalationCategory } : {}),
@@ -9640,6 +11510,15 @@ export async function executeControlAction(actor, workflowId, rawInput) {
       assertWorkflowExecutable(workflow, b, '下发推理指令');
       await assertBranchNotQuarantined(cx, workflowId, b, '下发推理指令');
       await assertBranchNotStopping(cx, workflowId, b, '下发推理指令');
+      const fcLock = workflow.objective_json?.forced_closeout_lock;
+      if (fcLock?.locked === true && rawInput.closeout_mode !== true && b.branch_key !== (fcLock.owner_branch_key || 'lead')) {
+        ensure(
+          false,
+          'FORCED_CLOSEOUT_LOCKED',
+          `工作流已进入人工强制封版收尾阶段（锁定候选：${fcLock.candidate_run_label || '当前最优'}），禁止继续向探索分支 ${b.branch_key} 派发新实验`,
+          409,
+        );
+      }
       // H03: Lock dispatch_dsh to operator's observed objective_version AND branch epoch (400 if omitted, 409 if stale)!
       ensure(
         rawInput.expected_objective_version != null,
@@ -9669,8 +11548,44 @@ export async function executeControlAction(actor, workflowId, rawInput) {
       );
       const dshPrompt = String(rawInput.prompt || '').trim();
       ensure(dshPrompt.length >= 1, 'PROMPT_REQUIRED', '请提供推理/分析指令', 400);
-      // AR03: Prevent mechanical identical-prompt dispatch repetition when branch already has >= 2 consecutive no-progress rounds without new evidence!
-      const promptHash = createHash('sha256').update(dshPrompt.replace(/\s+/g, ' ').trim()).digest('hex').slice(0, 16);
+      // AR03 & BR13: Strip cosmetic round-number/ordinal filler so renumbering "第1轮 -> 第2轮" is STILL caught as duplicate,
+      // while real changes to referenced local input files, hypothesis, input_digest, change_summary, or retest_reason pass cleanly!
+      const stripDispatchCosmetics = (txt) => String(txt || '')
+        .replace(/第\s*\d+\s*[轮次遍回步]/g, '')
+        .replace(/\b(?:round|attempt|try|iter|iteration|run|batch|retry)\s*#?\s*\d+\b/gi, '')
+        .replace(/(?:重试|再次尝试|批次)\s*#?\s*\d+/g, '')
+        .replace(/20\d{2}[-/]\d{2}[-/]\d{2}[T\s]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?Z?/g, '')
+        .replace(/[\s，,。；;：:！!？?·\-_]+/g, ' ')
+        .trim()
+        .toLowerCase();
+      const referencedFileDigests = [];
+      const seenRefFiles = new Set();
+      const fileTokenRe = /(?:^|[\s"'`（(])((?:\/|\.{1,2}\/)?[A-Za-z0-9_.\-/]+\.(?:csv|tsv|json|jsonl|ya?ml|py|sh|txt|log|sql|mjs|js|ts|toml|ini|cfg|conf|md))(?=$|[\s"'`）),，。；;])/gi;
+      let fm;
+      while ((fm = fileTokenRe.exec(dshPrompt)) !== null && referencedFileDigests.length < 6) {
+        const relTok = String(fm[1] || '').trim();
+        if (!relTok || seenRefFiles.has(relTok) || relTok.includes('..')) continue;
+        seenRefFiles.add(relTok);
+        try {
+          const absCandidate = path.resolve(relTok);
+          if (fs.existsSync(absCandidate) && fs.statSync(absCandidate).isFile() && fs.statSync(absCandidate).size <= 8 * 1024 * 1024) {
+            const fh = createHash('sha256').update(fs.readFileSync(absCandidate)).digest('hex').slice(0, 16);
+            referencedFileDigests.push(`${relTok}:${fh}`);
+          }
+        } catch { /* ignore unreadable path */ }
+      }
+      const structuredContextSig = [
+        String(rawInput.hypothesis || '').trim(),
+        String(rawInput.input_digest || '').trim(),
+        String(rawInput.change_summary || '').trim(),
+        String(rawInput.retest_reason || '').trim(),
+        String(rawInput.related_failure_id || '').trim(),
+        ...referencedFileDigests.sort(),
+      ].filter(Boolean).join('|');
+      const promptHash = createHash('sha256')
+        .update(`${stripDispatchCosmetics(dshPrompt)}||${structuredContextSig}`)
+        .digest('hex')
+        .slice(0, 16);
       const prevPromptHash = String(b.runtime_context_json?.last_dispatched_prompt_hash || '');
       const prevPromptRepeatCnt = Number(b.runtime_context_json?.same_prompt_repeat_count || 0);
       if (
@@ -9683,7 +11598,7 @@ export async function executeControlAction(actor, workflowId, rawInput) {
         ensure(
           false,
           'DUPLICATE_HYPOTHESIS_DISPATCH',
-          `分支 ${b.branch_key} 已连续 ${b.no_progress_rounds} 轮无进展且本条派发指令与上一轮完全重复；请说明本轮要区分的新假设/新变量、改动代码或配置后再派发（改动后的复验或换新指令可正常下发）。`,
+          `分支 ${b.branch_key} 已连续 ${b.no_progress_rounds} 轮无进展且本条派发指令与上一轮完全重复（仅修改轮次编号不构成新假设）；请说明本轮要区分的新假设/新变量、更新输入文件或改动代码/配置后再派发（改动后的复验或换新指令可正常下发）。`,
           409,
           { branch_key: b.branch_key, no_progress_rounds: b.no_progress_rounds },
         );
@@ -9703,16 +11618,78 @@ export async function executeControlAction(actor, workflowId, rawInput) {
         last_dispatched_prompt_hash: promptHash,
         same_prompt_repeat_count: prevPromptHash === promptHash ? (prevPromptRepeatCnt + 1) : 1,
       };
+      // Context Auto-Rotation (Feature 2): when branch is cleanly idle and context exceeded threshold (or manual rotation requested),
+      // rotate to a fresh clean session with a compact handoff capsule so cached context stops snowballing!
+      let finalDshPrompt = dshPrompt;
+      let rotatedSessionNow = false;
+      let rotatedOldSid = null;
+      const pendingRot = nextDispRt.pending_context_rotation;
+      if (b.status === 'idle' && (pendingRot || rawInput.force_fresh_session === true)) {
+        const nowRotIso = new Date().toISOString();
+        const oldSid = pendingRot?.prev_session_id || b.session_id || null;
+        rotatedOldSid = oldSid;
+        const oldCtx = Number(pendingRot?.prev_context_used || nextDispRt.token_breakdown?.context_used || 0);
+        const baselines = (nextDispRt.session_token_baselines && typeof nextDispRt.session_token_baselines === 'object') ? { ...nextDispRt.session_token_baselines } : {};
+        if (oldSid && baselines[oldSid] == null) {
+          const syncedTok = Math.max(Number(nextDispRt.codex_total_tokens_synced || 0), Number(b.tokens_used || 0));
+          if (syncedTok > 0) baselines[oldSid] = syncedTok;
+        }
+        nextDispRt.session_token_baselines = baselines;
+        if (!pendingRot?.session_cleared) {
+          const rotList = Array.isArray(nextDispRt.rotated_sessions) ? nextDispRt.rotated_sessions.slice(-19) : [];
+          if (oldSid) rotList.push({ session_id: oldSid, context_used: oldCtx, rotated_at: nowRotIso, reason: pendingRot?.reason || 'context_threshold_exceeded' });
+          nextDispRt.rotated_sessions = rotList;
+          nextDispRt.context_rotations_count = Number(nextDispRt.context_rotations_count || 0) + 1;
+        }
+        if (nextDispRt.token_breakdown && typeof nextDispRt.token_breakdown === 'object') {
+          nextDispRt.token_breakdown = { ...nextDispRt.token_breakdown, context_used: 0 };
+        }
+        delete nextDispRt.pending_context_rotation;
+        const recentExpsRot = await many(
+          `SELECT run_label, branch_key, ttft_ms, tpot_ms, throughput_tps, accuracy_ok, evidence_ref
+           FROM tuning_experiments WHERE workflow_id=$1 AND objective_version=$2 AND stale_for_objective=false
+           ORDER BY created_at DESC LIMIT 3`,
+          [workflowId, workflow.objective_version],
+          cx,
+        );
+        const wfRulesRot = resolveWorkflowRules(workflow, workflow.task_number);
+        const bestRot = workflow.current_best_json && typeof workflow.current_best_json === 'object' ? workflow.current_best_json : null;
+        const rotCapsule = [
+          `【🧹 上下文自动瘦身轮换 · 洁净新会话续跑】`,
+          `原会话 ${oldSid || '上一会话'} 上下文已达 ${oldCtx > 0 ? `${Math.round(oldCtx / 1000)}K` : '阈值'}，为避免重复缓存重读消耗 Token，系统已自动切换至洁净新会话。请直接基于以下紧凑交接摘要执行本轮指令，严禁全量重读历史日志：`,
+          `- 任务目标：${String(workflow.objective_json?.goal_prompt || workflow.title || '').slice(0, 600)}`,
+          `- 统一落盘目录：${wfRulesRot.storage_root}/`,
+          ...(bestRot?.run_label ? [`- 当前最优候选：${bestRot.run_label}（TTFT=${bestRot.ttft_ms ?? '—'}ms / TPOT=${bestRot.tpot_ms ?? '—'}ms / TPS=${bestRot.throughput_tps ?? '—'} / 证据=${bestRot.evidence_ref || '无'}）`] : []),
+          ...(recentExpsRot.length ? [`- 最近 ${recentExpsRot.length} 轮实验：\n${recentExpsRot.map(e => `  • [${e.branch_key}] ${e.run_label} (TPS=${e.throughput_tps ?? '—'}, TTFT=${e.ttft_ms ?? '—'}, acc=${e.accuracy_ok}, ref=${e.evidence_ref || '无'})`).join('\n')}`] : []),
+          ...(b.last_summary ? [`- 本分支上一轮收尾摘要：${String(b.last_summary).slice(0, 400)}`] : []),
+          `--- 本轮指令 ---`,
+        ].join('\n');
+        finalDshPrompt = `${rotCapsule}\n${dshPrompt}`;
+        rotatedSessionNow = true;
+      }
       const bRunning = await one(
-        `UPDATE tuning_branches SET status='running', runtime_context_json=$2, updated_at=now() WHERE id=$1 RETURNING *`,
+        rotatedSessionNow
+          ? `UPDATE tuning_branches SET status='running', session_id=NULL, session_url=NULL, runtime_context_json=$2, updated_at=now() WHERE id=$1 RETURNING *`
+          : `UPDATE tuning_branches SET status='running', runtime_context_json=$2, updated_at=now() WHERE id=$1 RETURNING *`,
         [b.id, JSON.stringify(nextDispRt)],
         cx,
       );
+      if (rotatedSessionNow) {
+        await emitTuningEvent(cx, workflow, actor.id, b.branch_key, 'context_rotated',
+          `分支 ${b.branch_key} 已自动瘦身轮换至洁净新会话（累计第 ${nextDispRt.context_rotations_count} 次轮换）`,
+          { context_rotations_count: nextDispRt.context_rotations_count });
+      }
       const dispatch = await enqueueDispatch(cx, workflow, workflow.task_number, bRunning, 'dsh_turn', {
-        dsh_prompt: dshPrompt,
-        prompt: dshPrompt,
+        dsh_prompt: finalDshPrompt,
+        prompt: finalDshPrompt,
         run_label: runLabel,
         delegated_a2a: Boolean(activeBranchGrant),
+        ...(rotatedSessionNow ? {
+          context_rotated: true,
+          force_new_session: true,
+          session_rotation_index: Number(nextDispRt.context_rotations_count || 1),
+          ...(rotatedOldSid ? { rotated_from_session_id: rotatedOldSid } : {}),
+        } : {}),
         ...(rawInput.steer_now === true ? { steer_now: true } : {}),
         ...(rawInput.silence_pulse_stage != null ? { silence_pulse_stage: Number(rawInput.silence_pulse_stage) } : {}),
         dedupe_suffix: 'dsh-' + randomUUID().slice(0, 8),
@@ -10112,7 +12089,86 @@ export async function executeControlAction(actor, workflowId, rawInput) {
       );
 
       let dispatch = null;
-      if (!shouldStayPaused && workflow.status === 'running' && (nextStatus === 'running' || nextStatus === 'idle' || nextStatus === 'waiting_answer')) {
+      let workflowAfterHo = workflow;
+      const isDualAuditHo = workflow.objective_json?.workflow_mode === 'dual_audit'
+        && (b2.branch_key === 'dev' || b2.branch_key === 'audit')
+        && workflow.objective_json?.dual_loop;
+      if (isDualAuditHo) {
+        const curDual = { ...workflow.objective_json.dual_loop };
+        const isPeer = isDualPeerMode(curDual);
+        const isTargetActivePhase = isPeer
+          ? (curDual.state === 'collaborating' && (b2.branch_key === 'dev' || Boolean(curDual.current_delivery?.full_text)))
+          : ((b2.branch_key === 'dev' && curDual.state === 'waiting_dev')
+              || (b2.branch_key === 'audit' && curDual.state === 'waiting_audit'));
+        if (!shouldStayPaused && workflow.status === 'running') {
+          if (autoResume && isTargetActivePhase) {
+            // T08: Carry the pending turn context & delivery binding into the new harness so alternation continues seamlessly!
+            const devBrHo = b2.branch_key === 'audit'
+              ? await one(`SELECT * FROM tuning_branches WHERE workflow_id=$1 AND branch_key='dev'`, [workflowId], cx)
+              : null;
+            const pendingPrompt = b2.branch_key === 'audit' && curDual.current_delivery?.full_text
+              ? (isPeer
+                  ? buildDualAuditPeerMessage(workflow, curDual, devBrHo || b2, curDual.current_delivery.full_text, Number(curDual.submission_count || curDual.round || 1))
+                  : buildDualAuditHandoffMessage(workflow, curDual, devBrHo || b2, curDual.current_delivery.full_text))
+              : handoffPrompt;
+            const mergedHoPrompt = b2.branch_key === 'audit' && curDual.current_delivery?.full_text
+              ? `${handoffPrompt}\n\n${pendingPrompt}`
+              : (isPeer && b2.branch_key === 'dev'
+                  ? `${handoffPrompt}\n\n${buildDualDevGoalObjective(workflow, curDual)}`
+                  : handoffPrompt);
+            const useGoalOnNewDev = isPeer && b2.branch_key === 'dev' && curDual.dev_goal_mode !== false && ['agy', 'codex'].includes(String(toHarness));
+            dispatch = await enqueueDispatch(cx, workflow, workflow.task_number, b2, 'handoff_resume', {
+              note: `无感切换 ${fromHarness.toUpperCase()} → ${toHarness.toUpperCase()}${agentSwitchTag}: ${reason}`,
+              handoff_capsule: capsule,
+              handoff_prompt: mergedHoPrompt,
+              prompt: mergedHoPrompt,
+              dsh_prompt: mergedHoPrompt,
+              dual_audit_relay: true,
+              dual_peer_mode: isPeer,
+              ...(useGoalOnNewDev ? { goal_mode: true, goal_action: 'set', goal_objective: buildDualDevGoalObjective(workflow, curDual) } : {}),
+              dual_round: Number(curDual.round || 1),
+              dual_direction: b2.branch_key === 'audit' ? 'dev_to_audit' : 'audit_to_dev',
+              is_formal_audit: b2.branch_key === 'audit',
+              dual_delivery_id: curDual.current_delivery?.delivery_id || null,
+              auditor_member_id: b2.branch_key === 'audit' ? (b2.assignee_member_id || workflow.created_by || null) : null,
+              auto_resume: true,
+              dedupe_suffix: 'ho-dual-' + capsule.handoff_id.slice(0, 8),
+            });
+            await cx.query(`UPDATE tuning_branches SET status='running', updated_at=now() WHERE id=$1`, [b2.id]);
+            b2.status = 'running';
+          } else if (!autoResume && isTargetActivePhase) {
+            // T08: When auto_resume=false supersedes the active turn, honestly park dual_loop in 'paused' instead of leaving fake waiting_audit with an empty queue!
+            const nextDualObj = {
+              ...workflow.objective_json,
+              dual_loop: {
+                ...curDual,
+                enabled: false,
+                paused_from_state: curDual.state,
+                pending_dev_output: b2.branch_key === 'audit'
+                  ? (curDual.current_delivery?.full_text || curDual.pending_dev_output || null)
+                  : curDual.pending_dev_output,
+                state: 'paused',
+                last_summary: `第 ${curDual.round}/${curDual.max_rounds} 轮 · ${b2.branch_key === 'audit' ? '审计方' : '开发方'}已切换至 ${toHarness.toUpperCase()}${targetModelTag} 并暂停（点击「恢复交替闭环」可立即用新配置续跑本轮）`,
+              },
+            };
+            workflowAfterHo = await one(
+              `UPDATE tuning_workflows SET status='paused', objective_json=$2, updated_at=now() WHERE id=$1 RETURNING *`,
+              [workflowId, JSON.stringify(nextDualObj)],
+              cx,
+            );
+            await cx.query(`UPDATE tuning_branches SET status='paused', updated_at=now() WHERE id=$1`, [b2.id]);
+            b2.status = 'paused';
+          } else if (nextStatus === 'running' || nextStatus === 'idle' || nextStatus === 'waiting_answer') {
+            dispatch = await enqueueDispatch(cx, workflow, workflow.task_number, b2, 'handoff_resume', {
+              note: `无感切换 ${fromHarness.toUpperCase()} → ${toHarness.toUpperCase()}${agentSwitchTag}: ${reason}`,
+              handoff_capsule: capsule,
+              handoff_prompt: handoffPrompt,
+              auto_resume: nextStatus === 'waiting_answer' ? false : autoResume,
+              dedupe_suffix: 'ho-' + capsule.handoff_id.slice(0, 8),
+            });
+          }
+        }
+      } else if (!shouldStayPaused && workflow.status === 'running' && (nextStatus === 'running' || nextStatus === 'idle' || nextStatus === 'waiting_answer')) {
         dispatch = await enqueueDispatch(cx, workflow, workflow.task_number, b2, 'handoff_resume', {
           note: `无感切换 ${fromHarness.toUpperCase()} → ${toHarness.toUpperCase()}${agentSwitchTag}: ${reason}`,
           handoff_capsule: capsule,
@@ -10168,7 +12224,7 @@ export async function executeControlAction(actor, workflowId, rawInput) {
           hoPost.__postComputeProvisions = [{ workflowId, branchKey: b2.branch_key, force: true }];
         }
       }
-      return { workflow, branch: b2, handoff_capsule: capsule, dispatch, ...hoPost };
+      return { workflow: workflowAfterHo, branch: b2, handoff_capsule: capsule, dispatch, ...hoPost };
     }
 
     if (action === 'update_branch_step') {
@@ -11177,14 +13233,56 @@ export async function executeControlAction(actor, workflowId, rawInput) {
         previous_assignee: b.assignee_member_id || null,
         reopen_on_accept: b.status === 'completed',
       };
+      const isDualAuditReplace = workflow.objective_json?.workflow_mode === 'dual_audit' && b.branch_key === 'audit';
+      let wfAfterDel = workflow;
+      if (isDualAuditReplace && b.codexweb_grant_id) {
+        await revokeGrantTx(b.codexweb_grant_id, actor.id);
+      }
       const b2 = await one(
-        `UPDATE tuning_branches
-         SET delegation_status='pending_acceptance', delegation_json=$2, updated_at=now()
-         WHERE id=$1 RETURNING *`,
+        isDualAuditReplace
+          ? `UPDATE tuning_branches
+             SET delegation_status='pending_acceptance', delegation_json=$2,
+                 assignee_member_id=NULL, codexweb_grant_id=NULL,
+                 target_agent_id=NULL, target_agent_name=NULL, target_agent_kind=NULL, target_agent_owner_id=NULL,
+                 session_id=NULL, session_url=NULL,
+                 status=CASE WHEN status='running' THEN 'idle' ELSE status END,
+                 epoch=epoch+1, updated_at=now()
+             WHERE id=$1 RETURNING *`
+          : `UPDATE tuning_branches
+             SET delegation_status='pending_acceptance', delegation_json=$2, updated_at=now()
+             WHERE id=$1 RETURNING *`,
         [b.id, JSON.stringify(delPayload)],
         cx,
       );
-      await emitTuningEvent(cx, workflow, actor.id, b2.branch_key, 'branch_delegation_requested',
+      if (isDualAuditReplace) {
+        await cx.query(
+          `UPDATE tuning_dispatches SET status='superseded', result_json=COALESCE(result_json,'{}'::jsonb)||$2::jsonb, updated_at=now()
+           WHERE workflow_id=$1 AND branch_key='audit' AND status IN ('pending','claimed')`,
+          [workflowId, JSON.stringify({ superseded_reason: 'dual_auditor_replaced', to_member_id: targetMember.id })],
+        );
+        const curObjD = workflow.objective_json && typeof workflow.objective_json === 'object' ? { ...workflow.objective_json } : {};
+        if (curObjD.dual_loop && typeof curObjD.dual_loop === 'object') {
+          const prevLoop = { ...curObjD.dual_loop };
+          const preservedDeliveryText = prevLoop.current_delivery?.full_text || prevLoop.pending_dev_output || null;
+          const hasWaitingDelivery = Boolean(preservedDeliveryText && ['waiting_audit', 'waiting_accept', 'paused'].includes(prevLoop.state));
+          curObjD.dual_loop = {
+            ...prevLoop,
+            audit_mode: 'colleague',
+            audit_member_id: targetMember.id,
+            pending_dev_output: preservedDeliveryText,
+            state: hasWaitingDelivery ? 'waiting_accept' : prevLoop.state,
+            last_summary: hasWaitingDelivery
+              ? `第 ${prevLoop.round}/${prevLoop.max_rounds} 轮 · 开发方交付已保留，等待新审计同事 @${targetMember.id} 接收邀请后自动接续本轮审查`
+              : `已邀请新审计同事 @${targetMember.id} 接手对抗审计`,
+          };
+          wfAfterDel = await one(
+            `UPDATE tuning_workflows SET objective_json=$2, updated_at=now() WHERE id=$1 RETURNING *`,
+            [workflowId, JSON.stringify(curObjD)],
+            cx,
+          );
+        }
+      }
+      await emitTuningEvent(cx, wfAfterDel, actor.id, b2.branch_key, 'branch_delegation_requested',
         `已向同事 ${targetMember.name} (@${targetMember.id}) 发起子任务${mode === 'transfer' ? '转让' : '派发'}邀请：${b2.branch_key}${note ? `（${note}）` : ''}`,
         delPayload);
       await notify(cx, workflow.task_id, targetMember.id, 'tuning_delegation_invite', `tuning:del:${workflowId}:${b2.branch_key}:${delPayload.delegation_id}`, {
@@ -11196,7 +13294,7 @@ export async function executeControlAction(actor, workflowId, rawInput) {
         message: `同事 @${actor.id} 向您${mode === 'transfer' ? '转让' : '派发'}了 TASK-${workflow.task_number} 的子任务「${b2.branch_key}」，请接收并授权您的 CodexWeb 续跑${note ? `：${note}` : ''}`,
         url: `/tuning/${workflowId}?focus=${encodeURIComponent(b2.branch_key)}`,
       });
-      return { workflow, branch: b2, delegation: delPayload };
+      return { workflow: wfAfterDel, branch: b2, delegation: delPayload };
     }
 
     if (action === 'accept_branch_delegation') {
@@ -11367,23 +13465,82 @@ export async function executeControlAction(actor, workflowId, rawInput) {
           url: `/tuning/${workflowId}?focus=${encodeURIComponent(b2.branch_key)}`,
         });
       }
-      // Dual-Audit auto-relay: if Round 1 dev output was already waiting for colleague auditor acceptance, immediately relay it!
+      // Dual-Audit auto-relay: sync accepted auditor member & immediately relay any preserved pending delivery!
       const dualPostPushes = [];
       let dualRelayDisp = null;
       let workflowForResp = workflow;
-      if (isDualWorkflow && b2.branch_key === 'audit' && workflow.status === 'running') {
-        const curLoop = workflow.objective_json?.dual_loop;
-        if (curLoop?.state === 'waiting_accept' && curLoop.pending_dev_output) {
-          const rOut = await relayDualAuditTurnTx(cx, workflowId, actor.id, {
-            direction: 'dev_to_audit',
-            sourceText: curLoop.pending_dev_output,
-            forceSend: true,
-            triggerSource: 'accept_delegation',
-          });
-          if (rOut?.dispatch) dualRelayDisp = rOut.dispatch;
-          if (rOut?.pushItem) dualPostPushes.push(rOut.pushItem);
-          const wfRefreshed = await one(`SELECT * FROM tuning_workflows WHERE id=$1`, [workflowId], cx);
-          if (wfRefreshed) workflowForResp = { ...wfRefreshed, task_number: workflow.task_number };
+      if (isDualWorkflow && b2.branch_key === 'audit') {
+        const curObjAcc = workflow.objective_json && typeof workflow.objective_json === 'object' ? { ...workflow.objective_json } : {};
+        const curLoop = curObjAcc.dual_loop && typeof curObjAcc.dual_loop === 'object' ? { ...curObjAcc.dual_loop } : null;
+        if (curLoop) {
+          curObjAcc.dual_loop = { ...curLoop, audit_mode: 'colleague', audit_member_id: actor.id };
+          const wfSynced = await one(`UPDATE tuning_workflows SET objective_json=$2, updated_at=now() WHERE id=$1 RETURNING *`, [workflowId, JSON.stringify(curObjAcc)], cx);
+          if (wfSynced) workflowForResp = { ...wfSynced, task_number: workflow.task_number };
+          const pendingDeliveryText = curLoop.pending_dev_output || curLoop.current_delivery?.full_text || '';
+          if (isDualPeerMode(curLoop)) {
+            const pendingList = Array.isArray(curLoop.pending_deliveries) ? curLoop.pending_deliveries : [];
+            const combinedPending = pendingList.length > 0
+              ? pendingList.map(it => `### 里程碑 #${it.seq || 1} (${it.at || ''})\n${it.text || ''}`).join('\n\n---\n\n')
+              : pendingDeliveryText;
+            if (workflow.status === 'running' && combinedPending) {
+              const devBrAcc = await one(`SELECT * FROM tuning_branches WHERE workflow_id=$1 AND branch_key='dev'`, [workflowId], cx);
+              const seqNum = Math.max(1, Number(curLoop.submission_count || curLoop.round || 1));
+              const peerMsg = buildDualAuditPeerMessage(workflowForResp, curObjAcc.dual_loop, devBrAcc || b2, combinedPending, seqNum);
+              const disp = await enqueueDispatch(cx, workflowForResp, workflow.task_number, b2, 'dsh_turn', {
+                dual_audit_relay: true,
+                dual_peer_mode: true,
+                is_formal_audit: true,
+                steer_now: true,
+                dual_round: seqNum,
+                dual_direction: 'dev_to_audit',
+                dual_delivery_id: curLoop.current_delivery?.delivery_id || null,
+                auditor_member_id: actor.id,
+                dsh_prompt: peerMsg,
+                prompt: peerMsg,
+                run_label: `双核实时送审 · 补发已排队里程碑 (#${seqNum})`,
+                dedupe_suffix: `dual-peer-acc-${grantId.slice(0, 8)}`,
+              });
+              dualRelayDisp = disp;
+              if (disp && grantRow) dualPostPushes.push({ grant: grantRow, dispatch: disp });
+              curObjAcc.dual_loop = {
+                ...curObjAcc.dual_loop,
+                state: 'collaborating',
+                pending_deliveries: [],
+                pending_dev_output: null,
+                active_audit_dispatch_id: disp?.id || null,
+                last_summary: `同事 @${actor.id} 已接入审计并自动送达已排队的里程碑 #${seqNum}（开发持续推进，不阻塞）`,
+              };
+              const wfFlushed = await one(`UPDATE tuning_workflows SET objective_json=$2, updated_at=now() WHERE id=$1 RETURNING *`, [workflowId, JSON.stringify(curObjAcc)], cx);
+              if (wfFlushed) workflowForResp = { ...wfFlushed, task_number: workflow.task_number };
+              await cx.query(`UPDATE tuning_branches SET status='running', last_summary=$2, updated_at=now() WHERE id=$1`, [b2.id, `已接入并收到排队里程碑 #${seqNum}，独立核查中`]);
+            } else if (workflow.status === 'running') {
+              const devBrAcc = await one(`SELECT * FROM tuning_branches WHERE workflow_id=$1 AND branch_key='dev'`, [workflowId], cx);
+              if (devBrAcc) {
+                const onlineNotice = `[双核协同就绪提醒] 同事 @${actor.id} 已接受对抗审计邀请并打通独立审计通道。你达到阶段里程碑时可直接调用 \`tuning_dual_send(workflow_id="${workflowId}", to="audit", steer=true, message="...")\` 送审，送审后继续推进无需停机！`;
+                await enqueueDispatch(cx, workflowForResp, workflow.task_number, devBrAcc, 'dsh_turn', {
+                  dual_audit_relay: false,
+                  dual_peer_mode: true,
+                  steer_now: true,
+                  dsh_prompt: onlineNotice,
+                  prompt: onlineNotice,
+                  run_label: `通知开发方：审计同事 @${actor.id} 已就位`,
+                  dedupe_suffix: `dual-auditor-ready-${grantId.slice(0, 8)}`,
+                });
+              }
+            }
+          } else if (workflow.status === 'running' && curLoop.state === 'waiting_accept' && pendingDeliveryText) {
+            const rOut = await relayDualAuditTurnTx(cx, workflowId, actor.id, {
+              direction: 'dev_to_audit',
+              sourceText: pendingDeliveryText,
+              deliveryId: curLoop.current_delivery?.delivery_id || null,
+              forceSend: true,
+              triggerSource: 'accept_delegation',
+            });
+            if (rOut?.dispatch) dualRelayDisp = rOut.dispatch;
+            if (rOut?.pushItem) dualPostPushes.push(rOut.pushItem);
+            const wfRefreshed = await one(`SELECT * FROM tuning_workflows WHERE id=$1`, [workflowId], cx);
+            if (wfRefreshed) workflowForResp = { ...wfRefreshed, task_number: workflow.task_number };
+          }
         }
       }
       // Auto-notify lead coordinator that the delegated worker is now online and ready to receive work via tuning_dispatch_branch!
@@ -11460,16 +13617,44 @@ export async function executeControlAction(actor, workflowId, rawInput) {
         403,
       );
       const reason = String(rawInput.reason || (actor.id === toId ? '同事暂不接收本次委派' : '发起人撤回委派邀请')).trim().slice(0, 400);
+      const isDualAuditDecline = workflow.objective_json?.workflow_mode === 'dual_audit' && b.branch_key === 'audit';
       const nextStatusDel = b.assignee_member_id && b.codexweb_grant_id ? 'accepted' : 'none';
       const b2 = await one(
-        `UPDATE tuning_branches SET delegation_status=$2, delegation_json=$3, updated_at=now() WHERE id=$1 RETURNING *`,
-        [b.id, nextStatusDel, JSON.stringify({ last_declined: { by: actor.id, reason, at: new Date().toISOString() } })],
+        `UPDATE tuning_branches
+         SET delegation_status=$2, delegation_json=$3,
+             epoch=CASE WHEN $4::boolean THEN epoch+1 ELSE epoch END,
+             updated_at=now()
+         WHERE id=$1 RETURNING *`,
+        [b.id, nextStatusDel, JSON.stringify({ last_declined: { by: actor.id, reason, at: new Date().toISOString() } }), isDualAuditDecline],
         cx,
       );
-      if (nextStatusDel === 'none' && !b2.session_id && workflow.status === 'running' && b2.status === 'idle') {
+      let wfAfterDecline = workflow;
+      if (isDualAuditDecline) {
+        // T05: NEVER auto-spawn or fall back to owner's default CodexWeb after colleague declines!
+        // Clear audit_member_id, supersede any queued audit dispatches, keep waiting_accept & notify owner to re-invite or explicitly switch to self-audit.
+        await cx.query(
+          `UPDATE tuning_dispatches SET status='superseded', result_json=COALESCE(result_json,'{}'::jsonb)||$2::jsonb, updated_at=now()
+           WHERE workflow_id=$1 AND branch_key='audit' AND status IN ('pending','claimed')`,
+          [workflowId, JSON.stringify({ superseded_reason: 'dual_auditor_declined', by: actor.id })],
+        );
+        const curObjDec = workflow.objective_json && typeof workflow.objective_json === 'object' ? { ...workflow.objective_json } : {};
+        if (curObjDec.dual_loop && typeof curObjDec.dual_loop === 'object') {
+          const prevL = { ...curObjDec.dual_loop };
+          curObjDec.dual_loop = {
+            ...prevL,
+            audit_mode: 'colleague',
+            audit_member_id: null,
+            pending_dev_output: prevL.current_delivery?.full_text || prevL.pending_dev_output || null,
+            state: nextStatusDel === 'none' ? 'waiting_accept' : prevL.state,
+            last_error: `同事 @${toId || actor.id} 已${actor.id === toId ? '拒绝' : '撤回'}审计邀请（${reason}），请重新邀请其他同事或显式切换为「同账号双核互审」`,
+            last_summary: `审计同事邀请已${actor.id === toId ? '被拒绝' : '撤回'} · 已暂停审计派发，等待重新邀请同事或显式切换同账号互审`,
+          };
+          wfAfterDecline = await one(`UPDATE tuning_workflows SET objective_json=$2, updated_at=now() WHERE id=$1 RETURNING *`, [workflowId, JSON.stringify(curObjDec)], cx);
+        }
+      } else if (nextStatusDel === 'none' && !b2.session_id && workflow.status === 'running' && b2.status === 'idle') {
         await enqueueDispatch(cx, workflow, workflow.task_number, b2, 'spawn_session', { note: '委派邀请已退回，切回工作流默认 CodexWeb 启动' });
       }
-      await emitTuningEvent(cx, workflow, actor.id, b2.branch_key, 'branch_delegation_declined', `子任务 ${b2.branch_key} 委派邀请已${actor.id === toId ? '被同事拒绝' : '撤回'}：${reason}`, { by: actor.id, reason });
+      await emitTuningEvent(cx, wfAfterDecline, actor.id, b2.branch_key, 'branch_delegation_declined', `子任务 ${b2.branch_key} 委派邀请已${actor.id === toId ? '被同事拒绝' : '撤回'}：${reason}`, { by: actor.id, reason });
       if (b.delegation_json?.delegation_id) {
         await cx.query(`UPDATE notifications SET read_at=COALESCE(read_at, now()) WHERE dedupe=$1`, [`tuning:del:${workflowId}:${b2.branch_key}:${b.delegation_json.delegation_id}`]);
       }
@@ -11484,7 +13669,7 @@ export async function executeControlAction(actor, workflowId, rawInput) {
           url: `/tuning/${workflowId}?focus=${encodeURIComponent(b2.branch_key)}`,
         });
       }
-      return { workflow, branch: b2 };
+      return { workflow: wfAfterDecline, branch: b2 };
     }
 
     if (action === 'revoke_branch_delegation') {
@@ -11531,9 +13716,25 @@ export async function executeControlAction(actor, workflowId, rawInput) {
          WHERE workflow_id=$1 AND branch_key=$2 AND status='pending'`,
         [workflowId, b2.branch_key, JSON.stringify({ superseded_reason: 'codexweb_grant_revoked', revoked_by: actor.id })],
       );
-      await emitTuningEvent(cx, workflow, actor.id, b2.branch_key, 'branch_delegation_revoked', revSummary, { prev_assignee: prevAssignee, reason });
+      let wfAfterRev = workflow;
+      if (workflow.objective_json?.workflow_mode === 'dual_audit' && b2.branch_key === 'audit') {
+        const curObjRev = workflow.objective_json && typeof workflow.objective_json === 'object' ? { ...workflow.objective_json } : {};
+        if (curObjRev.dual_loop && typeof curObjRev.dual_loop === 'object') {
+          const prevL = { ...curObjRev.dual_loop };
+          curObjRev.dual_loop = {
+            ...prevL,
+            audit_mode: 'colleague',
+            audit_member_id: null,
+            pending_dev_output: prevL.current_delivery?.full_text || prevL.pending_dev_output || null,
+            state: 'waiting_accept',
+            last_summary: `已撤销 @${prevAssignee || '同事'} 审计授权，请重新邀请同事或显式切换为「同账号双核互审」`,
+          };
+          wfAfterRev = await one(`UPDATE tuning_workflows SET objective_json=$2, updated_at=now() WHERE id=$1 RETURNING *`, [workflowId, JSON.stringify(curObjRev)], cx);
+        }
+      }
+      await emitTuningEvent(cx, wfAfterRev, actor.id, b2.branch_key, 'branch_delegation_revoked', revSummary, { prev_assignee: prevAssignee, reason });
       return {
-        workflow,
+        workflow: wfAfterRev,
         branch: b2,
         ...(prevGrantRow && prevSessionPath ? {
           __postComputeRevokes: [{ grant: prevGrantRow, sessionProjectPath: prevSessionPath, ownerId: workflow.created_by, agentId: b.target_agent_id || workflow.target_agent_id }],
@@ -11883,18 +14084,211 @@ export async function executeControlAction(actor, workflowId, rawInput) {
       const curLoop = obj.dual_loop && typeof obj.dual_loop === 'object' ? { ...obj.dual_loop } : null;
       ensure(curLoop, 'LOOP_NOT_CONFIGURED', '未找到双核对抗审计闭环配置', 400);
 
+      // S02: Completed/cancelled workflows are strictly terminal unless explicitly reopened!
+      if (['completed', 'cancelled'].includes(workflow.status) && subAction !== 'reopen') {
+        ensure(
+          false,
+          'WORKFLOW_COMPLETED',
+          '双核对抗审计工作流已验收结项，不可再执行暂停、恢复、追加指令或改写协议；如需开启新一轮请先显式调用 reopen 重新打开',
+          409,
+        );
+      }
+
+      if (subAction === 'send_peer') {
+        assertWorkflowExecutable(workflow, null, '双边实时插消息送审/反馈');
+        return sendDualPeerMessageTx(cx, workflowId, actor, {
+          to: rawInput.to,
+          message: rawInput.message,
+          verdict: rawInput.verdict,
+          steer: rawInput.steer !== false,
+          summary: rawInput.summary,
+          trigger_source: 'web_peer_send',
+        });
+      }
+
+      if (subAction === 'update_goal') {
+        const nextGoal = String(rawInput.goal_prompt || '').trim();
+        ensure(nextGoal.length >= 4, 'GOAL_REQUIRED', '请输入清晰的任务目标（至少 4 个字符）', 400);
+        const nowGoalIso = new Date().toISOString();
+        const prevGoal = String(obj.goal_prompt || '');
+        obj.goal_prompt = nextGoal;
+        const devBrGoal = await one(`SELECT * FROM tuning_branches WHERE workflow_id=$1 AND branch_key='dev' FOR UPDATE`, [workflowId], cx);
+        const nextLoop = {
+          ...curLoop,
+          goal_updated_at: nowGoalIso,
+          last_error: null,
+          last_summary: `已更新开发方任务目标${isDualPeerMode(curLoop) && curLoop.dev_goal_mode !== false ? '并实时同步至目标模式' : '并实时插话同步给开发方'}`,
+        };
+        obj.dual_loop = nextLoop;
+        const wf2 = await one(`UPDATE tuning_workflows SET objective_json=$2, updated_at=now() WHERE id=$1 RETURNING *`, [workflowId, JSON.stringify(obj)], cx);
+        let goalDisp = null;
+        let goalPush = null;
+        if (devBrGoal && workflow.status === 'running') {
+          const wfWithNum = { ...wf2, task_number: workflow.task_number };
+          const useGoalUpdate = isDualPeerMode(nextLoop) && nextLoop.dev_goal_mode !== false && ['agy', 'codex'].includes(String(devBrGoal.harness || ''));
+          const syncPrompt = [
+            `【任务目标已更新 · 来自 @${actor.id} · 实时同步】`,
+            '请按以下最新任务目标继续推进后续开发与送审：',
+            '',
+            nextGoal,
+          ].join('\n');
+          goalDisp = await enqueueDispatch(cx, wf2, workflow.task_number, devBrGoal, 'dsh_turn', {
+            dual_audit_relay: false,
+            dual_peer_mode: isDualPeerMode(nextLoop),
+            steer_now: true,
+            ...(useGoalUpdate ? { goal_mode: true, goal_action: 'update', goal_objective: buildDualDevGoalObjective(wfWithNum, nextLoop) } : {}),
+            dual_direction: 'goal_updated_dev',
+            dsh_prompt: syncPrompt,
+            prompt: syncPrompt,
+            run_label: '实时更新开发目标并同步目标模式',
+            dedupe_suffix: `dual-goal-upd-${Date.now().toString(36)}`,
+          });
+          if (devBrGoal.codexweb_grant_id && goalDisp) {
+            const gDev = await one(`SELECT * FROM tuning_codexweb_grants WHERE id=$1 AND status='active'`, [devBrGoal.codexweb_grant_id], cx);
+            if (gDev) goalPush = { grant: gDev, dispatch: goalDisp };
+          }
+        }
+        await emitTuningEvent(cx, wf2, actor.id, 'dev', 'dual_audit_goal_updated', `已更新双核开发目标并实时同步给开发方`, {
+          previous_goal_preview: prevGoal.slice(0, 200),
+          new_goal_preview: nextGoal.slice(0, 200),
+          dispatch_id: goalDisp?.id || null,
+        });
+        return {
+          workflow: wf2,
+          dual_loop: nextLoop,
+          ...(goalDisp ? { dispatch: goalDisp } : {}),
+          ...(goalPush ? { __postA2APushes: [goalPush] } : {}),
+        };
+      }
+
+      if (subAction === 'reopen') {
+        ensure(['completed', 'cancelled'].includes(workflow.status), 'INVALID_STATE', '当前工作流未处于已结项终态，无需重开', 409);
+        const isPeer = isDualPeerMode(curLoop);
+        const nextRound = Number(curLoop.round || 1) + 1;
+        const nextMax = Math.max(nextRound + 1, Number(rawInput.max_rounds || curLoop.max_rounds || 5));
+        const nextLoop = {
+          ...curLoop,
+          enabled: true,
+          round: nextRound,
+          max_rounds: Math.min(200, nextMax),
+          state: isPeer ? 'collaborating' : 'waiting_dev',
+          current_delivery: null,
+          pending_dev_output: null,
+          last_error: null,
+          last_summary: isPeer
+            ? '已重新打开双核协同任务（目标模式 + 插消息送审）'
+            : `第 ${nextRound}/${Math.min(200, nextMax)} 轮 · 已显式重开双核对抗审计闭环`,
+        };
+        obj.dual_loop = nextLoop;
+        const wf2 = await one(`UPDATE tuning_workflows SET status='running', stage='parallel_explore', epoch=epoch+1, objective_json=$2, updated_at=now() WHERE id=$1 RETURNING *`, [workflowId, JSON.stringify(obj)], cx);
+        await cx.query(`UPDATE tuning_branches SET status='idle', epoch=epoch+1, updated_at=now() WHERE workflow_id=$1`, [workflowId]);
+        await cx.query(`UPDATE tuning_dispatches SET status='superseded', updated_at=now() WHERE workflow_id=$1 AND status IN ('pending','claimed')`, [workflowId]);
+        await cx.query(`UPDATE tasks SET status='in_progress', version=version+1, updated_at=now() WHERE id=$1`, [workflow.task_id]);
+        let reopenDisp = null;
+        if (isPeer) {
+          const devFresh = await one(`SELECT * FROM tuning_branches WHERE workflow_id=$1 AND branch_key='dev' FOR UPDATE`, [workflowId], cx);
+          if (devFresh) {
+            const wfWithNum = { ...wf2, task_number: workflow.task_number };
+            const useGoal = nextLoop.dev_goal_mode !== false && ['agy', 'codex'].includes(String(devFresh.harness || ''));
+            const kickPrompt = buildDualDevGoalObjective(wfWithNum, nextLoop);
+            reopenDisp = await enqueueDispatch(cx, wf2, workflow.task_number, devFresh, 'dsh_turn', {
+              dual_audit_relay: true,
+              dual_peer_mode: true,
+              ...(useGoal ? { goal_mode: true, goal_action: 'set', goal_objective: kickPrompt } : {}),
+              dual_direction: 'reopen_dev',
+              dsh_prompt: kickPrompt,
+              prompt: kickPrompt,
+              run_label: `双核重开启动${useGoal ? ' · 目标模式' : ''}`,
+              dedupe_suffix: `dual-reopen-${Date.now().toString(36)}`,
+            });
+            await cx.query(`UPDATE tuning_branches SET status='running', updated_at=now() WHERE id=$1`, [devFresh.id]);
+          }
+        }
+        await emitTuningEvent(cx, wf2, actor.id, null, 'dual_audit_reopened', nextLoop.last_summary, { round: nextRound, max_rounds: nextLoop.max_rounds });
+        return { workflow: wf2, dual_loop: nextLoop, ...(reopenDisp ? { dispatch: reopenDisp } : {}) };
+      }
+
+      if (subAction === 'switch_audit_mode') {
+        const nextMode = rawInput.audit_mode === 'self' ? 'self' : 'colleague';
+        ensure(nextMode === 'self', 'INVALID_AUDIT_MODE', '切换到同事互审请通过「邀请/更换审计同事」操作完成', 400);
+        const auditBr = await one(`SELECT * FROM tuning_branches WHERE workflow_id=$1 AND branch_key='audit' FOR UPDATE`, [workflowId], cx);
+        if (auditBr?.codexweb_grant_id) {
+          await revokeGrantTx(auditBr.codexweb_grant_id, actor.id);
+        }
+        if (auditBr) {
+          await cx.query(
+            `UPDATE tuning_branches SET assignee_member_id=NULL, delegation_status='none', delegation_json='{}'::jsonb, codexweb_grant_id=NULL, target_agent_id=NULL, target_agent_name=NULL, target_agent_kind=NULL, target_agent_owner_id=NULL, session_id=NULL, session_url=NULL, epoch=epoch+1, updated_at=now() WHERE id=$1`,
+            [auditBr.id],
+          );
+        }
+        const pendingText = curLoop.current_delivery?.full_text || curLoop.pending_dev_output || '';
+        const isPeerSw = isDualPeerMode(curLoop);
+        const nextLoop = {
+          ...curLoop,
+          audit_mode: 'self',
+          audit_member_id: null,
+          last_error: null,
+          state: isPeerSw
+            ? 'collaborating'
+            : (pendingText && curLoop.state === 'waiting_accept' ? 'waiting_audit' : (curLoop.state === 'waiting_accept' ? 'waiting_dev' : curLoop.state)),
+          last_summary: `已显式切换为「同账号双核互审」${pendingText ? '并准备接续审查当前交付' : ''}`,
+        };
+        obj.dual_loop = nextLoop;
+        const wf2 = await one(`UPDATE tuning_workflows SET objective_json=$2, updated_at=now() WHERE id=$1 RETURNING *`, [workflowId, JSON.stringify(obj)], cx);
+        await emitTuningEvent(cx, wf2, actor.id, 'audit', 'dual_audit_mode_switched', nextLoop.last_summary, { audit_mode: 'self' });
+        if (workflow.status === 'running' && pendingText && curLoop.state === 'waiting_accept') {
+          if (isPeerSw) {
+            const pOut = await sendDualPeerMessageTx(cx, workflowId, actor, {
+              to: 'audit',
+              message: pendingText,
+              steer: true,
+              trigger_source: 'switch_to_self_audit',
+            });
+            return pOut;
+          }
+          const rOut = await relayDualAuditTurnTx(cx, workflowId, actor.id, {
+            direction: 'dev_to_audit',
+            sourceText: pendingText,
+            deliveryId: curLoop.current_delivery?.delivery_id || null,
+            forceSend: true,
+            triggerSource: 'switch_to_self_audit',
+          });
+          const wfRef = await one(`SELECT * FROM tuning_workflows WHERE id=$1`, [workflowId], cx);
+          return { workflow: wfRef || wf2, dual_loop: rOut?.loop || nextLoop, dispatch: rOut?.dispatch || null, ...(rOut?.pushItem ? { __postA2APushes: [rOut.pushItem] } : {}) };
+        }
+        return { workflow: wf2, dual_loop: nextLoop };
+      }
+
       if (subAction === 'pause') {
+        const isPeerPause = isDualPeerMode(curLoop);
+        const prevStateForResume = curLoop.state === 'paused' ? (curLoop.paused_from_state || (isPeerPause ? 'collaborating' : 'waiting_dev')) : curLoop.state;
         const nextLoop = {
           ...curLoop,
           enabled: false,
+          paused_from_state: prevStateForResume,
           state: 'paused',
           last_error: null,
-          last_summary: `第 ${curLoop.round}/${curLoop.max_rounds} 轮 · 已手动暂停交替闭环`,
+          last_summary: isPeerPause
+            ? '已手动暂停双核协同（开发目标模式已暂停）'
+            : `第 ${curLoop.round}/${curLoop.max_rounds} 轮 · 已手动暂停交替闭环`,
         };
         obj.dual_loop = nextLoop;
         const wf2 = await one(`UPDATE tuning_workflows SET status='paused', objective_json=$2, updated_at=now() WHERE id=$1 RETURNING *`, [workflowId, JSON.stringify(obj)], cx);
+        const dualBrsPause = await many(`SELECT * FROM tuning_branches WHERE workflow_id=$1 FOR UPDATE`, [workflowId], cx);
+        await cx.query(`UPDATE tuning_branches SET status='paused', updated_at=now() WHERE workflow_id=$1 AND status IN ('running','idle')`, [workflowId]);
         await cx.query(`UPDATE tuning_dispatches SET status='superseded', updated_at=now() WHERE workflow_id=$1 AND status='pending'`, [workflowId]);
-        await emitTuningEvent(cx, workflow, actor.id, null, 'dual_audit_paused', nextLoop.last_summary, { round: curLoop.round });
+        if (isPeerPause) {
+          for (const pbr of dualBrsPause) {
+            if (pbr.session_id) {
+              await enqueueDispatch(cx, wf2, workflow.task_number, pbr, 'pause_branch', {
+                clear_goal: pbr.branch_key === 'dev',
+                reason: '用户暂停双核协同任务',
+                dedupe_suffix: `dual-pause-${pbr.branch_key}-${Date.now().toString(36)}`,
+              });
+            }
+          }
+        }
+        await emitTuningEvent(cx, workflow, actor.id, null, 'dual_audit_paused', nextLoop.last_summary, { round: curLoop.round, paused_from_state: prevStateForResume });
         return { workflow: wf2, dual_loop: nextLoop };
       }
 
@@ -11902,8 +14296,10 @@ export async function executeControlAction(actor, workflowId, rawInput) {
         const nextMax = rawInput.max_rounds !== undefined
           ? Math.min(200, Math.max(Number(curLoop.round || 1), Math.trunc(Number(rawInput.max_rounds) || curLoop.max_rounds)))
           : Number(curLoop.max_rounds || 5);
+        const nextDevGoalMode = rawInput.dev_goal_mode !== undefined ? Boolean(rawInput.dev_goal_mode) : (curLoop.dev_goal_mode !== false);
         const nextLoop = {
           ...curLoop,
+          dev_goal_mode: nextDevGoalMode,
           max_rounds: nextMax,
           audit_prompt: typeof rawInput.audit_prompt === 'string' && rawInput.audit_prompt.trim() ? rawInput.audit_prompt.trim().slice(0, 16000) : curLoop.audit_prompt,
           fix_prompt: typeof rawInput.fix_prompt === 'string' && rawInput.fix_prompt.trim() ? rawInput.fix_prompt.trim().slice(0, 16000) : curLoop.fix_prompt,
@@ -11912,59 +14308,206 @@ export async function executeControlAction(actor, workflowId, rawInput) {
         };
         obj.dual_loop = nextLoop;
         const wf2 = await one(`UPDATE tuning_workflows SET objective_json=$2, updated_at=now() WHERE id=$1 RETURNING *`, [workflowId, JSON.stringify(obj)], cx);
-        await emitTuningEvent(cx, workflow, actor.id, null, 'dual_audit_updated', `已更新双核对抗审计协议（最大轮次=${nextMax} · 通过标记=${nextLoop.pass_marker}）`, { max_rounds: nextMax });
-        return { workflow: wf2, dual_loop: nextLoop };
+        // Refresh any unclaimed pending audit dispatch so it carries the updated markers/protocol immediately!
+        const pendingAuditDisp = !isDualPeerMode(nextLoop)
+          ? await one(
+              `SELECT * FROM tuning_dispatches WHERE workflow_id=$1 AND branch_key='audit' AND status='pending' AND COALESCE((payload_json->'extra'->>'is_formal_audit')::boolean, false) = true ORDER BY created_at DESC LIMIT 1 FOR UPDATE`,
+              [workflowId],
+              cx,
+            )
+          : null;
+        let refreshedDisp = null;
+        let refreshedPush = null;
+        if (pendingAuditDisp && nextLoop.current_delivery?.full_text && workflow.status === 'running') {
+          await cx.query(`UPDATE tuning_dispatches SET status='superseded', updated_at=now() WHERE id=$1`, [pendingAuditDisp.id]);
+          const rOut = await relayDualAuditTurnTx(cx, workflowId, actor.id, {
+            direction: 'dev_to_audit',
+            sourceText: nextLoop.current_delivery.full_text,
+            deliveryId: nextLoop.current_delivery.delivery_id,
+            forceSend: true,
+            triggerSource: 'protocol_updated',
+          });
+          refreshedDisp = rOut?.dispatch || null;
+          refreshedPush = rOut?.pushItem || null;
+        }
+        await emitTuningEvent(cx, workflow, actor.id, null, 'dual_audit_updated',
+          isDualPeerMode(nextLoop)
+            ? `已更新双核协同协议（开发目标模式=${nextDevGoalMode ? '开启' : '关闭'}）`
+            : `已更新双核对抗审计协议（最大轮次=${nextMax} · 通过标记=${nextLoop.pass_marker}）`,
+          { max_rounds: nextMax, dev_goal_mode: nextDevGoalMode, pass_marker: nextLoop.pass_marker, blocked_marker: nextLoop.blocked_marker });
+        return { workflow: wf2, dual_loop: nextLoop, ...(refreshedDisp ? { dispatch: refreshedDisp } : {}), ...(refreshedPush ? { __postA2APushes: [refreshedPush] } : {}) };
       }
 
       if (subAction === 'resume') {
-        const lastHist = Array.isArray(curLoop.history) && curLoop.history.length ? curLoop.history[curLoop.history.length - 1] : null;
-        const targetPhase = (rawInput.phase === 'waiting_audit' || rawInput.phase === 'waiting_dev')
-          ? rawInput.phase
-          : (curLoop.state === 'waiting_accept' ? 'waiting_dev' : (lastHist?.to === 'audit' ? 'waiting_audit' : 'waiting_dev'));
+        const auditBrRes = await one(`SELECT * FROM tuning_branches WHERE workflow_id=$1 AND branch_key='audit'`, [workflowId], cx);
+        const devBrRes = await one(`SELECT * FROM tuning_branches WHERE workflow_id=$1 AND branch_key='dev'`, [workflowId], cx);
+        if (isDualPeerMode(curLoop)) {
+          const nextLoop = {
+            ...curLoop,
+            enabled: true,
+            state: 'collaborating',
+            paused_from_state: null,
+            last_error: null,
+            last_summary: `已恢复双核协同${curLoop.dev_goal_mode !== false ? '（开发目标模式持续推进 · 实时插消息送审）' : ''}`,
+          };
+          obj.dual_loop = nextLoop;
+          const wf2 = await one(`UPDATE tuning_workflows SET status='running', objective_json=$2, updated_at=now() WHERE id=$1 RETURNING *`, [workflowId, JSON.stringify(obj)], cx);
+          await cx.query(`UPDATE tuning_branches SET status='idle', updated_at=now() WHERE workflow_id=$1 AND status IN ('paused','completed')`, [workflowId]);
+          let resumeDisp = null;
+          let resumePush = null;
+          if (devBrRes) {
+            const devFresh = await one(`SELECT * FROM tuning_branches WHERE id=$1 FOR UPDATE`, [devBrRes.id], cx);
+            const wfWithNum = { ...wf2, task_number: workflow.task_number };
+            const useGoal = nextLoop.dev_goal_mode !== false && ['agy', 'codex'].includes(String(devFresh.harness || ''));
+            const goalObj = buildDualDevGoalObjective(wfWithNum, nextLoop);
+            resumeDisp = await enqueueDispatch(cx, wf2, workflow.task_number, devFresh, 'dsh_turn', {
+              dual_audit_relay: true,
+              dual_peer_mode: true,
+              steer_now: true,
+              ...(useGoal ? { goal_mode: true, goal_action: 'set', goal_objective: goalObj } : {}),
+              dual_direction: 'resume_dev',
+              dsh_prompt: `【双核协同恢复推进】请继续推进任务目标，达到阶段里程碑时调用 tuning_dual_send(workflow_id="${workflowId}", to="audit", steer=true, message="...") 主动送审。\n\n${goalObj}`,
+              prompt: `【双核协同恢复推进】请继续推进任务目标，达到阶段里程碑时调用 tuning_dual_send(workflow_id="${workflowId}", to="audit", steer=true, message="...") 主动送审。\n\n${goalObj}`,
+              run_label: `恢复双核开发${useGoal ? ' · 目标模式' : ''}`,
+              dedupe_suffix: `dual-peer-res-${Date.now().toString(36)}`,
+            });
+            await cx.query(`UPDATE tuning_branches SET status='running', updated_at=now() WHERE id=$1`, [devFresh.id]);
+            if (devFresh.codexweb_grant_id && resumeDisp) {
+              const gDev = await one(`SELECT * FROM tuning_codexweb_grants WHERE id=$1 AND status='active'`, [devFresh.codexweb_grant_id], cx);
+              if (gDev) resumePush = { grant: gDev, dispatch: resumeDisp };
+            }
+          }
+          await emitTuningEvent(cx, wf2, actor.id, null, 'dual_audit_resumed', nextLoop.last_summary, { mode: 'peer_goal_steer', phase: 'collaborating' });
+          return {
+            workflow: wf2,
+            dual_loop: nextLoop,
+            ...(resumeDisp ? { dispatch: resumeDisp } : {}),
+            ...(resumePush ? { __postA2APushes: [resumePush] } : {}),
+          };
+        }
+        const colleagueAuditReady = curLoop.audit_mode !== 'colleague'
+          || Boolean(auditBrRes && auditBrRes.delegation_status === 'accepted' && auditBrRes.assignee_member_id && auditBrRes.codexweb_grant_id);
+        const wasPausedFrom = curLoop.state === 'paused' ? (curLoop.paused_from_state || null) : curLoop.state;
+        const isResumingFromMaxOrTerminalLoop = ['max_rounds', 'passed', 'blocked'].includes(curLoop.state);
+        const hasPendingDelivery = Boolean(curLoop.current_delivery?.full_text || curLoop.pending_dev_output);
+
+        let targetPhase;
+        if (rawInput.phase === 'waiting_audit' || rawInput.phase === 'waiting_dev') {
+          targetPhase = rawInput.phase;
+        } else if (isResumingFromMaxOrTerminalLoop) {
+          targetPhase = 'waiting_dev';
+        } else if (wasPausedFrom === 'waiting_audit' || wasPausedFrom === 'waiting_accept') {
+          targetPhase = hasPendingDelivery ? (colleagueAuditReady ? 'waiting_audit' : 'waiting_accept') : 'waiting_dev';
+        } else {
+          targetPhase = 'waiting_dev';
+        }
+
+        const nextRound = isResumingFromMaxOrTerminalLoop ? Number(curLoop.round || 1) + 1 : Number(curLoop.round || 1);
         const nextMax = rawInput.max_rounds !== undefined
-          ? Math.min(200, Math.max(Number(curLoop.round || 1), Math.trunc(Number(rawInput.max_rounds) || curLoop.max_rounds)))
-          : (curLoop.state === 'max_rounds' ? Math.min(200, Number(curLoop.max_rounds || 5) + 3) : Number(curLoop.max_rounds || 5));
+          ? Math.min(200, Math.max(nextRound, Math.trunc(Number(rawInput.max_rounds) || curLoop.max_rounds)))
+          : (nextRound > Number(curLoop.max_rounds || 5) ? Math.min(200, nextRound + 2) : Number(curLoop.max_rounds || 5));
         const nextLoop = {
           ...curLoop,
           enabled: true,
+          round: nextRound,
           state: targetPhase,
           max_rounds: nextMax,
+          paused_from_state: null,
           last_error: null,
+          ...(isResumingFromMaxOrTerminalLoop ? { current_delivery: null, pending_dev_output: null } : {}),
           last_summary: targetPhase === 'waiting_audit'
-            ? `第 ${curLoop.round}/${nextMax} 轮 · 已恢复交替闭环，等待审计方完成`
-            : `第 ${curLoop.round}/${nextMax} 轮 · 已恢复交替闭环，等待开发方完成`,
+            ? `第 ${nextRound}/${nextMax} 轮 · 已恢复交替闭环，等待审计方完成`
+            : targetPhase === 'waiting_accept'
+              ? `第 ${nextRound}/${nextMax} 轮 · 已恢复交替闭环，等待审计同事接收邀请`
+              : `第 ${nextRound}/${nextMax} 轮 · 已恢复交替闭环，等待开发方完成`,
         };
         obj.dual_loop = nextLoop;
         const wf2 = await one(`UPDATE tuning_workflows SET status='running', objective_json=$2, updated_at=now() WHERE id=$1 RETURNING *`, [workflowId, JSON.stringify(obj)], cx);
         await cx.query(`UPDATE tuning_branches SET status='idle', updated_at=now() WHERE workflow_id=$1 AND status IN ('paused','completed')`, [workflowId]);
-        await emitTuningEvent(cx, workflow, actor.id, null, 'dual_audit_resumed', nextLoop.last_summary, { phase: targetPhase, max_rounds: nextMax });
-        // If user resumes from max_rounds / blocked / paused and latest audit output is ready to send back (or dev output ready to send to audit), optionally kick off right away when requested
-        if (rawInput.relay_if_ready === true) {
-          const dir = targetPhase === 'waiting_audit' ? 'audit_to_dev' : 'dev_to_audit';
-          const srcKey = dir === 'dev_to_audit' ? 'dev' : 'audit';
-          const srcBr = await one(`SELECT * FROM tuning_branches WHERE workflow_id=$1 AND branch_key=$2`, [workflowId, srcKey], cx);
-          const txt = String(srcBr?.runtime_context_json?.last_full_reply || srcBr?.last_summary || '').trim();
-          if (txt) {
-            const rOut = await relayDualAuditTurnTx(cx, workflowId, actor.id, { direction: dir, sourceText: txt, forceSend: true, triggerSource: 'resume_relay' });
-            return { workflow: wf2, dual_loop: rOut?.loop || nextLoop, dispatch: rOut?.dispatch || null, ...(rOut?.pushItem ? { __postA2APushes: [rOut.pushItem] } : {}) };
+        await emitTuningEvent(cx, workflow, actor.id, null, 'dual_audit_resumed', nextLoop.last_summary, { phase: targetPhase, round: nextRound, max_rounds: nextMax });
+
+        // S04: Ensure resume ALWAYS has an active dispatch (never leaves an idle empty queue!)
+        const activeDispsAfterResume = await many(
+          `SELECT id, branch_key FROM tuning_dispatches WHERE workflow_id=$1 AND status IN ('pending','claimed')`,
+          [workflowId],
+          cx,
+        );
+        let resumeDisp = null;
+        let resumePush = null;
+        if (targetPhase === 'waiting_audit' && colleagueAuditReady && !activeDispsAfterResume.some(x => x.branch_key === 'audit')) {
+          const deliveryTxt = curLoop.current_delivery?.full_text || curLoop.pending_dev_output || String(devBrRes?.runtime_context_json?.last_full_reply || '').trim();
+          if (deliveryTxt && !isSyntheticDualBindText(deliveryTxt)) {
+            const rOut = await relayDualAuditTurnTx(cx, workflowId, actor.id, {
+              direction: 'dev_to_audit',
+              sourceText: deliveryTxt,
+              deliveryId: curLoop.current_delivery?.delivery_id || null,
+              forceSend: true,
+              triggerSource: 'resume_dispatch',
+            });
+            resumeDisp = rOut?.dispatch || null;
+            resumePush = rOut?.pushItem || null;
+          }
+        } else if (targetPhase === 'waiting_dev' && devBrRes && !activeDispsAfterResume.some(x => x.branch_key === 'dev')) {
+          const auditFeedback = String(curLoop.last_audit_output || auditBrRes?.runtime_context_json?.last_full_reply || '').trim();
+          const hasRealAuditFeedback = Boolean(auditFeedback && !isSyntheticDualBindText(auditFeedback) && (isResumingFromMaxOrTerminalLoop || nextRound > 1));
+          const devResumePrompt = hasRealAuditFeedback
+            ? buildDualFixHandoffMessage(wf2, nextLoop, nextRound, auditBrRes || devBrRes, auditFeedback)
+            : `【双核对抗审计 · 第 ${nextRound}/${nextMax} 轮 · 恢复执行】\n任务目标：${String(wf2.objective_json?.goal_prompt || wf2.title || '').trim()}\n请开发方继续推进实现、自测并交付完整验证结果，完成后系统将自动交接给独立审计方审查。`;
+          const devFresh = await one(`SELECT * FROM tuning_branches WHERE workflow_id=$1 AND branch_key='dev' FOR UPDATE`, [workflowId], cx);
+          if (devFresh) {
+            resumeDisp = await enqueueDispatch(cx, wf2, workflow.task_number, devFresh, 'dsh_turn', {
+              dual_audit_relay: true,
+              dual_round: nextRound,
+              dual_direction: 'resume_dev',
+              dsh_prompt: devResumePrompt,
+              prompt: devResumePrompt,
+              run_label: `双核续跑 · 开发方 (R${nextRound})`,
+              dedupe_suffix: `dual-res-dev-r${nextRound}-${Date.now().toString(36)}`,
+            });
+            await cx.query(`UPDATE tuning_branches SET status='running', updated_at=now() WHERE id=$1`, [devFresh.id]);
+            if (devFresh.codexweb_grant_id) {
+              const gDev = await one(`SELECT * FROM tuning_codexweb_grants WHERE id=$1 AND status='active'`, [devFresh.codexweb_grant_id], cx);
+              if (gDev && resumeDisp) resumePush = { grant: gDev, dispatch: resumeDisp };
+            }
           }
         }
-        return { workflow: wf2, dual_loop: nextLoop };
+        const wfFinalRes = await one(`SELECT * FROM tuning_workflows WHERE id=$1`, [workflowId], cx);
+        return {
+          workflow: wfFinalRes || wf2,
+          dual_loop: wfFinalRes?.objective_json?.dual_loop || nextLoop,
+          ...(resumeDisp ? { dispatch: resumeDisp } : {}),
+          ...(resumePush ? { __postA2APushes: [resumePush] } : {}),
+        };
       }
 
       if (subAction === 'relay_now') {
+        assertWorkflowExecutable(workflow, null, '手动触发双核交接');
         const direction = (rawInput.direction === 'dev_to_audit' || rawInput.direction === 'audit_to_dev')
           ? rawInput.direction
           : (curLoop.state === 'waiting_audit' ? 'audit_to_dev' : 'dev_to_audit');
         const srcKey = direction === 'dev_to_audit' ? 'dev' : 'audit';
         const srcBr = await one(`SELECT * FROM tuning_branches WHERE workflow_id=$1 AND branch_key=$2`, [workflowId, srcKey], cx);
         ensure(srcBr, 'NOT_FOUND', `未找到 ${srcKey} 分支`, 404);
+        const sourceText = String(rawInput.override_text || srcBr.runtime_context_json?.last_full_reply || '').trim();
+        if (isDualPeerMode(curLoop)) {
+          ensure(sourceText.length >= 2 && !isSyntheticDualBindText(sourceText), 'EMPTY_OUTPUT', `${srcKey === 'dev' ? '开发方' : '审计方'}尚无真实产出，请输入自定义送审/反馈内容`, 400);
+          return sendDualPeerMessageTx(cx, workflowId, actor, {
+            to: direction === 'dev_to_audit' ? 'audit' : 'dev',
+            message: sourceText,
+            verdict: rawInput.verdict,
+            steer: true,
+            trigger_source: 'manual_peer_relay',
+          });
+        }
         ensure(srcBr.status !== 'running', 'BRANCH_RUNNING', `${srcKey === 'dev' ? '开发方' : '审计方'}仍在执行中，请等待本轮完成后交接`, 409);
-        const sourceText = String(rawInput.override_text || srcBr.runtime_context_json?.last_full_reply || srcBr.last_summary || '').trim();
-        ensure(sourceText.length >= 2, 'EMPTY_OUTPUT', `${srcKey === 'dev' ? '开发方' : '审计方'}暂无可转发的回复内容`, 400);
+        ensure(sourceText.length >= 2 && !isSyntheticDualBindText(sourceText), 'EMPTY_OUTPUT', `${srcKey === 'dev' ? '开发方' : '审计方'}尚无真实执行产出，禁止转发空文本或绑定提示`, 400);
+        if (direction === 'audit_to_dev') {
+          ensure(Boolean(curLoop.current_delivery?.delivery_id), 'NO_DEV_DELIVERY', '开发方尚未提交本轮交付，不可触发审计结论回传', 409);
+        }
         const rOut = await relayDualAuditTurnTx(cx, workflowId, actor.id, {
           direction,
           sourceText,
+          deliveryId: curLoop.current_delivery?.delivery_id || null,
           forceSend: rawInput.force_send === true,
           triggerSource: 'manual_relay',
         });
@@ -11974,58 +14517,143 @@ export async function executeControlAction(actor, workflowId, rawInput) {
       }
 
       if (subAction === 'nudge') {
+        assertWorkflowExecutable(workflow, null, '发送人工补充指令');
         const targetKey = rawInput.target === 'audit' ? 'audit' : 'dev';
         const promptText = String(rawInput.prompt || '').trim();
         ensure(promptText.length >= 2, 'PROMPT_REQUIRED', '请输入要发送的补充指令或人工拍板说明', 400);
         const targetBr = await one(`SELECT * FROM tuning_branches WHERE workflow_id=$1 AND branch_key=$2 FOR UPDATE`, [workflowId, targetKey], cx);
         ensure(targetBr, 'NOT_FOUND', `未找到 ${targetKey} 角色`, 404);
         ensure(targetBr.delegation_status !== 'pending_acceptance', 'DELEGATION_PENDING', '受邀审计同事尚未接收邀请，暂无法向审计方发消息', 409);
-        const fullPrompt = `[人工补充指令 · 来自 @${actor.id} · 第 ${curLoop.round}/${curLoop.max_rounds} 轮]\n${promptText}`;
+        if (targetKey === 'audit' && curLoop.audit_mode === 'colleague') {
+          ensure(
+            targetBr.delegation_status === 'accepted' && targetBr.assignee_member_id && targetBr.codexweb_grant_id,
+            'COLLEAGUE_AUDIT_NOT_AUTHORIZED',
+            '审计同事尚未完成接单授权，不可向审计方发消息',
+            409,
+          );
+        }
+        const fullPrompt = isDualPeerMode(curLoop)
+          ? `[人工实时插话 · 来自 @${actor.id}]\n${promptText}`
+          : `[人工补充指令 · 来自 @${actor.id} · 第 ${curLoop.round}/${curLoop.max_rounds} 轮 · 本指令仅作补充说明，不替代开发交付也不直接产生结项验收结论]\n${promptText}`;
+        // T06: Human nudge NEVER masquerades as a formal audit turn and NEVER flips state to waiting_audit when dev hasn't delivered!
         const disp = await enqueueDispatch(cx, workflow, workflow.task_number, targetBr, 'dsh_turn', {
-          dual_audit_relay: true,
+          dual_audit_relay: false,
+          dual_peer_mode: isDualPeerMode(curLoop),
+          steer_now: true,
+          is_human_nudge: true,
+          is_formal_audit: false,
           dual_round: curLoop.round,
           dual_direction: `human_nudge_${targetKey}`,
           dsh_prompt: fullPrompt,
           prompt: fullPrompt,
-          run_label: `人工指令 · ${targetKey === 'dev' ? '开发方' : '审计方'}`,
+          run_label: `人工实时插话 · ${targetKey === 'dev' ? '开发方' : '审计方'}`,
           dedupe_suffix: `dual-nudge-${targetKey}-${Date.now().toString(36)}`,
         });
         let grantForPush = null;
         if (targetBr.codexweb_grant_id) {
           grantForPush = await one(`SELECT * FROM tuning_codexweb_grants WHERE id=$1 AND status='active'`, [targetBr.codexweb_grant_id], cx);
         }
+        const preservedState = isDualPeerMode(curLoop)
+          ? curLoop.state
+          : (targetKey === 'audit' && !curLoop.current_delivery?.delivery_id
+              ? curLoop.state
+              : (targetKey === 'dev' ? 'waiting_dev' : curLoop.state));
         const nextLoop = {
           ...curLoop,
-          enabled: true,
-          state: targetKey === 'dev' ? 'waiting_dev' : 'waiting_audit',
+          state: preservedState,
           last_error: null,
-          last_summary: `第 ${curLoop.round}/${curLoop.max_rounds} 轮 · 已向${targetKey === 'dev' ? '开发方' : '审计方'}发送人工指令并继续闭环`,
+          last_summary: isDualPeerMode(curLoop)
+            ? `已向${targetKey === 'dev' ? '开发方' : '审计方'}实时插话下发人工指令`
+            : `第 ${curLoop.round}/${curLoop.max_rounds} 轮 · 已向${targetKey === 'dev' ? '开发方' : '审计方'}发送人工补充指令（不跳过正式交付与审计闭环）`,
         };
         obj.dual_loop = nextLoop;
-        const wf2 = await one(`UPDATE tuning_workflows SET status='running', objective_json=$2, updated_at=now() WHERE id=$1 RETURNING *`, [workflowId, JSON.stringify(obj)], cx);
+        const wf2 = await one(`UPDATE tuning_workflows SET objective_json=$2, updated_at=now() WHERE id=$1 RETURNING *`, [workflowId, JSON.stringify(obj)], cx);
         await cx.query(`UPDATE tuning_branches SET status='running', updated_at=now() WHERE id=$1`, [targetBr.id]);
-        await emitTuningEvent(cx, workflow, actor.id, targetKey, 'dual_audit_nudged', `已向${targetKey === 'dev' ? '开发方' : '审计方'}下发人工补充指令：${promptText.slice(0, 120)}`, { target: targetKey, dispatch_id: disp?.id || null });
+        await emitTuningEvent(cx, workflow, actor.id, targetKey, 'dual_audit_nudged', `已向${targetKey === 'dev' ? '开发方' : '审计方'}下发人工补充指令：${promptText.slice(0, 120)}`, { target: targetKey, dispatch_id: disp?.id || null, is_human_nudge: true });
         return { workflow: wf2, dual_loop: nextLoop, dispatch: disp, ...(disp && grantForPush ? { __postA2APushes: [{ grant: grantForPush, dispatch: disp }] } : {}) };
       }
 
       if (subAction === 'complete') {
         const note = String(rawInput.note || '人工确认双核对抗审计成果并验收结项').trim().slice(0, 400);
+        // S01: Reconcile physical compute leases safely via transitionBranchLeasesOnStop — NEVER blindly release leases while an external job or in-flight session is active/stale!
+        const dualBrsForRel = await many(`SELECT * FROM tuning_branches WHERE workflow_id=$1 FOR UPDATE`, [workflowId], cx);
+        const stopSummary = { released: [], stopping: [], quarantined: [] };
+        for (const rbr of dualBrsForRel) {
+          const inFlight = await many(
+            `SELECT id FROM tuning_dispatches WHERE workflow_id=$1 AND branch_key=$2 AND status='claimed' AND action IN ('dsh_turn','handoff_resume')`,
+            [workflowId, rbr.branch_key],
+            cx,
+          );
+          const stopRes = await transitionBranchLeasesOnStop(cx, workflowId, rbr, {
+            hasInFlightLlm: rbr.status === 'running' || inFlight.length > 0,
+            mode: 'complete',
+            reason: note,
+          });
+          stopSummary.released.push(...stopRes.released);
+          stopSummary.stopping.push(...stopRes.stopping);
+          stopSummary.quarantined.push(...stopRes.quarantined);
+          const nowIsoC = new Date().toISOString();
+          const prevEjC = rbr.runtime_context_json?.external_job;
+          const nextRtC = {
+            ...(rbr.runtime_context_json || {}),
+            ...(stopRes.stop_wait ? { stop_pending: true, stop_wait: stopRes.stop_wait } : {}),
+            ...(stopRes.stale_job_quarantined && prevEjC ? { external_job: { ...prevEjC, status: 'stale', updated_at: nowIsoC } } : {}),
+            ...(stopRes.job_id && !stopRes.stale_job_quarantined && prevEjC ? { external_job: { ...prevEjC, stop_requested: true, stop_requested_at: nowIsoC } } : {}),
+          };
+          const keepNodeC = stopRes.stopping.length > 0 || stopRes.quarantined.length > 0;
+          await cx.query(
+            `UPDATE tuning_branches
+             SET status='completed', epoch=epoch+1,
+                 current_resource_node=CASE WHEN $3 THEN current_resource_node ELSE NULL END,
+                 quarantine_reason=CASE WHEN $4 THEN $5 ELSE quarantine_reason END,
+                 runtime_context_json=$2, updated_at=now()
+             WHERE id=$1`,
+            [rbr.id, JSON.stringify(nextRtC), keepNodeC, stopRes.stale_job_quarantined, stopRes.quarantine_reason || null],
+          );
+        }
+        await cx.query(
+          `UPDATE tuning_dispatches SET status='superseded', updated_at=now() WHERE workflow_id=$1 AND status IN ('pending','claimed')`,
+          [workflowId],
+        );
+        if (isDualPeerMode(curLoop)) {
+          for (const cbr of dualBrsForRel) {
+            if (cbr.session_id) {
+              await enqueueDispatch(cx, workflow, workflow.task_number, { ...cbr, epoch: Number(cbr.epoch || 1) + 1 }, 'stop_workflow', {
+                clear_goal: cbr.branch_key === 'dev',
+                reason: note,
+                dedupe_suffix: `dual-complete-stop-${cbr.branch_key}-${Date.now().toString(36)}`,
+              });
+            }
+          }
+        }
+        const holdNote = stopSummary.quarantined.length
+          ? `（${stopSummary.quarantined.length} 卡外部作业失联已隔离待核对）`
+          : stopSummary.stopping.length
+            ? `（${stopSummary.stopping.length} 卡保持 stopping 待外部作业退出回执后自动释卡）`
+            : '';
         const nextLoop = {
           ...curLoop,
           enabled: false,
           state: curLoop.state === 'passed' ? 'passed' : 'completed',
-          last_summary: `已人工验收结项：${note}`,
+          last_summary: `已人工验收结项${holdNote}：${note}`,
         };
         obj.dual_loop = nextLoop;
-        const dualBrsForRel = await many(`SELECT branch_key FROM tuning_branches WHERE workflow_id=$1`, [workflowId], cx);
-        for (const rbr of dualBrsForRel) {
-          await releaseBranchLeases(cx, workflowId, rbr.branch_key);
-        }
-        const wf2 = await one(`UPDATE tuning_workflows SET status='completed', stage='completed', objective_json=$2, updated_at=now() WHERE id=$1 RETURNING *`, [workflowId, JSON.stringify(obj)], cx);
-        await cx.query(`UPDATE tuning_branches SET status='completed', updated_at=now() WHERE workflow_id=$1`, [workflowId]);
+        const wf2 = await one(`UPDATE tuning_workflows SET status='completed', stage='completed', epoch=epoch+1, objective_json=$2, updated_at=now() WHERE id=$1 RETURNING *`, [workflowId, JSON.stringify(obj)], cx);
         await cx.query(`UPDATE tasks SET status='done', updated_at=now() WHERE id=$1`, [workflow.task_id]);
-        await emitTuningEvent(cx, workflow, actor.id, null, 'dual_audit_completed', `双核对抗审计任务已验收结项：${note}`, { round: curLoop.round, note });
-        return { workflow: wf2, dual_loop: nextLoop };
+        await emitTuningEvent(cx, wf2, actor.id, null, 'dual_audit_completed', `双核对抗审计任务已验收结项${holdNote}：${note}`, {
+          round: curLoop.round,
+          note,
+          released_leases: stopSummary.released.length,
+          stopping_leases: stopSummary.stopping.length,
+          quarantined_leases: stopSummary.quarantined.length,
+        });
+        return {
+          workflow: wf2,
+          dual_loop: nextLoop,
+          released_leases: stopSummary.released,
+          stopping_leases: stopSummary.stopping,
+          quarantined_leases: stopSummary.quarantined,
+        };
       }
 
       ensure(false, 'INVALID_SUB_ACTION', `不支持的 dual_control 子动作：${subAction}`, 400);
@@ -12081,6 +14709,12 @@ export async function executeControlAction(actor, workflowId, rawInput) {
 
       const harnessOrInstanceChanged = nextHarness !== prevHarness || changingInstance;
       const prevState = ov.auto_state_json && typeof ov.auto_state_json === 'object' ? { ...ov.auto_state_json } : {};
+      const modelOrEffortChanged = nextLlmProvider !== String(prevState.llm_provider || '')
+        || nextLlmModel !== String(prevState.llm_model || '')
+        || nextEffort !== String(prevState.reasoning_effort || '');
+      const prevOvEpoch = Math.max(1, Number(prevState.overseer_epoch || 1));
+      const nextOvEpoch = prevOvEpoch + 1;
+      prevState.overseer_epoch = nextOvEpoch;
       prevState.llm_provider = nextLlmProvider;
       prevState.llm_model = nextLlmModel;
       prevState.reasoning_effort = nextEffort;
@@ -12092,6 +14726,30 @@ export async function executeControlAction(actor, workflowId, rawInput) {
         manual: '手动切换',
       };
       const reasonLabel = reasonLabels[switchReason] || switchReason;
+      const ovBranchKey = `oversight:${ov.id.slice(0, 12)}`;
+      // T09: Inspect pending (unclaimed) dispatches BEFORE superseding so same-harness model/effort changes automatically re-enqueue with the NEW model!
+      const pendingOldOvDisps = await many(
+        `SELECT * FROM tuning_dispatches WHERE workflow_id=$1 AND branch_key=$2 AND status='pending' ORDER BY created_at ASC FOR UPDATE`,
+        [workflowId, ovBranchKey],
+        cx,
+      );
+      if (harnessOrInstanceChanged || modelOrEffortChanged) {
+        await cx.query(
+          `UPDATE tuning_dispatches
+           SET status='superseded',
+               result_json=COALESCE(result_json,'{}'::jsonb)||$3::jsonb,
+               updated_at=now()
+           WHERE workflow_id=$1 AND branch_key=$2 AND status='pending'`,
+          [workflowId, ovBranchKey, JSON.stringify({
+            superseded_reason: harnessOrInstanceChanged ? 'overseer_harness_switched' : 'overseer_model_switched',
+            from_harness: prevHarness,
+            to_harness: nextHarness,
+            to_model: nextLlmModel || null,
+            new_overseer_epoch: nextOvEpoch,
+            by: actor.id,
+          })],
+        );
+      }
       if (harnessOrInstanceChanged) {
         const openFinds = await many(
           `SELECT title, severity, status, target_scope FROM tuning_oversight_findings WHERE workflow_id=$1 AND overseer_id=$2 AND objective_version=$3 AND status IN ('open','acknowledged') ORDER BY created_at DESC LIMIT 6`,
@@ -12126,16 +14784,20 @@ export async function executeControlAction(actor, workflowId, rawInput) {
             note: switchNote || null,
           },
         ];
-        const ovBranchKey = `oversight:${ov.id.slice(0, 12)}`;
-        await cx.query(
-          `UPDATE tuning_dispatches
-           SET status='superseded',
-               result_json=COALESCE(result_json,'{}'::jsonb)||$3::jsonb,
-               updated_at=now()
-           WHERE workflow_id=$1 AND branch_key=$2 AND status='pending'`,
-          [workflowId, ovBranchKey, JSON.stringify({ superseded_reason: 'overseer_harness_switched', from_harness: prevHarness, to_harness: nextHarness, by: actor.id })],
-        );
       }
+
+      // T01: Clear stale in_flight flag on last_review_receipt_json when switching runtime without immediate rerun!
+      const prevReceipt = ov.last_review_receipt_json && typeof ov.last_review_receipt_json === 'object'
+        ? { ...ov.last_review_receipt_json }
+        : null;
+      const nextReceiptOnSwitch = prevReceipt && prevReceipt.in_flight === true
+        ? {
+            ...prevReceipt,
+            in_flight: false,
+            superseded_by_switch: true,
+            superseded_at: new Date().toISOString(),
+          }
+        : prevReceipt;
 
       const ov2 = await one(
         `UPDATE tuning_overseers
@@ -12146,16 +14808,17 @@ export async function executeControlAction(actor, workflowId, rawInput) {
              codexweb_grant_id=$6,
              session_id=CASE WHEN $7::boolean THEN NULL ELSE session_id END,
              session_url=CASE WHEN $7::boolean THEN NULL ELSE session_url END,
+             last_review_receipt_json=$9,
              auto_state_json=$8,
              updated_at=now()
          WHERE id=$1 RETURNING *`,
-        [ov.id, nextHarness, nextAgentId, nextAgentName, nextAgentKind, nextGrantId, harnessOrInstanceChanged, JSON.stringify(prevState)],
+        [ov.id, nextHarness, nextAgentId, nextAgentName, nextAgentKind, nextGrantId, harnessOrInstanceChanged, JSON.stringify(prevState), nextReceiptOnSwitch ? JSON.stringify(nextReceiptOnSwitch) : null],
         cx,
       );
       const modelDesc = nextLlmModel ? ` · ${nextLlmModel}${nextEffort ? ` (${nextEffort})` : ''}` : '';
       await emitTuningEvent(cx, workflow, actor.id, null, 'overseer_runtime_switched',
         `已切换独立监管 Agent (@${ov.overseer_member_id}) 执行通道：${prevHarness.toUpperCase()} → ${nextHarness.toUpperCase()}${modelDesc}（实例：${nextAgentName} · 原因：${reasonLabel}）`,
-        { overseer_id: ov.id, from_harness: prevHarness, to_harness: nextHarness, agent_id: nextAgentId, llm_model: nextLlmModel || null, reasoning_effort: nextEffort || null, switch_reason: switchReason });
+        { overseer_id: ov.id, overseer_epoch: nextOvEpoch, from_harness: prevHarness, to_harness: nextHarness, agent_id: nextAgentId, llm_model: nextLlmModel || null, reasoning_effort: nextEffort || null, switch_reason: switchReason });
 
       if (!isSelfOverseer) {
         await notify(cx, workflow.task_id, ov.overseer_member_id, 'tuning_oversight_switched', `tuning:ov_sw:${ov.id}:${Date.now()}`, {
@@ -12168,30 +14831,114 @@ export async function executeControlAction(actor, workflowId, rawInput) {
         });
       }
 
+      // T04: Inspect whether this overseer has an unresolved closeout review for the current objective & revision!
+      const curCoSw = workflow.closeout_json && typeof workflow.closeout_json === 'object' ? workflow.closeout_json : null;
+      const curOvRevSw = curCoSw?.oversight_review && typeof curCoSw.oversight_review === 'object' ? curCoSw.oversight_review : null;
+      const existingCoRec = curOvRevSw?.reviews?.[String(ov2.id)] || null;
+      const hasUnresolvedCloseoutReview = Boolean(
+        curCoSw?.status === 'completed'
+        && Number(curOvRevSw?.objective_version || 0) === Number(workflow.objective_version)
+        && Number(curOvRevSw?.closeout_revision || 0) === Number(curCoSw?.revision || 0)
+        && existingCoRec
+        && !resolvedCloseoutReview(existingCoRec),
+      );
+      const activeCloseoutMeta = hasUnresolvedCloseoutReview ? {
+        review_token: curOvRevSw.review_token || null,
+        closeout_revision: Number(curCoSw.revision || 0),
+        candidate_experiment_id: curCoSw.candidate_experiment_id || null,
+        package_digest: curCoSw.repro_package?.package_digest || '',
+      } : null;
+
       let immediateDisp = null;
       let grantForPush = newGrantRow;
-      if (triggerReviewNow && workflow.status === 'running') {
+      let reviewDeferredReason = null;
+      const ensureGrantForPush = async () => {
         if (!grantForPush && ov2.codexweb_grant_id) {
           grantForPush = await one(`SELECT * FROM tuning_codexweb_grants WHERE id=$1 AND status='active'`, [ov2.codexweb_grant_id], cx);
         }
-        if (grantForPush) {
+        return grantForPush;
+      };
+
+      if (triggerReviewNow) {
+        if (workflow.status !== 'running') {
+          reviewDeferredReason = `workflow_${workflow.status}`;
+        } else if (await ensureGrantForPush()) {
           immediateDisp = await enqueueOversightReviewTx(cx, workflow, ov2, grantForPush, {
             actorId: actor.id,
-            focus: String(rawInput.review_focus || 'evidence_audit'),
+            focus: hasUnresolvedCloseoutReview ? (existingCoRec?.focus || 'adversarial_test') : String(rawInput.review_focus || 'evidence_audit'),
             targetScope: ov2.scope || 'workflow',
-            customNote: switchNote || `已切换至 ${nextHarness.toUpperCase()}，请接续审查当前最新进展。`,
-            triggerKind: 'manual',
+            customNote: switchNote || `已切换至 ${nextHarness.toUpperCase()}${modelDesc}，请接续审查当前最新进展。`,
+            triggerKind: hasUnresolvedCloseoutReview ? 'closeout_completed' : 'manual',
+            requestId: `sw-${ov2.id.slice(0, 8)}-e${nextOvEpoch}`,
             autoTriggered: false,
             autoApplyVerdict: true,
             autoDispatchChallenge: true,
             includeVerdictProtocol: true,
+            ...(activeCloseoutMeta ? { closeoutMeta: activeCloseoutMeta } : {}),
           });
+          if (hasUnresolvedCloseoutReview && immediateDisp) {
+            await updateCloseoutOversightReviewTx(cx, workflow.id, ov2.id, (prev) => ({
+              ...(prev || {}),
+              overseer_id: ov2.id,
+              overseer_member_id: ov2.overseer_member_id,
+              status: 'in_flight',
+              reason: `requeued_after_switch:${nextHarness}${nextLlmModel ? `/${nextLlmModel}` : ''}`,
+              dispatch_id: immediateDisp.id,
+              updated_at: new Date().toISOString(),
+            }), {
+              expectedObjectiveVersion: Number(workflow.objective_version),
+              expectedReviewToken: activeCloseoutMeta.review_token,
+              expectedCloseoutRevision: activeCloseoutMeta.closeout_revision,
+            });
+          }
         }
+      } else if (!harnessOrInstanceChanged && modelOrEffortChanged && pendingOldOvDisps.length > 0 && workflow.status === 'running' && await ensureGrantForPush()) {
+        // T09: Same-harness model/effort change while pending review was queued -> re-enqueue using the NEW model/effort!
+        const latestPending = pendingOldOvDisps[pendingOldOvDisps.length - 1];
+        const prevEx = latestPending.payload_json?.extra || {};
+        const prevCoMeta = prevEx.closeout_review_token ? {
+          review_token: prevEx.closeout_review_token,
+          closeout_revision: Number(prevEx.closeout_revision || 0),
+          candidate_experiment_id: prevEx.candidate_experiment_id || null,
+          package_digest: prevEx.package_digest || '',
+        } : activeCloseoutMeta;
+        immediateDisp = await enqueueOversightReviewTx(cx, workflow, ov2, grantForPush, {
+          actorId: actor.id,
+          focus: String(prevEx.focus || 'evidence_audit'),
+          targetScope: prevEx.target_scope || ov2.scope || 'workflow',
+          customNote: `模型配置已更新为 ${nextLlmModel || '默认'}${nextEffort ? ` (${nextEffort})` : ''}，按新模型接续排队审查。`,
+          triggerKind: String(prevEx.trigger_kind || 'manual'),
+          requestId: `requeue-${ov2.id.slice(0, 8)}-e${nextOvEpoch}`,
+          autoTriggered: Boolean(prevEx.auto_triggered),
+          autoApplyVerdict: prevEx.auto_apply_verdict !== false,
+          autoDispatchChallenge: Boolean(prevEx.auto_dispatch_challenge),
+          includeVerdictProtocol: true,
+          ...(prevCoMeta ? { closeoutMeta: prevCoMeta } : {}),
+        });
+      } else if (hasUnresolvedCloseoutReview && !triggerReviewNow) {
+        // T04: Switched runtime without immediate re-run while closeout review was in_flight -> mark retry required so it never hangs in_flight forever!
+        await updateCloseoutOversightReviewTx(cx, workflow.id, ov2.id, (prev) => ({
+          ...(prev || {}),
+          overseer_id: ov2.id,
+          overseer_member_id: ov2.overseer_member_id,
+          status: 'failed',
+          reason: 'overseer_switched_retry_required',
+          updated_at: new Date().toISOString(),
+        }), {
+          expectedObjectiveVersion: Number(workflow.objective_version),
+          expectedReviewToken: activeCloseoutMeta.review_token,
+          expectedCloseoutRevision: activeCloseoutMeta.closeout_revision,
+        });
       }
+      const wfOutSw = hasUnresolvedCloseoutReview
+        ? (await one(`SELECT * FROM tuning_workflows WHERE id=$1`, [workflowId], cx)) || workflow
+        : workflow;
       return {
-        workflow,
+        workflow: wfOutSw,
         overseer: ov2,
         dispatch: immediateDisp,
+        review_triggered: Boolean(immediateDisp),
+        review_deferred_reason: reviewDeferredReason,
         ...(newGrantRow ? { __postGrantVerify: newGrantRow } : {}),
         ...(immediateDisp && grantForPush ? { __postA2APushes: [{ grant: grantForPush, dispatch: immediateDisp }] } : {}),
       };
@@ -12755,6 +15502,12 @@ export async function executeControlAction(actor, workflowId, rawInput) {
     // ==================== AUTONOMOUS PARALLEL SPLIT (ANTI-OVERLAP + ROUND-ROBIN) ====================
     if (action === 'split_branch') {
       ensure(workflow.status === 'running', 'WORKFLOW_NOT_RUNNING', `当前工作流处于 ${workflow.status}，无法分裂并行子任务`, 409);
+      ensure(
+        workflow.objective_json?.forced_closeout_lock?.locked !== true,
+        'FORCED_CLOSEOUT_LOCKED',
+        '工作流已进入人工强制封版收尾阶段，禁止继续分裂探索子任务',
+        409,
+      );
       const parentKey = String(rawInput.parent_branch_key || rawInput.branch_key || '').trim();
       const parent = await getBranch(parentKey);
       ensure(parent.role !== 'master' && parent.track !== 'lead', 'CANNOT_SPLIT_MASTER', '主控节点不可被分裂，请对具体子任务分支调用分裂', 400);
@@ -13176,6 +15929,7 @@ export async function executeControlAction(actor, workflowId, rawInput) {
         });
       }
       await autoCloseBranchNonBlockerFindingsTx(cx, workflow, b2.branch_key, actor.id, `分支 ${b2.branch_key} 已${outcomeLabels[outcome]}（${reason.slice(0, 200)}），遗留非阻断监管提醒自动归档`);
+      await reconcileOpenWaitsTx(cx, workflow, actor.id, { cancelledBranchKey: b2.branch_key, reason });
       await emitTuningEvent(cx, workflow, actor.id, b2.branch_key, 'branch_terminated',
         `主控终止子任务 ${b2.branch_key}（${outcomeLabels[outcome]}）：${reason.slice(0, 140)}`,
         { outcome, reason, next_status: nextStatus, had_live_session: hasLiveSession });
@@ -13459,6 +16213,8 @@ export async function reportBranchMilestone(actor, workflowId, rawInput) {
     summary: z.string().trim().min(1).max(8000),
     tokens_delta: z.number().int().min(0).max(50_000_000).default(0),
     has_progress: z.boolean().optional(),
+    goal_achieved: z.boolean().optional(),
+    diagnostic_only: z.boolean().optional(),
     metric: metricSchema.optional(),
     config: z.record(z.string(), z.unknown()).default({}),
     evidence_ref: z.string().trim().max(800).default(''),
@@ -13593,23 +16349,64 @@ export async function reportBranchMilestone(actor, workflowId, rawInput) {
 
     let experiment = null;
     let nextBest = workflow.current_best_json || {};
-    // AR08: Detect contradiction between self-reported accuracy_ok=true and raw failure log/config/summary!
+    const effectiveConfig = {
+      ...(input.config || {}),
+      ...(input.goal_achieved !== undefined ? { goal_achieved: input.goal_achieved } : (input.metric?.goal_achieved !== undefined ? { goal_achieved: input.metric.goal_achieved } : {})),
+      ...(input.diagnostic_only !== undefined ? { diagnostic_only: input.diagnostic_only } : (input.metric?.diagnostic_only !== undefined ? { diagnostic_only: input.metric.diagnostic_only } : {})),
+    };
+    // BR02 & BR03 & BR04: Inspect local evidence file integrity unconditionally to record real digest and exit status!
+    const evidenceFileCheck = inspectEvidenceFileIntegrity(input.evidence_ref);
+    if (evidenceFileCheck.file_sha256) {
+      effectiveConfig._file_sha256 = evidenceFileCheck.file_sha256;
+    }
+    if (evidenceFileCheck.exit_code != null && effectiveConfig.exit_code === undefined && effectiveConfig.exit === undefined) {
+      effectiveConfig.exit_code = evidenceFileCheck.exit_code;
+    }
+    const evidenceExitZero = evidenceFileCheck.exit_code === 0
+      || Number(effectiveConfig.exit_code) === 0
+      || Number(effectiveConfig.exit) === 0
+      || Number(effectiveConfig.returncode) === 0;
+    const evidenceExitNonZero = Boolean(
+      !evidenceFileCheck.ok
+      || (evidenceFileCheck.exit_code != null && evidenceFileCheck.exit_code !== 0)
+      || (effectiveConfig.exit_code != null && Number.isFinite(Number(effectiveConfig.exit_code)) && Number(effectiveConfig.exit_code) !== 0)
+      || (effectiveConfig.exit != null && Number.isFinite(Number(effectiveConfig.exit)) && Number(effectiveConfig.exit) !== 0)
+      || (effectiveConfig.returncode != null && Number.isFinite(Number(effectiveConfig.returncode)) && Number(effectiveConfig.returncode) !== 0),
+    );
+    // AR08 & BR02: Detect contradiction between self-reported accuracy_ok=true and raw failure log/config/summary/file!
     const contradictionReason = (input.metric?.accuracy_ok === true)
       ? detectEvidenceContradiction({
           summary: input.summary,
           accuracyNote: input.metric?.accuracy_note || '',
-          config: input.config,
+          config: effectiveConfig,
           evidenceRef: input.evidence_ref,
         })
       : null;
     const effectiveAccuracyOk = contradictionReason ? false : (input.metric?.accuracy_ok ?? null);
-    // AR03: Compute deterministic progress fingerprint & reject duplicate failures / explicit non-progress boilerplate!
+    // AR03 & BR04: Compute deterministic progress fingerprint — strip cosmetic round-numbering/timestamps so renumbered repeated failures share the SAME fingerprint,
+    // while in-place evidence file updates (new _file_sha256 / artifact_sha256 / patch_sha256 / exit code) produce DISTINCT fingerprints!
+    const stripProseRoundNoise = (txt) => String(txt || '')
+      .replace(/第\s*\d+\s*[轮次遍回步]/g, '')
+      .replace(/\b(?:round|attempt|try|iter|iteration|run|batch|retry)\s*#?\s*\d+\b/gi, '')
+      .replace(/(?:重试|再次尝试|批次)\s*#?\s*\d+/g, '')
+      .replace(/20\d{2}[-/]\d{2}[-/]\d{2}[T\s]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?Z?/g, '')
+      .replace(/[\s，,。；;：:！!？?·\-_]+/g, ' ')
+      .trim()
+      .toLowerCase();
     const normSummaryFp = String(input.summary || '').replace(/\s+/g, ' ').trim().slice(0, 260);
+    const canonicalSummaryFp = stripProseRoundNoise(normSummaryFp).slice(0, 220);
+    const artifactDigestFp = [
+      String(effectiveConfig.artifact_sha256 || '').trim(),
+      String(effectiveConfig.patch_sha256 || '').trim(),
+      String(effectiveConfig.input_sha256 || '').trim(),
+      String(effectiveConfig._file_sha256 || '').trim(),
+      String(effectiveConfig.exit_code ?? effectiveConfig.exit ?? effectiveConfig.returncode ?? ''),
+    ].join('|');
     const metricFpPart = input.metric
-      ? `${input.metric.ttft_ms ?? ''}|${input.metric.tpot_ms ?? ''}|${input.metric.throughput_tps ?? ''}|${effectiveAccuracyOk ?? ''}|${String(input.metric.accuracy_note || '').trim().slice(0, 100)}`
+      ? `${input.metric.ttft_ms ?? ''}|${input.metric.tpot_ms ?? ''}|${input.metric.throughput_tps ?? ''}|${effectiveAccuracyOk ?? ''}|${stripProseRoundNoise(input.metric.accuracy_note || '').slice(0, 100)}`
       : '';
     const progressFingerprint = createHash('sha256')
-      .update(`${branch.branch_key}|${String(input.evidence_ref || '').trim()}|${metricFpPart}|${normSummaryFp}`)
+      .update(`${branch.branch_key}|${String(input.evidence_ref || '').trim()}|${artifactDigestFp}|${metricFpPart}|${canonicalSummaryFp}`)
       .digest('hex')
       .slice(0, 24);
     const dupMilestoneRow = await one(
@@ -13624,17 +16421,25 @@ export async function reportBranchMilestone(actor, workflowId, rawInput) {
     const isExplicitNoProgressText = /(?:没做尝试|未做尝试|不再继续|同一个错误|同样报错|没有新进展|无新进展|no\s+attempt|same\s+error\s+again)/i.test(normSummaryFp);
     const isDuplicateMilestone = Boolean(dupMilestoneRow);
     // M-3: Canonical measurement scope validation with non-breaking warning for unknown scope strings
-    const rawScopeStr = String(input.config?.scope || '').trim();
+    const rawScopeStr = String(effectiveConfig.scope || '').trim();
     const scopeWarning = rawScopeStr && !MEASUREMENT_SCOPE_META[rawScopeStr]
       ? `未识别的测量口径 scope="${rawScopeStr}"（标准口径：${Object.keys(MEASUREMENT_SCOPE_META).join(', ')}）`
       : null;
-    // F07 & K01 & AR08: Single shared evidence & scope qualification rule across write, recompute, convergence, and delivery!
+    // F07 & K01 & AR08 & NL-01: Single shared evidence, scope & non-diagnostic qualification rule across write, recompute, convergence, and delivery!
     const hasEvidenceRef = isValidEvidenceRef(input.evidence_ref);
-    const isExploratorySubmission = branch.track === 'track_fast' || isExploratoryConfig(input.config);
+    const isExploratorySubmission = branch.track === 'track_fast' || isExploratoryConfig(effectiveConfig);
+    const nonGoalCheck = isDiagnosticOrNonGoalCandidate({
+      run_label: input.run_label,
+      accuracy_ok: effectiveAccuracyOk,
+      accuracy_note: input.metric?.accuracy_note || '',
+      config_json: effectiveConfig,
+    });
+    const isDiagnosticSubmission = nonGoalCheck.disqualified;
     const isVerifiedMetricSubmission = Boolean(
       !isIneligibleSource
       && !isReviewFrozen
       && !isExploratorySubmission
+      && !isDiagnosticSubmission
       && !contradictionReason
       && hasMetricNums
       && effectiveAccuracyOk === true
@@ -13678,6 +16483,8 @@ export async function reportBranchMilestone(actor, workflowId, rawInput) {
            AND COALESCE(throughput_tps::text, '') = $7
            AND COALESCE(accuracy_ok::text, '') = $8
            AND COALESCE(accuracy_note, '') = $9
+           AND COALESCE(config_json->>'_file_sha256', '') = $10
+           AND COALESCE(config_json->>'artifact_sha256', '') = $11
          LIMIT 1`,
         [
           workflowId,
@@ -13689,6 +16496,8 @@ export async function reportBranchMilestone(actor, workflowId, rawInput) {
           input.metric.throughput_tps == null ? '' : String(input.metric.throughput_tps),
           effectiveAccuracyOk == null ? '' : String(effectiveAccuracyOk),
           noteText.slice(0, 400),
+          String(effectiveConfig._file_sha256 || ''),
+          String(effectiveConfig.artifact_sha256 || ''),
         ],
         cx,
       );
@@ -13705,7 +16514,7 @@ export async function reportBranchMilestone(actor, workflowId, rawInput) {
           effectiveAccuracyOk, noteText.slice(0, 400),
           isIneligibleSource || Boolean(contradictionReason),
           JSON.stringify({
-            ...(input.config || {}),
+            ...effectiveConfig,
             branch_epoch: branch.epoch,
             design_ready_at_report: Boolean(branch.design_ready),
             ...(scopeWarning ? { _scope_warning: scopeWarning } : {}),
@@ -14013,6 +16822,53 @@ export async function reportBranchMilestone(actor, workflowId, rawInput) {
     );
     const guardrailState = await refreshGuardrailTotals(cx, workflowId);
 
+    // Feature 3: Plateau & Iteration Budget Guard (non-destructive stop suggestion when diminishing returns or max rounds reached)
+    let plateauTriggered = null;
+    if (
+      experiment
+      && updatedWf.status === 'running'
+      && updatedWf.objective_json?.workflow_mode !== 'dual_audit'
+      && updatedWf.objective_json?.forced_closeout_lock?.locked !== true
+      && !goalCheck.met
+    ) {
+      const costGuardCfg = resolveCostGuard(updatedWf.objective_json);
+      if (costGuardCfg.plateau_alert_enabled !== false) {
+        const verExpsChron = await many(
+          `SELECT id, branch_key, run_label, ttft_ms, tpot_ms, throughput_tps, accuracy_ok, stale_for_objective, config_json, evidence_ref, created_at
+           FROM tuning_experiments
+           WHERE workflow_id=$1 AND objective_version=$2 AND stale_for_objective=false
+           ORDER BY created_at ASC, id ASC`,
+          [workflowId, workflow.objective_version],
+          cx,
+        );
+        const prevPlAlert = updatedWf.guardrail_state?.plateau_alert || null;
+        const plEval = evaluatePlateauGuard(verExpsChron, updatedWf.objective_json, costGuardCfg, prevPlAlert);
+        if (plEval.triggered) {
+          const plAlertPayload = {
+            active: true,
+            ...plEval,
+            alerted_at_count: plEval.total_experiments,
+            triggered_at: nowIso,
+            dismissed_at: null,
+          };
+          const mergedGs = { ...(guardrailState || {}), plateau_alert: plAlertPayload };
+          await cx.query(`UPDATE tuning_workflows SET guardrail_state=$2 WHERE id=$1`, [workflowId, JSON.stringify(mergedGs)]);
+          await emitTuningEvent(cx, updatedWf, actor.id, updatedBranch.branch_key, 'plateau_stop_suggested',
+            `收益平台期止损提醒：${plEval.summary}（可在工作台点击「🛑 强制封版收尾」或「继续探索」）`,
+            plAlertPayload);
+          await notify(cx, updatedWf.task_id, updatedWf.created_by, 'tuning_human_escalation', `tuning:plateau:${workflowId}:v${workflow.objective_version}:n${plEval.total_experiments}`, {
+            workflow_id: workflowId,
+            task_number: workflow.task_number,
+            kind: 'plateau_stop_suggested',
+            summary: `收益平台期提醒：${plEval.summary}`,
+            message: `${plEval.summary}。建议前往工作台点击「强制封版收尾」锁定当前最优并停止继续消耗 Token，或点击「继续探索」。`,
+            url: `/tuning/${workflowId}`,
+          });
+          plateauTriggered = plAlertPayload;
+        }
+      }
+    }
+
     if (waiverInvalidatedNote) {
       await emitTuningEvent(cx, updatedWf, actor.id, updatedBranch.branch_key, 'waiver_invalidated_by_candidate_change', waiverInvalidatedNote, {
         old_candidate_id: workflow.waiver_json?.candidate_experiment_id || null,
@@ -14037,6 +16893,10 @@ export async function reportBranchMilestone(actor, workflowId, rawInput) {
       progress_fingerprint: progressFingerprint,
       objective_version: Number(workflow.objective_version || 1),
       evidence_ref: input.evidence_ref || '',
+      evidence_file_sha256: evidenceFileCheck.file_sha256 || null,
+      evidence_exit_zero: evidenceExitZero,
+      evidence_exit_nonzero: evidenceExitNonZero,
+      diagnostic_only: isDiagnosticSubmission,
       ineligible_source: Boolean(isIneligibleSource),
       duplicate_milestone: isDuplicateMilestone,
       contradiction_reason: contradictionReason || null,
@@ -14192,12 +17052,12 @@ export async function runnerClaimDispatches(actor, runnerId, limit = 10, targetA
          AND d.status='pending'
          AND (
            d.epoch < b.epoch
-           OR b.status='completed'
            OR (
              d.action NOT IN ('pause_branch', 'cancel_trial', 'stop_workflow')
              AND (
-               w.status IN ('paused', 'completed')
-               OR (w.status = 'waiting_review' AND d.action IN ('dsh_turn', 'handoff_resume', 'resume_branch'))
+               b.status='completed'
+               OR w.status IN ('paused', 'completed')
+               OR (w.status = 'waiting_review' AND COALESCE((d.payload_json->'extra'->>'allow_in_waiting_review')::boolean, false) = false AND d.action IN ('dsh_turn', 'handoff_resume', 'resume_branch'))
                OR b.status IN ('paused', 'paused_guardrail', 'quarantined', 'cancelled', 'queued')
                OR (b.track = 'track_formal' AND b.design_ready = false)
                OR COALESCE((b.runtime_context_json->>'never_started')::boolean, false) = true
@@ -14213,15 +17073,19 @@ export async function runnerClaimDispatches(actor, runnerId, limit = 10, targetA
       await reconcileSupersededRunningBranchesTx(cx, supersededOnClaim);
     }
     const managedPublicOrigin = (process.env.HUB_CODEXWEB_URL || (hasBuiltinDevCodexWeb ? 'https://172.16.111.100:18788' : '')).replace(/\/$/, '');
+    const isSidecarDshRunner = /^(?:codexweb|tuning-runner)/i.test(String(runnerId || ''));
     const rows = targetAgentId
       ? await many(
           `UPDATE tuning_dispatches d
            SET status='claimed', claimed_by=$1, updated_at=now()
            WHERE d.id IN (
-             SELECT id FROM tuning_dispatches WHERE status='pending' AND target_agent_id=$3 ORDER BY created_at ASC LIMIT $2 FOR UPDATE SKIP LOCKED
+             SELECT id FROM tuning_dispatches
+             WHERE status='pending' AND target_agent_id=$3
+               AND (NOT $4::boolean OR harness = 'dsh')
+             ORDER BY created_at ASC LIMIT $2 FOR UPDATE SKIP LOCKED
            )
            RETURNING *`,
-          [runnerId, Math.min(20, Math.max(1, limit)), targetAgentId],
+          [runnerId, Math.min(20, Math.max(1, limit)), targetAgentId, isSidecarDshRunner],
           cx,
         )
       : await many(
@@ -14232,6 +17096,7 @@ export async function runnerClaimDispatches(actor, runnerId, limit = 10, targetA
              FROM tuning_dispatches d2
              LEFT JOIN agents a ON a.id::text = d2.target_agent_id
              WHERE d2.status='pending'
+               AND (NOT $4::boolean OR d2.harness = 'dsh')
                AND (
                  d2.target_agent_id = 'managed-default'
                  OR a.id IS NULL
@@ -14242,7 +17107,7 @@ export async function runnerClaimDispatches(actor, runnerId, limit = 10, targetA
              ORDER BY d2.created_at ASC LIMIT $2 FOR UPDATE OF d2 SKIP LOCKED
            )
            RETURNING *`,
-          [runnerId, Math.min(20, Math.max(1, limit)), managedPublicOrigin],
+          [runnerId, Math.min(20, Math.max(1, limit)), managedPublicOrigin, isSidecarDshRunner],
           cx,
         );
     return { dispatches: rows };
@@ -14297,19 +17162,25 @@ export async function runnerAuthorizeDispatch(actor, dispatchId, opts = {}) {
           reverifyAlreadyClosed = true;
         }
       }
-      const ovBlocked = !ov || ov.status !== 'active' || !ovGrant || grantMismatch || staleObjective || manualModeStopped || ['paused', 'completed'].includes(workflow.status) || reverifyAlreadyClosed;
+      const curOvEpoch = Math.max(1, Number(ov?.auto_state_json?.overseer_epoch || 1));
+      const dispOvEpoch = Math.max(1, Number(d.payload_json?.extra?.overseer_epoch || d.epoch || 1));
+      const staleOvEpoch = dispOvEpoch < curOvEpoch;
+      const harnessMismatch = Boolean(ov && d.harness && ov.harness && String(d.harness) !== String(ov.harness));
+      const ovBlocked = !ov || ov.status !== 'active' || !ovGrant || grantMismatch || staleOvEpoch || harnessMismatch || staleObjective || manualModeStopped || ['paused', 'completed', 'cancelled'].includes(workflow.status) || reverifyAlreadyClosed;
       if (ovBlocked) {
         const reason = !ov || ov.status !== 'active'
           ? 'overseer_not_active'
           : (!ovGrant || grantMismatch)
             ? 'codexweb_grant_revoked'
-            : staleObjective
-              ? `objective_version_changed:v${dObjVer}<v${workflow.objective_version}`
-              : manualModeStopped
-                ? 'overseer_manual_only'
-                : reverifyAlreadyClosed
-                  ? 'finding_already_resolved'
-                  : `workflow_${workflow.status}`;
+            : (staleOvEpoch || harnessMismatch)
+              ? `overseer_runtime_switched:e${dispOvEpoch}<e${curOvEpoch}`
+              : staleObjective
+                ? `objective_version_changed:v${dObjVer}<v${workflow.objective_version}`
+                : manualModeStopped
+                  ? 'overseer_manual_only'
+                  : reverifyAlreadyClosed
+                    ? 'finding_already_resolved'
+                    : `workflow_${workflow.status}`;
         const postA2APushes = [];
         if (!midTurn) {
           await cx.query(
@@ -14362,8 +17233,9 @@ export async function runnerAuthorizeDispatch(actor, dispatchId, opts = {}) {
         ? Number(d.objective_version)
         : (d.payload_json?.objective_version != null ? Number(d.payload_json.objective_version) : null);
       const staleObjective = dObjVer != null && dObjVer < Number(workflow.objective_version);
-      const wfStopped = ['paused', 'completed'].includes(workflow.status);
-      const wfWaitingReview = workflow.status === 'waiting_review' && ['dsh_turn', 'handoff_resume', 'resume_branch'].includes(d.action);
+      const wfStopped = ['paused', 'completed', 'cancelled'].includes(workflow.status);
+      const allowInWaitingReview = d.payload_json?.extra?.allow_in_waiting_review === true;
+      const wfWaitingReview = workflow.status === 'waiting_review' && !allowInWaitingReview && ['dsh_turn', 'handoff_resume', 'resume_branch'].includes(d.action);
       const brStopped = ['paused', 'paused_guardrail', 'quarantined', 'cancelled', 'completed'].includes(branch.status);
       const formalUnready = (branch.track === 'track_formal' && !branch.design_ready)
         || branch.status === 'queued'
@@ -14372,9 +17244,15 @@ export async function runnerAuthorizeDispatch(actor, dispatchId, opts = {}) {
       const dispCandId = d.payload_json?.extra?.candidate_experiment_id ? String(d.payload_json.extra.candidate_experiment_id) : '';
       const liveCandIdAuth = workflow.current_best_json?.experiment_id ? String(workflow.current_best_json.experiment_id) : '';
       const closeoutCandSuperseded = Boolean(isCloseoutDisp && dispCandId && liveCandIdAuth && dispCandId !== liveCandIdAuth);
+      // BR08: Question wakeup_branch targeting a wait that is already answered/withdrawn MUST NOT execute!
+      let waitAlreadyResolved = false;
+      if (!midTurn && d.action === 'wakeup_branch' && d.payload_json?.extra?.wait_id && !String(d.dedupe_key || '').includes('ans-')) {
+        const wCheck = await one(`SELECT status FROM tuning_waits WHERE id=$1 AND workflow_id=$2`, [String(d.payload_json.extra.wait_id), dMeta.workflow_id], cx);
+        if (!wCheck || wCheck.status !== 'open') waitAlreadyResolved = true;
+      }
       const blocked = midTurn
         ? (grantRevoked || staleEpoch || wfStopped || brStopped || formalUnready)
-        : (grantRevoked || staleEpoch || staleObjective || closeoutCandSuperseded || wfStopped || wfWaitingReview || brStopped || formalUnready);
+        : (grantRevoked || staleEpoch || staleObjective || closeoutCandSuperseded || waitAlreadyResolved || wfStopped || wfWaitingReview || brStopped || formalUnready);
       if (blocked) {
         const reason = grantRevoked
           ? 'codexweb_grant_revoked'
@@ -14386,11 +17264,13 @@ export async function runnerAuthorizeDispatch(actor, dispatchId, opts = {}) {
                 ? `branch_${branch.status}`
                 : formalUnready
                   ? 'design_ready_required'
-                  : closeoutCandSuperseded
-                    ? `closeout_candidate_superseded:${dispCandId.slice(0, 8)}!=${liveCandIdAuth.slice(0, 8)}`
-                    : staleObjective
-                      ? `objective_version_changed:v${dObjVer}<v${workflow.objective_version}`
-                      : `stale_epoch:${d.epoch}<${branch.epoch}`;
+                  : waitAlreadyResolved
+                    ? 'wait_already_resolved'
+                    : closeoutCandSuperseded
+                      ? `closeout_candidate_superseded:${dispCandId.slice(0, 8)}!=${liveCandIdAuth.slice(0, 8)}`
+                      : staleObjective
+                        ? `objective_version_changed:v${dObjVer}<v${workflow.objective_version}`
+                        : `stale_epoch:${d.epoch}<${branch.epoch}`;
         if (!midTurn) {
           await cx.query(
             `UPDATE tuning_dispatches SET status='superseded', result_json=$2, updated_at=now() WHERE id=$1`,
@@ -14422,10 +17302,15 @@ export async function runnerAckDispatch(actor, dispatchId, rawInput) {
   const input = z.object({
     ok: z.boolean(),
     ack_epoch: z.number().int().positive(),
+    overseer_epoch: z.number().int().positive().optional(),
+    target_user_ordinal: z.number().int().min(0).max(100000).optional(),
+    turn_id: z.string().trim().max(160).optional(),
+    delivery_state: z.enum(['executed', 'steered', 'queued', 'bound', 'failed']).optional(),
+    queue_item_id: z.string().trim().max(120).optional(),
     session_id: z.string().trim().max(120).optional(),
     session_url: z.string().trim().max(300).optional(),
     summary: z.string().trim().max(4000).optional(),
-    raw_output: z.string().max(65000).optional(),
+    raw_output: z.string().max(125000).optional(),
     async_finalized: z.boolean().optional(),
     oversight_verdict: z.record(z.string(), z.unknown()).optional(),
     rectification_report: z.record(z.string(), z.unknown()).optional(),
@@ -14437,6 +17322,7 @@ export async function runnerAckDispatch(actor, dispatchId, rawInput) {
     stop_status: z.enum(['completed', 'stop_confirmed', 'stop_unverified', 'timeout_unverified']).optional(),
     live_running: z.boolean().optional(),
     waiting_input: z.boolean().optional(),
+    steered_during_run: z.boolean().optional(),
     queued_during_run: z.boolean().optional(),
     queue_pruned: z.number().int().min(0).max(500).optional(),
     delivered_warning_ids: z.array(z.string().max(80)).max(20).optional(),
@@ -14491,20 +17377,27 @@ export async function runnerAckDispatch(actor, dispatchId, rawInput) {
         ? Number(d.objective_version)
         : (d.payload_json?.objective_version != null ? Number(d.payload_json.objective_version) : null);
       const isStaleObj = dObjVer != null && dObjVer < Number(workflow.objective_version);
-      const isPausedOrDone = ['paused', 'completed'].includes(workflow.status);
+      const isPausedOrDone = ['paused', 'completed', 'cancelled'].includes(workflow.status);
       const isManualStopped = Boolean(extraOv.auto_triggered === true && ovUpdated && ovUpdated.auto_mode === false);
       const dispGrantId = d.payload_json?.codexweb_grant_id ? String(d.payload_json.codexweb_grant_id) : '';
       const isGrantRevoked = Boolean(dispGrantId && (!ovUpdated || ovUpdated.status !== 'active' || String(ovUpdated.codexweb_grant_id || '') !== dispGrantId));
+      // T01: Strict overseer_epoch + harness fence — late receipts from an old harness/epoch NEVER overwrite session_id, pending_async_review, or register findings!
+      const curOvEpochAck = Math.max(1, Number(ovUpdated?.auto_state_json?.overseer_epoch || 1));
+      const dispOvEpochAck = Math.max(1, Number(input.overseer_epoch || extraOv.overseer_epoch || d.epoch || 1));
+      const isOvEpochStale = dispOvEpochAck < curOvEpochAck;
+      const isOvHarnessSwitched = Boolean(ovUpdated && d.harness && ovUpdated.harness && String(d.harness) !== String(ovUpdated.harness));
 
-      // A03 Q01 + A13 Q05: Stale-version, paused/completed, manual-stopped, or grant-revoked oversight receipts NEVER pollute the current objective version!
-      if (isStaleObj || isPausedOrDone || isManualStopped || isGrantRevoked) {
-        const lateReason = isStaleObj
-          ? `objective_version_changed:v${dObjVer}<v${workflow.objective_version}`
-          : isManualStopped
-            ? 'overseer_manual_only'
-            : isGrantRevoked
-              ? 'codexweb_grant_revoked'
-              : `workflow_${workflow.status}`;
+      // A03 Q01 + A13 Q05 + T01: Stale-version, switched-runtime, paused/completed, manual-stopped, or grant-revoked oversight receipts NEVER pollute current state!
+      if (isStaleObj || isPausedOrDone || isManualStopped || isGrantRevoked || isOvEpochStale || isOvHarnessSwitched) {
+        const lateReason = (isOvEpochStale || isOvHarnessSwitched)
+          ? `overseer_runtime_switched:e${dispOvEpochAck}<e${curOvEpochAck}:${d.harness}->${ovUpdated?.harness || ''}`
+          : isStaleObj
+            ? `objective_version_changed:v${dObjVer}<v${workflow.objective_version}`
+            : isManualStopped
+              ? 'overseer_manual_only'
+              : isGrantRevoked
+                ? 'codexweb_grant_revoked'
+                : `workflow_${workflow.status}`;
         await cx.query(
           `UPDATE tuning_dispatches SET status='superseded', ack_epoch=$2, result_json=$3, updated_at=now() WHERE id=$1`,
           [dispatchId, input.ack_epoch, JSON.stringify({
@@ -14519,7 +17412,7 @@ export async function runnerAckDispatch(actor, dispatchId, rawInput) {
           `已拦截过期/作废的监管回执（原因：${lateReason} · 保留已消耗 ${Number(input.tokens_delta || 0)} tok 账目，不向目标 v${workflow.objective_version} 写入旧判定）`,
           { dispatch_id: dispatchId, overseer_id: ovId, reason: lateReason, dispatch_objective_version: dObjVer, current_objective_version: workflow.objective_version, tokens_delta: Number(input.tokens_delta || 0) });
         const postLatePushes = [];
-        if (isStaleObj && ovUpdated && ovUpdated.status === 'active' && workflow.status === 'running') {
+        if (isStaleObj && !isOvEpochStale && !isOvHarnessSwitched && ovUpdated && ovUpdated.status === 'active' && workflow.status === 'running') {
           const drainedLate = await drainQueuedOversightTriggerTx(cx, workflow, ovUpdated, actor.id);
           if (drainedLate) postLatePushes.push(drainedLate);
         }
@@ -14543,11 +17436,20 @@ export async function runnerAckDispatch(actor, dispatchId, rawInput) {
 
       // Async Codex/AGY oversight dispatch: turn has just launched and is still running — record pending_async_review so worker finalizes verdict upon completion instead of falsely flagging verdict_missing!
       if (input.ok && input.live_running === true && !input.async_finalized && !input.oversight_verdict && ovUpdated) {
+        const prevAutoSt = ovUpdated.auto_state_json && typeof ovUpdated.auto_state_json === 'object' ? { ...ovUpdated.auto_state_json } : {};
+        const boundSidAsync = input.session_id || ovUpdated.session_id || null;
+        const sessKeyAsync = boundSidAsync ? `${ovUpdated.harness || d.harness || 'codex'}:${boundSidAsync}` : '';
+        const baselinesAsync = prevAutoSt.session_token_baselines && typeof prevAutoSt.session_token_baselines === 'object' ? prevAutoSt.session_token_baselines : {};
+        const startSessTokens = sessKeyAsync ? Number(baselinesAsync[sessKeyAsync] || 0) : 0;
         const nextAutoSt = {
-          ...(ovUpdated.auto_state_json && typeof ovUpdated.auto_state_json === 'object' ? ovUpdated.auto_state_json : {}),
+          ...prevAutoSt,
           pending_async_review: {
             dispatch_id: dispatchId,
-            session_id: input.session_id || ovUpdated.session_id || null,
+            session_id: boundSidAsync,
+            harness: ovUpdated.harness || d.harness || 'codex',
+            overseer_epoch: curOvEpochAck,
+            target_user_ordinal: input.target_user_ordinal != null ? Number(input.target_user_ordinal) : null,
+            start_session_tokens: startSessTokens,
             focus: extraOv.focus || 'adversarial_test',
             trigger_kind: extraOv.trigger_kind || 'manual',
             started_at: new Date().toISOString(),
@@ -14557,12 +17459,14 @@ export async function runnerAckDispatch(actor, dispatchId, rawInput) {
           dispatch_id: dispatchId,
           ok: true,
           in_flight: true,
+          harness: ovUpdated.harness || d.harness || 'codex',
+          overseer_epoch: curOvEpochAck,
           focus: extraOv.focus || 'adversarial_test',
           trigger_kind: extraOv.trigger_kind || 'manual',
           auto_triggered: Boolean(extraOv.auto_triggered),
           model_turn_executed: true,
           tokens_delta: Number(input.tokens_delta || 0),
-          session_id: input.session_id || ovUpdated.session_id || null,
+          session_id: boundSidAsync,
           summary: String(input.summary || `${String(ovUpdated.harness || 'codex').toUpperCase()} 正在异步执行独立监管审查…`).slice(0, 1200),
           verdict_parsed: false,
           verdict_missing: false,
@@ -15038,6 +17942,46 @@ export async function runnerAckDispatch(actor, dispatchId, rawInput) {
               expectedReviewToken: extraOv.closeout_review_token || null,
               expectedCloseoutRevision: extraOv.closeout_revision || null,
             });
+            // If a closeout review passes with 0 new blockers, auto-close THIS overseer's own prior closeout blockers
+            // so a passing rev N+1 review never leaves a stale rev N blocker blocking submission!
+            if (nextReviewSt === 'passed' && newBlockers.length === 0) {
+              const priorOpenBlks = await many(
+                `SELECT f.*, d_src.payload_json->'extra'->>'trigger_kind' AS src_trigger_kind
+                 FROM tuning_oversight_findings f
+                 LEFT JOIN tuning_dispatches d_src ON d_src.id::text = f.source_dispatch_id
+                 WHERE f.workflow_id=$1
+                   AND f.overseer_id=$2
+                   AND f.objective_version=$3
+                   AND f.severity='blocker'
+                   AND f.status IN ('open','acknowledged')`,
+                [activeWf.id, ovUpdated.id, activeWf.objective_version],
+                cx,
+              );
+              const passSummaryTxt = String(parsedVerdict?.summary || '');
+              const passRawTxt = String(input.raw_output || '');
+              const passRev = extraOv.closeout_revision ?? curCoForOv?.revision ?? '?';
+              for (const pb of priorOpenBlks) {
+                const shouldAutoClose = pb.src_trigger_kind === 'closeout_completed'
+                  || passSummaryTxt.includes(String(pb.id))
+                  || passRawTxt.includes(String(pb.id));
+                if (!shouldAutoClose) continue;
+                const autoCloseNote = `[收尾复审 pass 自动闭环 · rev ${passRev}] ${passSummaryTxt.slice(0, 480) || '独立监管 Agent 已复审新版收尾并给出 pass 判定'}`.slice(0, 600);
+                const closedPb = await one(
+                  `UPDATE tuning_oversight_findings
+                   SET status='resolved', resolution_note=$2, resolved_by=$3, resolved_at=now(),
+                       resolved_mode='overseer_closeout_recheck_passed', updated_at=now()
+                   WHERE id=$1 AND status IN ('open','acknowledged') RETURNING *`,
+                  [pb.id, autoCloseNote, ovUpdated.overseer_member_id],
+                  cx,
+                );
+                if (closedPb) {
+                  resolvedFindings.push(closedPb);
+                  await emitTuningEvent(cx, activeWf, ovUpdated.overseer_member_id, closedPb.target_scope === 'workflow' ? null : closedPb.target_scope, 'oversight_finding_resolved',
+                    `🤖 独立监管 Agent (@${ovUpdated.overseer_member_id}) 复审新版交付收尾 (rev ${passRev}) 通过，自动闭环原收尾阻断「${closedPb.title}」`,
+                    { finding_id: closedPb.id, dispatch_id: dispatchId, closeout_revision: extraOv.closeout_revision ?? curCoForOv?.revision ?? null, autonomous: true, resolved_mode: 'overseer_closeout_recheck_passed' });
+                }
+              }
+            }
             // If a closeout review fails/misses verdict/violates scope while workflow was somehow in waiting_review, bounce it back to running!
             if (isCloseoutTrigger && nextReviewSt !== 'passed' && activeWf.status === 'waiting_review') {
               activeWf = await bounceWaitingReviewOnBlockerTx(cx, activeWf, ovUpdated.overseer_member_id, {
@@ -15056,6 +18000,9 @@ export async function runnerAckDispatch(actor, dispatchId, rawInput) {
         const receipt = {
           dispatch_id: dispatchId,
           ok: input.ok,
+          in_flight: false,
+          harness: ovUpdated.harness || d.harness || 'dsh',
+          overseer_epoch: curOvEpochAck,
           focus: extraOv.focus || 'adversarial_test',
           trigger_kind: extraOv.trigger_kind || 'manual',
           auto_triggered: Boolean(extraOv.auto_triggered),
@@ -15249,17 +18196,19 @@ export async function runnerAckDispatch(actor, dispatchId, rawInput) {
       const lateNoteSuffix = hasUnconfirmed && !String(branch.last_summary || '').includes('待核对')
         ? '｜中断时原生网关未返回可靠增量用量（实际消耗待核对）'
         : '';
+      // BR16: When isStaleEpoch (d.epoch < branch.epoch, e.g., after handoff or pause+re-epoch), NEVER backfill old session_id/session_url onto the new epoch!
+      const allowLateSessionBackfill = !isStaleEpoch && (!d.harness || !branch.harness || String(d.harness) === String(branch.harness));
       const updatedBranch = await one(
         `UPDATE tuning_branches
-         SET session_id=COALESCE(session_id, $2),
-             session_url=COALESCE(session_url, $3),
+         SET session_id=CASE WHEN $8::boolean THEN COALESCE(session_id, $2) ELSE session_id END,
+             session_url=CASE WHEN $8::boolean THEN COALESCE(session_url, $3) ELSE session_url END,
              tokens_used=tokens_used+$4,
              current_resource_node=CASE WHEN $7 THEN NULL ELSE current_resource_node END,
              runtime_context_json=$6,
              last_summary=CASE WHEN $5 <> '' THEN left(COALESCE(last_summary, '') || $5, 1900) ELSE last_summary END,
              updated_at=now()
          WHERE id=$1 RETURNING *`,
-        [branch.id, input.session_id || null, input.session_url || null, incurredTokens, lateNoteSuffix, JSON.stringify(baseRt), releasedStopNow],
+        [branch.id, input.session_id || null, input.session_url || null, incurredTokens, lateNoteSuffix, JSON.stringify(baseRt), releasedStopNow, allowLateSessionBackfill],
         cx,
       );
       if (incurredTokens > 0) {
@@ -15312,6 +18261,9 @@ export async function runnerAckDispatch(actor, dispatchId, rawInput) {
           transient_gateway_error: Boolean(input.transient_gateway_error),
           quarantined: false,
         });
+        if (d.action === 'wakeup_branch' && d.payload_json?.extra?.wait_id && !String(d.dedupe_key || '').includes('ans-')) {
+          await reconcileOpenWaitsTx(cx, workflow, actor.id, { failedWakeupWaitId: String(d.payload_json.extra.wait_id), reason: failReason });
+        }
         return { ok: false, quarantined: false, branch: keptBranch };
       }
 
@@ -15334,6 +18286,9 @@ export async function runnerAckDispatch(actor, dispatchId, rawInput) {
         [d.workflow_id, d.branch_key],
       );
       await emitTuningEvent(cx, workflow, actor.id, d.branch_key, 'dispatch_quarantined', reason, { dispatch_id: dispatchId, ack_epoch: input.ack_epoch, dispatch_epoch: d.epoch });
+      if (d.action === 'wakeup_branch' && d.payload_json?.extra?.wait_id && !String(d.dedupe_key || '').includes('ans-')) {
+        await reconcileOpenWaitsTx(cx, workflow, actor.id, { failedWakeupWaitId: String(d.payload_json.extra.wait_id), reason });
+      }
       return { ok: false, quarantined: true, branch: qBranch };
     }
 
@@ -15414,34 +18369,69 @@ export async function runnerAckDispatch(actor, dispatchId, rawInput) {
       baseRt.last_delivered_warning_ids = input.delivered_warning_ids.slice(0, 20);
       baseRt.last_delivered_warnings_at = new Date().toISOString();
     }
-    // AR12: Track rules_version_delivered vs rules_version_applied honestly!
+    // BR05: Queued-only delivery (409 -> /queue) is NOT yet executed by the model!
+    const isQueuedOnly = input.queued_during_run === true || input.delivery_state === 'queued';
+    const effectiveTurnExecuted = Boolean(input.ok === true && input.model_turn_executed === true && !isQueuedOnly);
+
+    // AR12 & BR05: Track rules_version_queued vs rules_version_delivered vs rules_version_applied honestly!
     const ackRulesVer = Number(input.delivered_rules_version || d.payload_json?.extra?.rules_version || 0);
     if (ackRulesVer > 0) {
-      baseRt.rules_version_delivered = Math.max(Number(baseRt.rules_version_delivered || 0), ackRulesVer);
-      if (input.ok === true && input.model_turn_executed === true) {
-        baseRt.rules_version_applied = Math.max(Number(baseRt.rules_version_applied || 0), ackRulesVer);
-        baseRt.rules_version_applied_at = new Date().toISOString();
+      if (isQueuedOnly) {
+        baseRt.rules_version_queued = Math.max(Number(baseRt.rules_version_queued || 0), ackRulesVer);
+      } else {
+        baseRt.rules_version_delivered = Math.max(Number(baseRt.rules_version_delivered || 0), ackRulesVer);
+        if (effectiveTurnExecuted) {
+          baseRt.rules_version_applied = Math.max(Number(baseRt.rules_version_applied || 0), ackRulesVer);
+          baseRt.rules_version_applied_at = new Date().toISOString();
+        }
       }
     }
     // AR09: Clear transient 'preparing' dispatch_state once an execution ack arrives
     if (baseRt.dispatch_state === 'preparing') {
-      baseRt.dispatch_state = input.model_turn_executed ? 'executed' : (input.ok ? 'bound' : 'failed');
+      baseRt.dispatch_state = effectiveTurnExecuted ? 'executed' : (isQueuedOnly ? 'queued' : (input.ok ? 'bound' : 'failed'));
     }
-    // AR02: Only advance Watchdog #3 consecutive_no_progress_pulses when a silence-guard wakeup ACTUALLY executed a model turn!
+    // BR10: On any genuinely executed lead turn, clear gateway outage counter & episode cleanly!
+    if (effectiveTurnExecuted && (branch.role === 'master' || branch.branch_key === 'lead')) {
+      baseRt.consecutive_silence_gateway_failures = 0;
+      delete baseRt.gateway_outage_episode_id;
+      delete baseRt.last_gateway_alert_at;
+    }
+    // AR02 & BR05 & BR06: Only advance Watchdog #3 consecutive_no_progress_pulses when a silence-guard wakeup ACTUALLY executed (not queued!) under the CURRENT objective version with no new progress!
     const pulseStageAck = Number(d.payload_json?.extra?.silence_pulse_stage || 0);
     if (pulseStageAck > 0 && (branch.role === 'master' || branch.branch_key === 'lead')) {
-      if (input.ok === true && input.model_turn_executed === true) {
+      const dispObjVerPulse = Number(d.objective_version || d.payload_json?.objective_version || workflow.objective_version);
+      const pulseObjMatches = dispObjVerPulse === Number(workflow.objective_version);
+      const baselineProgPulse = d.payload_json?.extra?.baseline_progress_count;
+      let progressAdvancedDuringPulse = false;
+      if (pulseObjMatches && baselineProgPulse != null) {
+        const curProgPulse = await computeWorkflowProgressCountTx(cx, workflow.id, workflow.objective_version);
+        if (curProgPulse.total_progress > Number(baselineProgPulse)) {
+          progressAdvancedDuringPulse = true;
+        }
+      }
+      if (effectiveTurnExecuted && pulseObjMatches && !progressAdvancedDuringPulse) {
         baseRt.consecutive_no_progress_pulses = Math.max(Number(baseRt.consecutive_no_progress_pulses || 0), pulseStageAck);
         baseRt.last_executed_silence_pulse_dispatch_id = dispatchId;
         baseRt.last_executed_silence_pulse_at = new Date().toISOString();
+      } else if (progressAdvancedDuringPulse) {
+        baseRt.consecutive_no_progress_pulses = 0;
       }
-      if (baseRt.pending_silence_pulse && String(baseRt.pending_silence_pulse.dispatch_id || '') === String(dispatchId)) {
+      if (!isQueuedOnly && baseRt.pending_silence_pulse && String(baseRt.pending_silence_pulse.dispatch_id || '') === String(dispatchId)) {
         delete baseRt.pending_silence_pulse;
       }
     }
-    // AR05: When DSH reports waiting_input (input-required) with no open wait record, create a real actionable tuning_waits row + notify!
+    // AR05 & BR07: When DSH reports waiting_input (input-required) with no open wait record, create a real actionable tuning_waits row — with cycle & liveness check!
     if (input.waiting_input === true && openWaitsOnAck === 0) {
-      const waitTarget = (branch.role === 'master' || branch.branch_key === 'lead' || workflow.objective_json?.workflow_mode === 'dual_audit') ? 'human' : 'lead';
+      let waitTarget = (branch.role === 'master' || branch.branch_key === 'lead' || workflow.objective_json?.workflow_mode === 'dual_audit') ? 'human' : 'lead';
+      if (waitTarget === 'lead') {
+        const openEdgesNow = await many(`SELECT from_branch, to_branch FROM tuning_waits WHERE workflow_id=$1 AND status='open'`, [d.workflow_id], cx);
+        const leadCheck = await one(`SELECT status FROM tuning_branches WHERE workflow_id=$1 AND branch_key='lead'`, [d.workflow_id], cx);
+        const wouldCycle = Boolean(detectWaitCycle(openEdgesNow, d.branch_key, 'lead'));
+        const leadInactive = !leadCheck || !['idle', 'running'].includes(leadCheck.status);
+        if (wouldCycle || leadInactive) {
+          waitTarget = 'human';
+        }
+      }
       const inputQ = [
         `会话 (${input.session_id || branch.session_id || d.branch_key}) 返回「等待输入 (input-required)」，需要明确答复后才可继续执行：`,
         String(input.summary || '请查看原生会话上下文并给出下一步确认指示。').slice(0, 600),
@@ -15455,6 +18445,7 @@ export async function runnerAckDispatch(actor, dispatchId, rawInput) {
           d.branch_key,
           waitTarget,
           JSON.stringify({
+            objective_version: Number(workflow.objective_version || 1),
             dispatch_id: dispatchId,
             session_id: input.session_id || branch.session_id || null,
             session_url: input.session_url || branch.session_url || null,
@@ -15491,7 +18482,13 @@ export async function runnerAckDispatch(actor, dispatchId, rawInput) {
         }
       }
     }
-    if (workflow.objective_json?.workflow_mode === 'dual_audit' && input.raw_output && String(input.raw_output).trim()) {
+    if (
+      workflow.objective_json?.workflow_mode === 'dual_audit'
+      && effectiveTurnExecuted
+      && input.raw_output
+      && String(input.raw_output).trim()
+      && !isSyntheticDualBindText(String(input.raw_output))
+    ) {
       baseRt.last_full_reply = clipDualRelayText(String(input.raw_output));
     }
     if (input.model_fallback_note) {
@@ -15611,9 +18608,13 @@ export async function runnerAckDispatch(actor, dispatchId, rawInput) {
     const postA2APushes = [];
     if (workflow.status === 'running' && !isStopAction) {
       const fullExecText = String(input.raw_output || input.summary || '');
-      const parsedRect = input.rectification_report && typeof input.rectification_report === 'object'
-        ? input.rectification_report
-        : extractStructuredBlock(fullExecText, 'am-rectification');
+      const isAsyncLaunchReceipt = input.live_running === true;
+      const looksSyntheticLaunch = /^(已通过\s+(?:Codex|AGY|DSH)\s+会话|已绑定\s+(?:Codex|AGY|DSH)\s+会话|已排队至\s+(?:Codex|AGY|DSH)|已向\s+(?:Codex|AGY|DSH))/i.test(fullExecText.trim());
+      const parsedRect = (!isAsyncLaunchReceipt && !looksSyntheticLaunch)
+        ? (input.rectification_report && typeof input.rectification_report === 'object'
+            ? input.rectification_report
+            : extractStructuredBlock(fullExecText, 'am-rectification'))
+        : null;
       const isChallengeTurn = Boolean(d.payload_json?.extra?.a2a_oversight_challenge === true);
       const isLeadArbitratedTurn = Boolean(d.payload_json?.extra?.a2a_lead_arbitrated_rectification === true);
       const deferStatuses = new Set(['received', 'planned', 'pending', 'deferred', 'not_started']);
@@ -15650,7 +18651,24 @@ export async function runnerAckDispatch(actor, dispatchId, rawInput) {
         }
       };
 
-      if (parsedRect && Array.isArray(parsedRect.rectifications) && parsedRect.rectifications.length) {
+      const challengeFids = Array.isArray(d.payload_json?.extra?.finding_ids) && d.payload_json.extra.finding_ids.length
+        ? d.payload_json.extra.finding_ids.map(String).filter(Boolean)
+        : (d.payload_json?.extra?.finding_id ? [String(d.payload_json.extra.finding_id)] : []);
+
+      if (isChallengeTurn && (isAsyncLaunchReceipt || looksSyntheticLaunch) && challengeFids.length > 0) {
+        // Async Codex/AGY dispatch just started executing — NEVER treat the launch receipt as a final rectification reply!
+        // Persist pending_rectification on branch runtime_context_json so syncLiveAsyncSessionsCycle captures the real reply upon completion.
+        const rtPend = (updatedBranch.runtime_context_json && typeof updatedBranch.runtime_context_json === 'object')
+          ? { ...updatedBranch.runtime_context_json }
+          : {};
+        rtPend.pending_rectification = {
+          finding_ids: challengeFids,
+          dispatch_id: dispatchId,
+          lead_arbitrated: isLeadArbitratedTurn,
+          queued_at: new Date().toISOString(),
+        };
+        await cx.query(`UPDATE tuning_branches SET runtime_context_json=$2 WHERE id=$1`, [updatedBranch.id, JSON.stringify(rtPend)]);
+      } else if (parsedRect && Array.isArray(parsedRect.rectifications) && parsedRect.rectifications.length) {
         for (const rItem of parsedRect.rectifications.slice(0, 6)) {
           classifyRectItem(rItem);
         }
@@ -15661,10 +18679,8 @@ export async function runnerAckDispatch(actor, dispatchId, rawInput) {
             `执行 Agent (${updatedBranch.branch_key}) 回复状态为「${resCls.status}」（尚未完成实质整改），保持发现为原状态、暂不触发复核`,
             { finding_id: resCls.finding_id, dispatch_id: dispatchId, status: resCls.status });
         }
-      } else if (isChallengeTurn && input.model_turn_executed === true) {
-        const fallbackFids = Array.isArray(d.payload_json?.extra?.finding_ids) && d.payload_json.extra.finding_ids.length
-          ? d.payload_json.extra.finding_ids.map(String).filter(Boolean)
-          : (d.payload_json?.extra?.finding_id ? [String(d.payload_json.extra.finding_id)] : []);
+      } else if (isChallengeTurn && input.model_turn_executed === true && !isAsyncLaunchReceipt && !looksSyntheticLaunch) {
+        const fallbackFids = challengeFids;
         const trimmedExec = fullExecText.trim();
         const looksDeferred = trimmedExec.length < 20 || deferRegex.test(trimmedExec);
         if (fallbackFids.length && looksDeferred) {
@@ -15781,36 +18797,67 @@ export async function runnerAckDispatch(actor, dispatchId, rawInput) {
       }
 
       // Dual-Core Adversarial Audit: immediately auto-relay when synchronous DSH turn finishes on dev or audit!
+      let dualTerminalNow = false;
+      const isHumanNudgeDisp = Boolean(
+        d.payload_json?.extra?.is_human_nudge === true
+        || String(d.payload_json?.extra?.dual_direction || '').startsWith('human_nudge_'),
+      );
       if (
         workflow.objective_json?.workflow_mode === 'dual_audit'
         && workflow.objective_json?.dual_loop?.enabled === true
-        && input.ok === true
-        && input.model_turn_executed === true
+        && effectiveTurnExecuted
         && !input.live_running
         && !input.waiting_input
+        && !isHumanNudgeDisp
         && (updatedBranch.branch_key === 'dev' || updatedBranch.branch_key === 'audit')
       ) {
         const loopSt = String(workflow.objective_json.dual_loop.state || '');
         const relayDir = (updatedBranch.branch_key === 'dev' && loopSt === 'waiting_dev')
           ? 'dev_to_audit'
           : ((updatedBranch.branch_key === 'audit' && loopSt === 'waiting_audit') ? 'audit_to_dev' : null);
-        const relayText = String(input.raw_output || updatedBranch.runtime_context_json?.last_full_reply || input.summary || '').trim();
-        if (relayDir && relayText) {
+        const relayText = String(input.raw_output || updatedBranch.runtime_context_json?.last_full_reply || '').trim();
+        if (relayDir && relayText && !isSyntheticDualBindText(relayText)) {
           const rOut = await relayDualAuditTurnTx(cx, workflow.id, actor.id, {
             direction: relayDir,
             sourceText: relayText,
+            dispatchId,
+            nativeTurnId: input.turn_id || null,
+            deliveryId: d.payload_json?.extra?.dual_delivery_id || null,
+            isHumanNudge: isHumanNudgeDisp,
+            auditorMemberId: d.payload_json?.extra?.auditor_member_id || null,
             forceSend: false,
             triggerSource: 'sync_ack',
           });
           if (rOut?.pushItem) postA2APushes.push(rOut.pushItem);
+          if (['passed', 'blocked', 'max_rounds', 'completed'].includes(String(rOut?.loop?.state || ''))) {
+            dualTerminalNow = true;
+          }
         }
       }
+      // T15: Tell synchronous runner clearly if branch/workflow has reached terminal state so it skips trailing /milestone!
+      const freshBrAfterAck = await one(`SELECT status FROM tuning_branches WHERE id=$1`, [updatedBranch.id], cx);
+      const freshWfAfterAck = await one(`SELECT status FROM tuning_workflows WHERE id=$1`, [workflow.id], cx);
+      const isTerminalAfterAck = Boolean(
+        dualTerminalNow
+        || ['completed', 'cancelled'].includes(String(freshBrAfterAck?.status || ''))
+        || ['completed', 'cancelled'].includes(String(freshWfAfterAck?.status || '')),
+      );
+      return {
+        ok: true,
+        quarantined: false,
+        branch: freshBrAfterAck ? { ...updatedBranch, status: freshBrAfterAck.status } : updatedBranch,
+        skip_milestone: isTerminalAfterAck,
+        terminal_workflow_or_branch: isTerminalAfterAck,
+        ...(postA2APushes.length ? { __postA2APushes: postA2APushes } : {}),
+      };
     }
 
     return {
       ok: true,
       quarantined: false,
       branch: updatedBranch,
+      skip_milestone: ['completed', 'cancelled'].includes(String(updatedBranch.status || '')) || ['completed', 'cancelled'].includes(String(workflow.status || '')),
+      terminal_workflow_or_branch: ['completed', 'cancelled'].includes(String(updatedBranch.status || '')) || ['completed', 'cancelled'].includes(String(workflow.status || '')),
       ...(postA2APushes.length ? { __postA2APushes: postA2APushes } : {}),
     };
   });
@@ -16400,4 +19447,223 @@ export async function deleteTaskTemplate(actor, templateId) {
   ensure(existing.created_by === actor.id || actor.role === 'admin', 'FORBIDDEN', '仅模板创建人或管理员可删除该自定义模板', 403);
   await db.query(`DELETE FROM tuning_task_templates WHERE id=$1`, [templateId]);
   return { ok: true, id: templateId, am_project_name: existing.am_project_name, project_path: existing.project_path };
+}
+
+export async function enqueueSilencePulseDispatchTx(cx, workflow, leadBranch, {
+  prompt,
+  runLabel,
+  stage,
+  baselineProgressCount,
+  rulesVersion,
+} = {}) {
+  const disp = await enqueueDispatch(cx, workflow, workflow.task_number, leadBranch, 'dsh_turn', {
+    dsh_prompt: prompt,
+    prompt,
+    run_label: String(runLabel || `自主推进巡检 (${stage})`).slice(0, 140),
+    silence_pulse_stage: Number(stage || 1),
+    baseline_progress_count: baselineProgressCount != null ? Number(baselineProgressCount) : null,
+    rules_version: rulesVersion != null ? Number(rulesVersion) : null,
+    dedupe_suffix: `sp-${Number(stage || 1)}-${randomUUID().slice(0, 8)}`,
+  });
+  await cx.query(
+    `UPDATE tuning_branches SET status='running', updated_at=now() WHERE id=$1 AND status='idle'`,
+    [leadBranch.id],
+  );
+  await emitTuningEvent(cx, workflow, workflow.created_by || 'system', 'lead', 'dsh_dispatched',
+    `系统巡检已唤醒主控 lead (${String(leadBranch.harness || 'dsh').toUpperCase()}) · ${String(runLabel || `阶段 ${stage}`)}`,
+    { dispatch_id: disp?.id || null, run_label: runLabel, silence_pulse_stage: Number(stage || 1), baseline_progress_count: baselineProgressCount });
+  return disp;
+}
+
+/**
+ * T13: Paginated full-text dual-audit alternation history reader — returns untrimmed full_text
+ * from durable `tuning_events` (falling back to `dual_loop.history` for legacy rows).
+ */
+export async function listDualAuditHistory(actor, workflowId, { offset = 0, limit = 50, entryId = '' } = {}) {
+  await ensureTuningSchema();
+  return transaction(async cx => {
+    const workflow = await requireWorkflowAccess(cx, actor, workflowId);
+    const safeOffset = Math.max(0, Math.trunc(Number(offset) || 0));
+    const safeLimit = Math.min(200, Math.max(1, Math.trunc(Number(limit) || 50)));
+    const evRows = await many(
+      `SELECT id, created_at, kind, branch_key, title, detail_json
+       FROM tuning_events
+       WHERE workflow_id=$1 AND kind IN ('dual_audit_relayed','dual_audit_passed','dual_audit_blocked','dual_audit_max_rounds')
+       ORDER BY id ASC`,
+      [workflowId],
+      cx,
+    );
+    const itemsFromEvents = evRows
+      .map(r => {
+        const d = r.detail_json && typeof r.detail_json === 'object' ? r.detail_json : {};
+        const fullText = String(d.full_text || d.summary || r.title || '');
+        return {
+          id: String(d.entry_id || d.history_entry_id || r.id),
+          entry_id: String(d.entry_id || d.history_entry_id || r.id),
+          event_id: r.id,
+          ts: d.ts || r.created_at,
+          at: d.at || d.ts || r.created_at,
+          round: Number(d.round || 1),
+          from: d.from || (r.branch_key === 'audit' ? 'audit' : 'dev'),
+          to: d.to || (r.kind === 'dual_audit_passed' ? 'done' : r.kind === 'dual_audit_blocked' ? 'blocked' : r.kind === 'dual_audit_max_rounds' ? 'max_rounds' : (r.branch_key === 'audit' ? 'dev' : 'audit')),
+          verdict: d.verdict || null,
+          steer: d.steer !== undefined ? Boolean(d.steer) : null,
+          dispatch_id: d.dispatch_id || null,
+          delivery_id: d.delivery_id || null,
+          auditor_member_id: d.auditor_member_id || null,
+          snippet: String(d.snippet || d.summary || makeDualSnippet(fullText)),
+          summary: String(d.summary || fullText.slice(0, 800)),
+          full_text: fullText,
+          full_text_length: fullText.length,
+        };
+      });
+    const inlineHist = Array.isArray(workflow.objective_json?.dual_loop?.history) ? workflow.objective_json.dual_loop.history : [];
+    const allItems = itemsFromEvents.length >= inlineHist.length ? itemsFromEvents : inlineHist.map((h, idx) => ({
+      id: String(h.entry_id || h.id || `inline-${idx}`),
+      entry_id: String(h.entry_id || h.id || `inline-${idx}`),
+      ts: h.at || h.ts || null,
+      at: h.at || h.ts || null,
+      round: Number(h.round || 1),
+      from: h.from || 'dev',
+      to: h.to || 'audit',
+      verdict: h.verdict || null,
+      steer: h.steer !== undefined ? Boolean(h.steer) : null,
+      dispatch_id: h.dispatch_id || null,
+      delivery_id: h.delivery_id || null,
+      auditor_member_id: h.auditor_member_id || null,
+      snippet: String(h.snippet || h.summary || makeDualSnippet(h.full_text || '')),
+      summary: String(h.summary || h.snippet || ''),
+      full_text: String(h.full_text || h.summary || ''),
+      full_text_length: String(h.full_text || h.summary || '').length,
+    }));
+    if (entryId) {
+      const match = allItems.find(x => String(x.id) === String(entryId));
+      return { total: allItems.length, items: match ? [match] : [], offset: 0, limit: 1 };
+    }
+    const sliced = allItems.slice(safeOffset, safeOffset + safeLimit);
+    return {
+      total: allItems.length,
+      offset: safeOffset,
+      limit: safeLimit,
+      has_more: safeOffset + sliced.length < allItems.length,
+      items: sliced,
+    };
+  });
+}
+
+/**
+ * Capture genuine rectification output for an async Codex/AGY branch AFTER the turn transitions
+ * from running -> idle (never on the initial launch receipt!), then trigger verification_recheck
+ * ONLY for findings still open/acknowledged.
+ */
+export async function finalizeAsyncRectificationFromWorker(workflowId, branchKey, replyText) {
+  await ensureTuningSchema();
+  const trimmed = String(replyText || '').trim();
+  if (!trimmed) return { processed: 0 };
+  const looksSynthetic = /^(已通过\s+(?:Codex|AGY|DSH)\s+会话|已绑定\s+(?:Codex|AGY|DSH)\s+会话|已排队至\s+(?:Codex|AGY|DSH)|已向\s+(?:Codex|AGY|DSH))/i.test(trimmed);
+  if (looksSynthetic) return { processed: 0 };
+
+  let postA2APushes = [];
+  let actorForPush = null;
+  const out = await transaction(async cx => {
+    const workflow = await one(
+      `SELECT w.*, t.number AS task_number FROM tuning_workflows w JOIN tasks t ON t.id=w.task_id WHERE w.id=$1 FOR UPDATE OF w`,
+      [workflowId],
+      cx,
+    );
+    if (!workflow || workflow.status !== 'running') return { processed: 0 };
+    const b = await one(
+      `SELECT * FROM tuning_branches WHERE workflow_id=$1 AND branch_key=$2 FOR UPDATE`,
+      [workflowId, branchKey],
+      cx,
+    );
+    if (!b) return { processed: 0 };
+    const rt = (b.runtime_context_json && typeof b.runtime_context_json === 'object') ? { ...b.runtime_context_json } : {};
+    const pend = rt.pending_rectification;
+    if (!pend || !Array.isArray(pend.finding_ids) || !pend.finding_ids.length) return { processed: 0 };
+
+    delete rt.pending_rectification;
+    await cx.query(`UPDATE tuning_branches SET runtime_context_json=$2, updated_at=now() WHERE id=$1`, [b.id, JSON.stringify(rt)]);
+
+    const parsedRect = extractStructuredBlock(trimmed, 'am-rectification');
+    const deferStatuses = new Set(['received', 'planned', 'pending', 'deferred', 'not_started']);
+    const deferRegex = /(还没开始|尚未开始|稍后再|稍后处理|稍后核查|计划中|暂未验证|暂未开始|先记下|收到[，,。！!]?后面|已收到[，,。！!]?$)/i;
+    const rectEntries = [];
+    const forwardEntries = [];
+    const classify = (rItem, fallbackFid = '') => {
+      if (!rItem || typeof rItem !== 'object') return;
+      const stStr = String(rItem.status || 'rectified').trim().toLowerCase();
+      const actStr = String(rItem.action || '').trim().toLowerCase();
+      const fid = String(rItem.finding_id || fallbackFid || '').trim();
+      const delegateTarget = String(rItem.delegate_to_branch || rItem.forward_to_branch || '').trim();
+      const inst = String(rItem.instruction || rItem.response || '').trim();
+      const txt = String(rItem.response || trimmed).trim();
+      if (b.role === 'master' && fid && delegateTarget && delegateTarget !== 'lead' && (actStr === 'delegate_branch' || actStr === 'forward_to_branch' || Boolean(rItem.instruction && delegateTarget))) {
+        if (inst.length >= 4) forwardEntries.push({ finding_id: fid, target_branch: delegateTarget, instruction: inst, reason: txt });
+        return;
+      }
+      if (fid && !deferStatuses.has(stStr) && txt.length >= 6) {
+        rectEntries.push({ finding_id: fid, response: txt, evidence_ref: String(rItem.evidence_ref || '').trim() });
+      }
+    };
+    if (parsedRect && Array.isArray(parsedRect.rectifications) && parsedRect.rectifications.length) {
+      for (const rItem of parsedRect.rectifications.slice(0, 6)) classify(rItem);
+    } else if (parsedRect) {
+      classify(parsedRect, pend.finding_ids[0] || '');
+    } else if (trimmed.length >= 20 && !deferRegex.test(trimmed)) {
+      for (const fid of pend.finding_ids) {
+        rectEntries.push({ finding_id: String(fid), response: trimmed, evidence_ref: '' });
+      }
+    }
+
+    const responderId = b.assignee_member_id || workflow.created_by;
+    actorForPush = { id: responderId, role: 'member' };
+    const isLeadArb = Boolean(pend.lead_arbitrated);
+    let processed = 0;
+
+    for (const fe of forwardEntries) {
+      const fTarget = await one(`SELECT * FROM tuning_oversight_findings WHERE id=$1 AND workflow_id=$2 FOR UPDATE`, [fe.finding_id, workflow.id], cx);
+      if (!fTarget || !['open', 'acknowledged'].includes(fTarget.status)) continue;
+      try {
+        const fwd = await forwardArbitratedFindingToBranchTx(cx, workflow, workflow.created_by || responderId, fTarget, fe.target_branch, fe.instruction, fe.reason, { autonomous: true });
+        if (fwd.pushItem) postA2APushes.push(fwd.pushItem);
+        processed += 1;
+      } catch { /* non-fatal */ }
+    }
+
+    for (const re of rectEntries) {
+      const fTarget = await one(`SELECT * FROM tuning_oversight_findings WHERE id=$1 AND workflow_id=$2 FOR UPDATE`, [re.finding_id, workflow.id], cx);
+      if (!fTarget || !['open', 'acknowledged'].includes(fTarget.status)) continue;
+      const rectText = re.response.slice(0, 900);
+      const rectEv = re.evidence_ref.slice(0, 200);
+      const fullResp = `[Agent 自主整改 · ${b.branch_key}${b.assignee_member_id ? ` (@${b.assignee_member_id})` : ''}] ${rectText}${rectEv ? `（证据：${rectEv}）` : ''}`.slice(0, 1200);
+      const fAcked = await one(
+        `UPDATE tuning_oversight_findings
+         SET status='acknowledged', lead_response=$2, responded_by=$3, responded_at=now(), updated_at=now()
+         WHERE id=$1 RETURNING *`,
+        [fTarget.id, fullResp, responderId],
+        cx,
+      );
+      await emitTuningEvent(cx, workflow, responderId, b.branch_key, 'oversight_finding_responded',
+        `🤖 执行 Agent (${b.branch_key}) 已完成实质整改并回应监管发现「${fTarget.title}」，自动唤起监管 Agent 复核${isLeadArb ? '并同步主控 lead' : ''}`,
+        { finding_id: fTarget.id, dispatch_id: pend.dispatch_id || null, autonomous: true, async_captured: true });
+      const revPushes = await maybeTriggerAutoOversightTx(cx, workflow, responderId, {
+        onlyOverseerId: fTarget.overseer_id,
+        focus: 'verification_recheck',
+        triggerKind: 'verification_recheck',
+        triggerKey: `reverify_async:${fTarget.id}:${String(pend.dispatch_id || Date.now()).slice(0, 8)}`,
+        branchKey: b.branch_key,
+        reverifyFinding: fAcked,
+        bypassCooldown: true,
+      });
+      postA2APushes.push(...revPushes);
+      processed += 1;
+    }
+    return { processed };
+  });
+
+  if (postA2APushes.length && actorForPush) {
+    await drainA2ADispatchPushes(actorForPush, postA2APushes).catch(() => {});
+  }
+  return out;
 }

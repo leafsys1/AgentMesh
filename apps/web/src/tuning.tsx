@@ -703,6 +703,30 @@ function WorkflowLogicGraph({
             </span>
           )}
           {isMaster && <span className="tuning-pill">{fmtTokens(b.tokens_used)} tok</span>}
+          {(() => {
+            const ctxUsed = Number(b.runtime_context_json?.token_breakdown?.context_used || 0);
+            const ctxWin = Number(b.runtime_context_json?.token_breakdown?.context_window || 0);
+            const threshold = Number(wf.cost_guard?.context_rotate_threshold ?? 180000);
+            const rotPending = Boolean(b.runtime_context_json?.pending_context_rotation);
+            const rotCnt = Number(b.runtime_context_json?.context_rotations_count || 0);
+            const bloated = threshold > 0 && ctxUsed >= threshold;
+            return (
+              <>
+                {ctxUsed > 0 && (
+                  <span
+                    className={`tuning-pill mono ${rotPending || bloated ? 'warn' : ''}`}
+                    data-testid={`node-ctx-${b.branch_key}`}
+                    title={`当前单会话上下文窗口：${fmtTokens(ctxUsed)}${ctxWin > 0 ? ` / ${fmtTokens(ctxWin)}` : ''}（自动轮换阈值 ${threshold > 0 ? fmtTokens(threshold) : '关闭'}）${rotPending ? '\n已预约下轮自动瘦身切至洁净新会话' : ''}`}
+                  >
+                    {rotPending ? '🧹待轮换 ' : ''}ctx {fmtTokens(ctxUsed)}{ctxWin > 0 ? `/${fmtTokens(ctxWin)}` : ''}
+                  </span>
+                )}
+                {rotCnt > 0 && (
+                  <span className="tuning-pill overlay" title={`已完成 ${rotCnt} 次洁净新会话瘦身轮换`}>瘦身 ×{rotCnt}</span>
+                )}
+              </>
+            );
+          })()}
           {hCount > 0 && <span className="tuning-pill warn">切流 ×{hCount}</span>}
         </div>
         {(() => {
@@ -1170,7 +1194,7 @@ function LaunchWorkflowWizard({
   const [dualAuditModel, setDualAuditModel] = useState<string>('');
   const [dualAuditEffort, setDualAuditEffort] = useState<string>('');
   const [dualAuditProject, setDualAuditProject] = useState<string>('projects/AM-独立监管审计');
-  const [dualMaxRounds, setDualMaxRounds] = useState<number>(5);
+  const [dualDevGoalMode, setDualDevGoalMode] = useState<boolean>(true);
   const [dualAuditPrompt, setDualAuditPrompt] = useState<string>(DEFAULT_DUAL_AUDIT_PROMPT);
   const [dualFixPrompt, setDualFixPrompt] = useState<string>(DEFAULT_DUAL_FIX_PROMPT);
   const [dualPassMarker, setDualPassMarker] = useState<string>('[AUDIT_PASS]');
@@ -1382,7 +1406,9 @@ function LaunchWorkflowWizard({
             delivery_kind: dualChosenRes.length > 0 ? 'auto' : 'file_artifact',
           },
           dual_config: {
-            max_rounds: Math.min(200, Math.max(1, Number(dualMaxRounds) || 5)),
+            mode: 'peer_goal_steer',
+            dev_goal_mode: dualDevHarness !== 'dsh' && dualDevGoalMode,
+            max_rounds: 5,
             audit_prompt: dualAuditPrompt.trim() || DEFAULT_DUAL_AUDIT_PROMPT,
             fix_prompt: dualFixPrompt.trim() || DEFAULT_DUAL_FIX_PROMPT,
             pass_marker: dualPassMarker.trim() || '[AUDIT_PASS]',
@@ -1420,7 +1446,12 @@ function LaunchWorkflowWizard({
       const fwName = String(fd.get('framework_name') || '').trim();
       const customNotes = String(fd.get('custom_notes') || '').trim();
       const accuracyGate = String(fd.get('accuracy_gate') || '').trim();
-      const autoKickoff = fd.get('auto_kickoff') === 'on';
+      const autoKickoff = leadHarness === 'dsh'
+        ? (fd.get('auto_kickoff') === 'on')
+        : (fd.get('auto_patrol') !== 'off');
+      const autoPatrol = leadHarness === 'dsh'
+        ? autoKickoff
+        : (fd.get('auto_patrol') !== 'off');
 
       const parseOptPos = (raw: FormDataEntryValue | null, label: string, maxVal: number) => {
         const s = String(raw ?? '').trim();
@@ -1518,6 +1549,7 @@ function LaunchWorkflowWizard({
         ...(accuracyGate ? { accuracy_gate: accuracyGate } : {}),
         custom_notes: customNotes,
         auto_kickoff: Boolean(autoKickoff),
+        auto_patrol: Boolean(autoPatrol),
         delivery_kind: isOfflineLocalTask ? 'file_artifact' : 'auto',
       };
 
@@ -1618,7 +1650,7 @@ function LaunchWorkflowWizard({
 
   return (
     <>
-      <TuningModal title={wizardMode === 'dual_audit' ? '发起双核对抗审计任务（开发 ⇄ 审计）' : '发起协作任务（A2A 多智能体编排）'} ariaLabel="发起任务" wide busy={busy} onClose={onClose}>
+      <TuningModal title={wizardMode === 'dual_audit' ? '发起双核对抗审计任务（目标模式 + 插消息协同）' : '发起协作任务（A2A 多智能体编排）'} ariaLabel="发起任务" wide busy={busy} onClose={onClose}>
         <form onSubmit={onCreate}>
           <div className="dialog-body">
             {/* Mode Switcher: Free Collab vs Dual-Core Adversarial Audit */}
@@ -1664,11 +1696,11 @@ function LaunchWorkflowWizard({
                 }}
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <strong style={{ fontSize: '.88rem', color: '#4c1d95' }}>⚔️ 双核对抗审计（开发 ⇄ 审计）</strong>
+                  <strong style={{ fontSize: '.88rem', color: '#4c1d95' }}>⚔️ 双核对抗审计（目标模式 + 插消息协同）</strong>
                   {wizardMode === 'dual_audit' && <span className="tuning-pill overlay">当前已选</span>}
                 </div>
                 <span className="muted" style={{ fontSize: '.75rem', lineHeight: 1.4 }}>
-                  类 CodexWeb 双核闭环，无需主控与子任务：自己负责开发，邀请同事（或另一核）负责独立对抗审计，逐轮交替直至通过。
+                  开发方开启目标模式持续推进不空等；达到阶段里程碑时主动插消息送审，审计方独立核查后实时插话反馈或放行，审计不耽误开发。
                 </span>
               </button>
             </div>
@@ -1698,7 +1730,7 @@ function LaunchWorkflowWizard({
                   </div>
                   <Field
                     label="自然语言任务目标与交付要求"
-                    hint="第 1 轮开发方将按此目标完成实现与自测，随后系统自动转交审计方逐项对抗验收"
+                    hint="开发方将按此目标在目标模式下持续推进，达到阶段里程碑时通过工具主动插消息送审给审计方，审计不阻塞开发"
                   >
                     <textarea
                       name="goal_prompt"
@@ -1882,50 +1914,48 @@ function LaunchWorkflowWizard({
                   </div>
                 </div>
 
-                {/* Dual Section 3: Alternation Rounds & Protocol */}
+                {/* Dual Section 3: Goal Mode & Peer Live-Steer Protocol */}
                 <div className="tuning-form-section">
                   <div className="tuning-form-section-title">
-                    <span>3. 交替闭环轮次与自动验收协议</span>
+                    <span>3. 目标模式与双边实时插消息送审协议</span>
                     <button type="button" className="dag-mini-btn" onClick={() => setDualAdvancedOpen(v => !v)}>
-                      {dualAdvancedOpen ? '收起高级协议' : '自定义审计/整改提示词与标记'}
+                      {dualAdvancedOpen ? '收起高级协议' : '自定义审计/整改提示词'}
                     </button>
                   </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                    <span style={{ fontSize: '.82rem', fontWeight: 600 }}>最大交替轮次：</span>
+                  <label className="checkline" style={{ marginBottom: 6 }}>
                     <input
-                      type="number"
-                      min={1}
-                      max={200}
-                      value={dualMaxRounds}
-                      onChange={e => setDualMaxRounds(Math.max(1, Math.min(200, Number(e.target.value) || 5)))}
-                      style={{ width: 80 }}
-                      data-testid="dual-wizard-max-rounds"
+                      type="checkbox"
+                      checked={dualDevHarness !== 'dsh' && dualDevGoalMode}
+                      disabled={dualDevHarness === 'dsh'}
+                      onChange={e => setDualDevGoalMode(e.target.checked)}
+                      data-testid="dual-wizard-goal-mode"
                     />
-                    {[3, 5, 10, 20, 50].map(n => (
-                      <button key={n} type="button" className={`dag-mini-btn ${dualMaxRounds === n ? 'primary' : ''}`} onClick={() => setDualMaxRounds(n)}>
-                        {n} 轮
-                      </button>
-                    ))}
-                    <span className="muted" style={{ fontSize: '.76rem' }}>
-                      通过标记 <code>{dualPassMarker}</code> · 阻塞标记 <code>{dualBlockedMarker}</code>
+                    <span>
+                      <strong>🎯 开发方开启目标模式（推荐）</strong>
+                      {dualDevHarness === 'dsh'
+                        ? '（当前选择了 DSH，自动降级为标准轮次 + 实时插消息送审）'
+                        : '：开发方持续推进不被审计阻塞；送审后继续迭代，随时接收审计方实时插话反馈'}
                     </span>
+                  </label>
+                  <div className="muted" style={{ fontSize: '.77rem', lineHeight: 1.5, padding: '6px 10px', borderRadius: 8, background: '#f8f7ff', border: '1px solid #e5e0fb' }}>
+                    双边互发通道：开发方调用 <code>tuning_dual_send(to="audit")</code> 里程碑送审，审计方核查后调用 <code>tuning_dual_send(to="dev", verdict="fix"|"pass"|"blocked")</code> 实时插话反馈；跨同事容器与同账号双核均无需停机等待，且支持运行中随时修改开发目标。
                   </div>
                   {dualAdvancedOpen && (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 }}>
+                      <Field label="对抗审计提示词（开发 → 审计送审时附带）">
+                        <textarea rows={4} value={dualAuditPrompt} onChange={e => setDualAuditPrompt(e.target.value)} />
+                      </Field>
+                      <Field label="开发整改提示词（审计 → 开发插话反馈时附带）">
+                        <textarea rows={2} value={dualFixPrompt} onChange={e => setDualFixPrompt(e.target.value)} />
+                      </Field>
                       <div className="tuning-form-grid">
-                        <Field label="审计通过标记（单独一行即闭环通过）">
+                        <Field label="兼容通过标记（可选）">
                           <input value={dualPassMarker} onChange={e => setDualPassMarker(e.target.value)} />
                         </Field>
-                        <Field label="硬阻塞标记（单独一行即暂停待拍板）">
+                        <Field label="兼容硬阻塞标记（可选）">
                           <input value={dualBlockedMarker} onChange={e => setDualBlockedMarker(e.target.value)} />
                         </Field>
                       </div>
-                      <Field label="对抗审计提示词（开发 → 审计时自动附带）">
-                        <textarea rows={4} value={dualAuditPrompt} onChange={e => setDualAuditPrompt(e.target.value)} />
-                      </Field>
-                      <Field label="开发整改提示词（审计 → 开发时自动附带）">
-                        <textarea rows={2} value={dualFixPrompt} onChange={e => setDualFixPrompt(e.target.value)} />
-                      </Field>
                     </div>
                   )}
                   {resources.length > 0 && (
@@ -2600,13 +2630,22 @@ function LaunchWorkflowWizard({
                   <input type="checkbox" name="auto_kickoff" defaultChecked />
                   <span>启动后立即触发主控 DSH 按自然语言目标生成首轮执行计划并投影至 DSH 视图</span>
                 </label>
-              ) : leadHarness === 'codex' ? (
-                <div className="tuning-pill harness-codex" data-testid="wizard-kickoff-hint" style={{ padding: '7px 10px', borderRadius: 8, whiteSpace: 'normal' }}>
-                  主控已选 Codex：启动后将在 CodexWeb 的 Codex 视图创建主控会话并下发自然语言目标简报（不触发 DSH）
-                </div>
               ) : (
-                <div className="tuning-pill harness-agy" data-testid="wizard-kickoff-hint" style={{ padding: '7px 10px', borderRadius: 8, whiteSpace: 'normal' }}>
-                  主控已选 AGY：启动后将自动在 CodexWeb 的 AGY 视图创建主控会话、按所选模型/思考强度配置并下发自然语言目标简报（不触发 DSH）
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  {leadHarness === 'codex' ? (
+                    <div className="tuning-pill harness-codex" data-testid="wizard-kickoff-hint" style={{ padding: '7px 10px', borderRadius: 8, whiteSpace: 'normal' }}>
+                      主控已选 Codex：启动后将在 CodexWeb 的 Codex 视图创建主控会话并下发自然语言目标简报（不触发 DSH）
+                    </div>
+                  ) : (
+                    <div className="tuning-pill harness-agy" data-testid="wizard-kickoff-hint" style={{ padding: '7px 10px', borderRadius: 8, whiteSpace: 'normal' }}>
+                      主控已选 AGY：启动后将自动在 CodexWeb 的 AGY 视图创建主控会话、按所选模型/思考强度配置并下发自然语言目标简报（不触发 DSH）
+                    </div>
+                  )}
+                  <label className="checkline" style={{ margin: 0 }} data-testid="wizard-autopatrol-control">
+                    <input type="hidden" name="auto_patrol" value="off" />
+                    <input type="checkbox" name="auto_patrol" value="on" defaultChecked />
+                    <span>开启静默自动巡检与自主推进（主控长时间静默无进展时自动唤醒破局）</span>
+                  </label>
                 </div>
               )}
             </div>
@@ -3069,16 +3108,15 @@ export function TuningListPage({ me }: { me: Identity }) {
     const coBindOnly = String(coReceipt?.dispatch_capability || '') === 'bind_only_manual_start';
     const coDispatched = Boolean(coReceipt && (coReceipt.dispatch_id || coReceipt.acked_at || coReceipt.attempt));
     const coInProgressDispatched = coStatus === 'in_progress' && coDispatched && !coBindOnly;
+    // T14: Judge closeout liveness strictly on the closeout owner branch & active closeout dispatch — NEVER let an unrelated running branch hide closeout pending!
+    const coOwnerStatus = String(coSt?.owner_branch_status || coOwnerBranch?.status || '');
     const coOwnerActiveOrQueued = Boolean(
-      coOwnerBranch && (
-        ['running', 'waiting_answer'].includes(String(coOwnerBranch.status || ''))
-        || coOwnerBranch.session_active === true
-      ),
-    ) || Boolean(wf.liveness?.state === 'active' && Number(wf.liveness?.pending_dispatches || 0) > 0);
-    const coNeedsHumanDispatch = !coInProgressDispatched || (
-      wf.liveness?.state === 'stalled_no_workers'
-      || (wf.liveness?.state === 'idle_no_sessions' && !coOwnerActiveOrQueued)
+      coSt?.owner_has_active_closeout_dispatch === true
+      || coSt?.owner_external_job_active === true
+      || (coInProgressDispatched && ['running', 'waiting_answer'].includes(coOwnerStatus))
+      || (coOwnerBranch && coInProgressDispatched && coOwnerBranch.session_active === true),
     );
+    const coNeedsHumanDispatch = !coInProgressDispatched || !coOwnerActiveOrQueued;
 
     if (wf.status === 'running' && coSt?.oversight_hold && (wfCanManage || wfPerms.can_submit_oversight_message)) {
       pendingActions.push({
@@ -3241,7 +3279,9 @@ export function TuningListPage({ me }: { me: Identity }) {
                         <span className="tuning-pill formal">AM·TASK-{wf.task_number}</span>
                         {obj.workflow_mode === 'dual_audit' && (
                           <span className="tuning-pill overlay" data-testid={`wf-mode-${wf.task_number}`}>
-                            ⚔️ 双核对抗审计 · 第 {obj.dual_loop?.round || 1}/{obj.dual_loop?.max_rounds || 5} 轮
+                            {obj.dual_loop?.mode === 'peer_goal_steer'
+                              ? `⚔️ 双核协同 · 目标模式${obj.dual_loop?.exchange_count ? ` · 互发 ${obj.dual_loop.exchange_count} 次` : ''}`
+                              : `⚔️ 双核对抗审计 · 第 ${obj.dual_loop?.round || 1}/${obj.dual_loop?.max_rounds || 5} 轮`}
                           </span>
                         )}
                         {wf.status === 'running' && obj.workflow_mode !== 'dual_audit' && wf.liveness?.state === 'stalled_no_workers' ? (
@@ -3766,7 +3806,7 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
   const [actionErr, setActionErr] = useState<unknown>(null);
   const [modalErr, setModalErr] = useState<unknown>(null);
   const [notice, setNotice] = useState<string>('');
-  const [modal, setModal] = useState<null | { kind: string; branch_key?: string; baseVersion?: number; baseSubmissionId?: string; baseEpoch?: number; reloadNonce?: number }>(null);
+  const [modal, setModal] = useState<null | { kind: string; branch_key?: string; baseVersion?: number; baseSubmissionId?: string; baseEpoch?: number; reloadNonce?: number; candidateId?: string }>(null);
   const [waitDrafts, setWaitDrafts] = useState<Record<string, string>>({});
   const [waitArtifactDrafts, setWaitArtifactDrafts] = useState<Record<string, string>>({});
   const [msIncludeMetric, setMsIncludeMetric] = useState<'no' | 'yes'>('no');
@@ -3796,7 +3836,7 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
     };
   }, [bottomExpanded, anyOverlayModalOpen]);
 
-  function openModal(next: null | { kind: string; branch_key?: string; baseVersion?: number; baseSubmissionId?: string; baseEpoch?: number; reloadNonce?: number }) {
+  function openModal(next: null | { kind: string; branch_key?: string; baseVersion?: number; baseSubmissionId?: string; baseEpoch?: number; reloadNonce?: number; candidateId?: string }) {
     setModalErr(null);
     if (next?.kind === 'waive_accept') {
       setWaiveConfirmSnap(null);
@@ -3887,6 +3927,18 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
           : pending
             ? '收尾材料已保存，尚未送审。请在「独立监管与对抗」核对进度，复核通过后点击「提交验收」。'
             : '已保存收尾结果，尚未送审。');
+      } else if (body.action === 'switch_overseer_runtime' && res && typeof res === 'object') {
+        const targetH = HARNESS_LABELS[String(body.harness || '')] || String(body.harness || '');
+        const modelSuffix = body.llm_model ? ` (${String(body.llm_model)})` : '';
+        if (res.review_triggered) {
+          setNotice(`已切换监管通道为 ${targetH}${modelSuffix} 并已唤起新一轮审查`);
+        } else if (res.review_deferred_reason === 'workflow_paused' || wf.status === 'paused') {
+          setNotice(`已切换监管通道为 ${targetH}${modelSuffix}（工作流已暂停，暂未派发新审查，恢复运行后生效）`);
+        } else if (res.review_deferred_reason) {
+          setNotice(`已切换监管通道为 ${targetH}${modelSuffix}（未立即派发审查：${String(res.review_deferred_reason)}）`);
+        } else {
+          setNotice(`已切换监管通道为 ${targetH}${modelSuffix}`);
+        }
       } else {
         setNotice(okMsg);
       }
@@ -3973,6 +4025,31 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
                   </button>
                 ) : null}
                 <button type="button" className="button" disabled={busy} onClick={() => openModal({ kind: 'change_objective', baseVersion: Number(wf.objective_version || 1), reloadNonce: 0 })}>修改目标</button>
+                {['running', 'paused'].includes(wf.status) && (
+                  <>
+                    <button
+                      type="button"
+                      className="button"
+                      disabled={busy}
+                      data-testid="cost-guard-open-btn"
+                      title="配置长上下文自动瘦身轮换阈值、收益平台期止损提醒与轮次上限"
+                      onClick={() => openModal({ kind: 'cost_guard' })}
+                    >
+                      ⚙️ 省Token/止损
+                    </button>
+                    <button
+                      type="button"
+                      className="button"
+                      style={{ borderColor: '#dc2626', color: '#b91c1c', background: '#fef2f2' }}
+                      disabled={busy}
+                      data-testid="force-closeout-open-btn"
+                      title="一键中止全部探索分支、锁定当前最优候选，选择直接结项（0 Token）或仅跑 1 轮洁净封版打包"
+                      onClick={() => openModal({ kind: 'force_closeout', candidateId: String(gState?.plateau_alert?.best_candidate?.experiment_id || best?.experiment_id || '') })}
+                    >
+                      🛑 强制封版收尾
+                    </button>
+                  </>
+                )}
                 <button type="button" className="button" disabled={busy} onClick={() => openModal({ kind: 'waive_accept', baseVersion: Number(wf.objective_version || 1) })}>人工豁免</button>
                 {wf.status === 'running' && (goalEval.met || hasValidWaiver || (closeoutState.status && closeoutState.status !== 'not_started')) && (
                   <button
@@ -4231,6 +4308,11 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
                     🛡️ 监管阻断 {openOversightBlockers.length}
                   </button>
                 )}
+                {wf.forced_closeout_lock?.locked === true && (
+                  <span className="tuning-pill danger" data-testid="forced-closeout-lock-pill" title={String(wf.forced_closeout_lock?.reason || '已强制封版锁定')}>
+                    🛑 已强制封版锁定{wf.forced_closeout_lock?.mode === 'complete_now' ? '（已直结）' : '（禁新实验）'}
+                  </span>
+                )}
                 {dr?.withdrawn === true && wf.status === 'running' && (
                   <span className="tuning-pill warn" title={dr.withdrawn_reason}>v{dr.objective_version ?? wf.objective_version} 已撤回送审</span>
                 )}
@@ -4277,11 +4359,26 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
           ? liveness.recoverable_primary_trunks
           : cancelledTrunks;
         const leadBranch = branches.find(b => b.role === 'master' || b.track === 'lead') || null;
-        let kickoffErrInfo: { message?: string; prompt?: string } | null = null;
+        let kickoffErrInfo: { message?: string; prompt?: string; expected_objective_version?: number; expected_branch_epoch?: number } | null = null;
         try {
           const rawKe = sessionStorage.getItem(`am_kickoff_err_${wf.id}`);
-          if (rawKe) kickoffErrInfo = JSON.parse(rawKe);
+          if (rawKe) {
+            const parsedKe = JSON.parse(rawKe);
+            // BR01: Invalidate stale kickoff error once workflow has any newer executed turn or paused/completed status;
+            // if objective upgraded since the failed kickoff, mark prompt stale so retry rebuilds from CURRENT objective_json!
+            const hasSuccessfulExec = dispatches.some(d => d.branch_key === 'lead' && d.status === 'acked' && d.result_json?.model_turn_executed === true);
+            if (hasSuccessfulExec || wf.status === 'completed') {
+              sessionStorage.removeItem(`am_kickoff_err_${wf.id}`);
+            } else {
+              kickoffErrInfo = parsedKe;
+            }
+          }
         } catch { /* ignore */ }
+        const kickoffErrObjStale = Boolean(
+          kickoffErrInfo
+          && kickoffErrInfo.expected_objective_version != null
+          && Number(kickoffErrInfo.expected_objective_version) !== Number(wf.objective_version || 1),
+        );
         if (
           wf.status !== 'paused'
           && openWaitsList.length === 0
@@ -4432,23 +4529,35 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
                   disabled={busy}
                   data-testid="btn-retry-kickoff"
                   onClick={async () => {
+                    const curObj = wf.objective_json || {};
+                    const freshGoalText = String(curObj.goal_prompt || wf.title || '').trim();
+                    const freshPrompt = kickoffErrObjStale || !kickoffErrInfo?.prompt
+                      ? [
+                          `你是 AgentMesh A2A 协作主控（目标已更新至 v${wf.objective_version || 1}）。请基于当前最新目标立即核对并启动执行或拆分子任务推进：`,
+                          `- 当前最新目标 (v${wf.objective_version || 1})：${freshGoalText}`,
+                          ...(curObj.ttft_ms != null || curObj.tpot_ms != null || curObj.throughput_tps != null
+                            ? [`- 量化目标：TTFT <= ${curObj.ttft_ms ?? '—'}ms / TPOT <= ${curObj.tpot_ms ?? '—'}ms / TPS >= ${curObj.throughput_tps ?? '—'}`]
+                            : []),
+                          ...(curObj.custom_notes ? [`- 补充约束：${String(curObj.custom_notes)}`] : []),
+                        ].join('\n')
+                      : kickoffErrInfo.prompt;
                     const ok = await runControl(
                       {
                         action: 'dispatch_dsh',
                         branch_key: leadBranch.branch_key,
                         expected_objective_version: Number(wf.objective_version || 1),
                         expected_branch_epoch: Number(leadBranch.epoch || 1),
-                        prompt: kickoffErrInfo?.prompt || '请立即核对任务目标并开始首轮执行或拆分子任务推进。',
-                        run_label: '重试首轮启动 · DSH',
+                        prompt: freshPrompt,
+                        run_label: `重试首轮启动 · v${wf.objective_version || 1} · ${String(leadBranch.harness || 'dsh').toUpperCase()}`,
                       },
-                      '已重新下发首轮启动指令',
+                      `已按最新目标 v${wf.objective_version || 1} 重新下发首轮启动指令`,
                     );
                     if (ok) {
                       try { sessionStorage.removeItem(`am_kickoff_err_${wf.id}`); } catch { /* ignore */ }
                     }
                   }}
                 >
-                  🔁 重试首轮启动
+                  🔁 {kickoffErrObjStale ? `按最新目标 v${wf.objective_version || 1} 重试启动` : '重试首轮启动'}
                 </button>
               )}
               {isStalledNoWorkers && canManageWorkflow && recoverableTrunks.length > 0 && (
@@ -4568,10 +4677,56 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
       </div>
 
       {/* Single Compact Bottom Tab Panel (Experiments w/ Scope & Delta · Decision Timeline · Q&A · Audit · Shared Pool) */}
+      {gState?.plateau_alert?.active === true && wf.status === 'running' && canManageWorkflow && (
+        <div
+          className="reconcile-box"
+          data-testid="plateau-alert-banner"
+          style={{
+            background: '#fffbeb',
+            borderColor: '#f59e0b',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: 10,
+            flexWrap: 'wrap',
+            padding: '10px 14px',
+            marginBottom: 10,
+          }}
+        >
+          <div style={{ fontSize: '.85rem', color: '#78350f', flex: 1, minWidth: 260 }}>
+            <strong>📉 收益平台期 / 轮次止损提醒：</strong>
+            <span>{String(gState.plateau_alert.summary || '近多轮实验提升微弱，建议评估是否直接封版收尾以避免继续消耗 Token')}</span>
+          </div>
+          <div className="row-actions" style={{ gap: 8 }}>
+            <button
+              type="button"
+              className="button primary"
+              disabled={busy}
+              data-testid="plateau-force-closeout-btn"
+              onClick={() => openModal({ kind: 'force_closeout', candidateId: String(gState.plateau_alert.best_candidate?.experiment_id || best?.experiment_id || '') })}
+            >
+              🛑 基于最优强制封版收尾
+            </button>
+            <button
+              type="button"
+              className="button"
+              disabled={busy}
+              data-testid="plateau-dismiss-btn"
+              onClick={() => void runControl({ action: 'dismiss_plateau_alert' }, '已忽略本轮平台期提醒，继续探索').catch(() => {})}
+            >
+              继续探索
+            </button>
+          </div>
+        </div>
+      )}
+
       {(() => {
         const DECISION_KINDS = new Set([
           'workflow_created', 'objective_changed', 'candidate_resources_updated', 'design_ready', 'partial_accepted', 'trial_cancelled',
           'harness_handoff', 'resource_switched', 'waiver_recorded',
+          'force_closeout_started', 'force_closeout_completed',
+          'context_rotation_scheduled', 'context_rotated',
+          'plateau_stop_suggested', 'plateau_alert_dismissed', 'cost_guard_updated',
           'closeout_started', 'closeout_updated', 'closeout_completed', 'closeout_invalidated',
           'delivery_submitted', 'delivery_withdrawn',
           'delivery_reviewed', 'guardrail_review_requested', 'guardrail_acked', 'force_paused', 'workflow_resumed',
@@ -4593,6 +4748,13 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
           harness_handoff: { label: '智能体接力', cls: 'formal' },
           resource_switched: { label: '算力切机', cls: 'warn' },
           waiver_recorded: { label: '人工豁免', cls: 'warn' },
+          force_closeout_started: { label: '强制封版收尾', cls: 'danger' },
+          force_closeout_completed: { label: '强制封版结项', cls: 'overlay' },
+          context_rotation_scheduled: { label: '预约上下文瘦身', cls: 'warn' },
+          context_rotated: { label: '上下文瘦身轮换', cls: 'overlay' },
+          plateau_stop_suggested: { label: '平台期止损提醒', cls: 'warn' },
+          plateau_alert_dismissed: { label: '确认继续探索', cls: 'formal' },
+          cost_guard_updated: { label: '更新省Token策略', cls: 'formal' },
           closeout_started: { label: '启动收尾', cls: 'formal' },
           closeout_updated: { label: '收尾进度', cls: 'formal' },
           closeout_completed: { label: '收尾完成', cls: 'overlay' },
@@ -5077,7 +5239,7 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
             me={me}
             permissions={perms}
             busy={busy}
-            onRunControl={async (b, m) => { await runControl(b, m); }}
+            onRunControl={async (b, m) => runControl(b, m)}
           />
         )}
 
@@ -5514,6 +5676,187 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
                 <div className="row-actions">
                   <button type="button" className="button" onClick={() => openModal(null)} disabled={busy}>取消</button>
                   <button type="submit" className="button primary" disabled={busy || !confirmValid}>登记豁免</button>
+                </div>
+              </div>
+            </form>
+          </TuningModal>
+        );
+      })()}
+
+      {modal?.kind === 'force_closeout' && (() => {
+        const curVerExps = experiments
+          .filter(e => Number(e.objective_version) === Number(wf.objective_version) && !e.stale_for_objective && e.accuracy_ok === true)
+          .slice()
+          .sort((a, b) => (Number(b.throughput_tps ?? -1) - Number(a.throughput_tps ?? -1)) || (Number(a.tpot_ms ?? 9e9) - Number(b.tpot_ms ?? 9e9)));
+        const defaultCandId = modal.candidateId || String(curVerExps[0]?.id || best?.experiment_id || '');
+        const ownerOptions = branches.filter(b => b.role === 'master' || b.branch_key === 'lead' || !['cancelled', 'completed'].includes(b.status));
+        return (
+          <TuningModal
+            title={`🛑 强制封版收尾（TASK-${wf.task_number} · v${wf.objective_version}）`}
+            ariaLabel="强制封版收尾"
+            busy={busy}
+            error={modalErr}
+            onClose={() => openModal(null)}
+          >
+            <form
+              data-testid="force-closeout-modal"
+              onSubmit={e => {
+                e.preventDefault();
+                const fd = new FormData(e.currentTarget);
+                const mode = String(fd.get('mode') || 'pack_and_close');
+                const candId = String(fd.get('candidate_experiment_id') || '').trim();
+                const ownerKey = String(fd.get('owner_branch_key') || 'lead').trim();
+                const freshSession = fd.get('fresh_session') === 'on';
+                const reason = String(fd.get('reason') || '').trim();
+                if (reason.length < 4) {
+                  setModalErr(new Error('请填写强制封版原因（至少 4 个字符）'));
+                  return;
+                }
+                void runControl(
+                  {
+                    action: 'force_closeout',
+                    mode,
+                    ...(candId ? { candidate_experiment_id: candId } : {}),
+                    owner_branch_key: ownerKey,
+                    fresh_session: freshSession,
+                    reason,
+                  },
+                  mode === 'complete_now'
+                    ? '已强制封版并直接结项（全部探索分支已中止，0 额外 Token）'
+                    : '已中止全部探索分支并启动单轮洁净封版打包（禁止再开新实验）',
+                  { inModal: true },
+                ).catch(() => {});
+              }}
+            >
+              <div className="am-modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div className="reconcile-box" style={{ background: '#fef2f2', borderColor: '#fecaca', color: '#7f1d1d', fontSize: '.82rem' }}>
+                  <strong>立即止血机制：</strong>将原子中止全部探索子分支并上锁 <code>forced_closeout_lock</code>，后续系统与主控均禁止再派发新探索实验或继续刷冷窗稳定性。
+                </div>
+                <Field label="封版方式">
+                  <select name="mode" defaultValue="pack_and_close" data-testid="force-closeout-mode-select">
+                    <option value="pack_and_close">仅跑 1 轮洁净封版打包（切新会话整理复现包与最终报告，禁止新实验）</option>
+                    <option value="complete_now">立即直接封版结项（0 额外 Token，跳过打包并直接标记完成）</option>
+                  </select>
+                </Field>
+                <Field label={`锁定交付候选实验（共 ${curVerExps.length} 条精度通过记录，含已标注 diagnostic_only 实测）`}>
+                  <select name="candidate_experiment_id" defaultValue={defaultCandId} data-testid="force-closeout-candidate-select">
+                    {curVerExps.length === 0 && <option value="">（无记录，基于当前已有进展封版）</option>}
+                    {curVerExps.map(ex => (
+                      <option key={ex.id} value={ex.id}>
+                        {ex.run_label} ({ex.branch_key} · TPS={ex.throughput_tps != null ? Number(ex.throughput_tps).toFixed(2) : '—'} · TTFT={ex.ttft_ms != null ? Number(ex.ttft_ms).toFixed(0) : '—'}ms · TPOT={ex.tpot_ms != null ? Number(ex.tpot_ms).toFixed(2) : '—'}ms)
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+                <Field label="执行单轮封版打包的分支（仅「单轮洁净打包」模式使用）">
+                  <select name="owner_branch_key" defaultValue="lead" data-testid="force-closeout-owner-select">
+                    {ownerOptions.map(b => (
+                      <option key={b.branch_key} value={b.branch_key}>{b.branch_key} · {b.title} ({String(b.harness || 'dsh').toUpperCase()})</option>
+                    ))}
+                  </select>
+                </Field>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '.82rem' }}>
+                  <input type="checkbox" name="fresh_session" defaultChecked data-testid="force-closeout-fresh-session" />
+                  <span>为封版分支自动切换洁净新会话（避免拖带 300K–400K 历史上下文重复烧缓存 Token）</span>
+                </label>
+                <Field label="强制封版原因（必填，记入审计）">
+                  <textarea
+                    name="reason"
+                    rows={3}
+                    required
+                    minLength={4}
+                    defaultValue="当前最优候选已满足阶段交付需求，立即停止继续探索与稳定性死磕，强制封版收尾"
+                    data-testid="force-closeout-reason-input"
+                  />
+                </Field>
+              </div>
+              <div className="dialog-foot">
+                <div className="row-actions" />
+                <div className="row-actions">
+                  <button type="button" className="button" onClick={() => openModal(null)} disabled={busy}>取消</button>
+                  <button type="submit" className="button primary" disabled={busy} data-testid="force-closeout-submit-btn">
+                    确认强制封版收尾
+                  </button>
+                </div>
+              </div>
+            </form>
+          </TuningModal>
+        );
+      })()}
+
+      {modal?.kind === 'cost_guard' && (() => {
+        const cg = wf.cost_guard || {
+          auto_rotate_context: true,
+          context_rotate_threshold: 180000,
+          plateau_alert_enabled: true,
+          plateau_window_exps: 6,
+          plateau_min_gain_pct: 2.0,
+          max_explore_experiments: 0,
+        };
+        return (
+          <TuningModal
+            title={`⚙️ 省 Token 与止损策略（TASK-${wf.task_number}）`}
+            ariaLabel="省 Token 与止损策略"
+            busy={busy}
+            error={modalErr}
+            onClose={() => openModal(null)}
+          >
+            <form
+              data-testid="cost-guard-modal"
+              onSubmit={e => {
+                e.preventDefault();
+                const fd = new FormData(e.currentTarget);
+                const autoRotate = fd.get('auto_rotate_context') === 'on';
+                const ctxK = Math.max(0, Math.min(1000, Number(fd.get('context_rotate_k') || 180)));
+                const plateauOn = fd.get('plateau_alert_enabled') === 'on';
+                const winExps = Math.max(3, Math.min(50, Number(fd.get('plateau_window_exps') || 6)));
+                const minGain = Math.max(0, Math.min(100, Number(fd.get('plateau_min_gain_pct') || 2)));
+                const maxExps = Math.max(0, Math.min(500, Number(fd.get('max_explore_experiments') || 0)));
+                void runControl(
+                  {
+                    action: 'update_cost_guard',
+                    auto_rotate_context: autoRotate,
+                    context_rotate_threshold: Math.round(ctxK * 1000),
+                    plateau_alert_enabled: plateauOn,
+                    plateau_window_exps: winExps,
+                    plateau_min_gain_pct: minGain,
+                    max_explore_experiments: maxExps,
+                  },
+                  '已保存省 Token 与止损策略',
+                  { inModal: true },
+                ).catch(() => {});
+              }}
+            >
+              <div className="am-modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '.84rem', fontWeight: 600 }}>
+                  <input type="checkbox" name="auto_rotate_context" defaultChecked={cg.auto_rotate_context !== false} data-testid="cg-auto-rotate" />
+                  <span>开启长上下文自动瘦身轮换（分支每轮结束 idle 且上下文超阈时，下轮自动切洁净新会话）</span>
+                </label>
+                <Field label="上下文自动轮换阈值（单位：K tokens，建议 150–200K；填 0 表示关闭）">
+                  <input type="number" name="context_rotate_k" min={0} max={1000} step={10} defaultValue={Math.round(Number(cg.context_rotate_threshold ?? 180000) / 1000)} data-testid="cg-ctx-k" />
+                </Field>
+                <hr style={{ border: 0, borderTop: '1px solid #e2e8f0', margin: '2px 0' }} />
+                <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '.84rem', fontWeight: 600 }}>
+                  <input type="checkbox" name="plateau_alert_enabled" defaultChecked={cg.plateau_alert_enabled !== false} data-testid="cg-plateau-on" />
+                  <span>开启收益平台期 / 轮次止损提醒（不强杀，弹窗提示「强制封版收尾」或「继续探索」）</span>
+                </label>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                  <Field label="平台期观察窗口（最近 N 轮实验）">
+                    <input type="number" name="plateau_window_exps" min={3} max={50} defaultValue={Number(cg.plateau_window_exps ?? 6)} data-testid="cg-window" />
+                  </Field>
+                  <Field label="最低净提升阈值（%）">
+                    <input type="number" name="plateau_min_gain_pct" min={0} max={100} step={0.5} defaultValue={Number(cg.plateau_min_gain_pct ?? 2.0)} data-testid="cg-min-gain" />
+                  </Field>
+                </div>
+                <Field label="探索轮次软提醒线（累计实验达 N 轮时提醒封版；0 表示不设限）">
+                  <input type="number" name="max_explore_experiments" min={0} max={500} defaultValue={Number(cg.max_explore_experiments ?? 0)} data-testid="cg-max-exps" />
+                </Field>
+              </div>
+              <div className="dialog-foot">
+                <div className="row-actions" />
+                <div className="row-actions">
+                  <button type="button" className="button" onClick={() => openModal(null)} disabled={busy}>取消</button>
+                  <button type="submit" className="button primary" disabled={busy} data-testid="cost-guard-save-btn">保存策略</button>
                 </div>
               </div>
             </form>

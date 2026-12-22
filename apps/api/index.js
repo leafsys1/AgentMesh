@@ -640,7 +640,7 @@ const dockerhubLabelColor=z.enum(['purple','blue','emerald','amber','rose','cyan
 const dockerhubLabelCategory=z.enum(['hardware','framework','model','topology','custom']);
 const dockerhubTagItem=z.union([
   text(48),
-  shape({
+  z.object({
     text:text(48),
     color:dockerhubLabelColor.optional().default('purple'),
     category:dockerhubLabelCategory.optional().default('custom'),
@@ -1004,6 +1004,11 @@ app.get('/api/v1/system',async r=>{
 app.get('/api/v1/tuning/workflows',async r=>tuning.listWorkflows(await tuningActor(r)));
 app.post('/api/v1/tuning/workflows',{bodyLimit:2*1024*1024},async r=>tuning.createWorkflow(await tuningActor(r),fromRequest(r)));
 app.get('/api/v1/tuning/workflows/:id',async r=>tuning.getWorkflowDetail(await tuningActor(r),pathId(r)));
+app.get('/api/v1/tuning/workflows/:id/dual-history',async r=>tuning.listDualAuditHistory(await tuningActor(r),pathId(r),{
+  offset:Number(r.query?.offset||0),
+  limit:Number(r.query?.limit||50),
+  entryId:typeof r.query?.entry_id==='string'?r.query.entry_id:'',
+}));
 app.delete('/api/v1/tuning/workflows/:id',async r=>tuning.deleteWorkflow(await tuningActor(r),pathId(r)));
 app.post('/api/v1/tuning/workflows/:id/control',{bodyLimit:2*1024*1024},async r=>tuning.executeControlAction(await tuningActor(r),pathId(r),fromRequest(r)));
 app.post('/api/v1/tuning/workflows/:id/milestone',async r=>tuning.reportBranchMilestone(await tuningActor(r),pathId(r),fromRequest(r)));

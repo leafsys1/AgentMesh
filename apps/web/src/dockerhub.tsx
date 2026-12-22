@@ -277,44 +277,71 @@ const FALLBACK_USAGE_NOTES_SPEC_TEMPLATE = [
   '```',
   '',
   '## 构建说明',
-  '### 1. 构建调优所使用的官方版本基线',
+  '### 官方基础镜像及融合版本演进',
   '',
-  '| 项目 | 版本 |',
+  'TASK-18 SGLang Fusion 融合版基于 Ascend 官方 SGLang A3 ARM64 开发镜像进行二次开发、模型适配及性能优化。',
+  '',
+  '在保留 SGLang 原有推理框架的基础上，融合 xLLM、DeepInfer、vLLM 等框架的优化思路，针对 DeepSeek-V4.1-Flash-1017 W8A8 在 Ascend 910C 上的推理性能进行专项重构。',
+  '',
+  '#### 官方基础版本',
+  '',
+  '| 配置项 | 版本及配置 |',
   '|---|---|',
-  '| 官方仓库 | [xLLM-AI/xllm](https://github.com/xLLM-AI/xllm) |',
-  '| 官方镜像 | `quay.io/xllm-ai/xllm:latest-a3-arm64` |',
-  '| 镜像构建日期 | 2026-12-05 |',
-  '| 官方镜像 Commit | [`2437a395`](https://github.com/xLLM-AI/xllm/commit/2437a395e2840fe7bed127babf34f5817d3fe5d6) |',
-  '| **实际调优源码** | [PR #3011](https://github.com/xLLM-AI/xllm/pull/3011) |',
-  '| **实际编译 Commit** | [`583d5e69`](https://github.com/xLLM-AI/xllm/commit/583d5e69182c2958107360246f6301bc94045c0d) |',
-  '| CANN | 9.3.0.P256 |',
-  '| Python | 3.12.13 |',
-  '| PyTorch | 2.10.0+cpu |',
-  '| torch_npu | 2.10.0.post7 |',
-  '| Triton Ascend | 3.2.2 |',
+  '| 官方源码仓库 | https://github.com/Ascend/sglang |',
+  '| 官方镜像仓库 | quay.io/ascend/sglang |',
+  '| 官方镜像 Tag | cann9.2.0-a3-20261111 |',
+  '| 基础镜像构建日期 | 2026-11-11 |',
+  '| SGLang 版本 | 0.0.0.dev22278+gd0e354bb7.d20261111 |',
+  '| 官方源码 Commit 短标识 | d0e354bb7 |',
+  '| CANN | 9.2.0-A3 |',
+  '| CPU 架构 | linux/arm64（aarch64） |',
+  '| 适配硬件 | Ascend 910C（A3） |',
+  '| 适配模型 | DeepSeek-V4.1-Flash-1017 W8A8 |',
   '',
-  '### 2. 在官方版本基础上的调优内容',
+  '官方基础镜像：',
   '',
-  '- DeepSeek-V4.1-Flash-1017 W8A8 适配。',
-  '- DSpark 四提案投机解码。',
-  '- ACL Graph 主模型及草稿模型图回放。',
-  '- Engram CPU Offload 及 512 行分块优化。',
-  '- MegaMoE 与 FlashComm1 通信优化。',
-  '- 动态 SWA 和长上下文显存优化。',
-  '- Prefill 分散调度及 Decode 执行机会优化。',
+  '`quay.io/ascend/sglang:cann9.2.0-a3-20261111`',
   '',
-  '### 3. 版本关系',
+  '基础镜像 Manifest Digest：',
   '',
-  '```text',
-  '官方 xLLM A3 开发镜像（2437a395）',
-  '    └── 官方 PR #3011（583d5e69）',
-  '        └── TASK-18 自定义编译及调优补丁',
-  '            └── 当前私库 20261221-r02 + 外部复现包',
-  '```',
+  '`sha256:8b52b8f5819cf48262f4a2212aa9218c5d4c063dbe71a78e641bb7d0b6d57ebf`',
   '',
-  '**版本管理建议以 `583d5e69` 作为后续源码升级和性能对比的基准。** 当前使用的是开发版本，未确认对应的正式 Release 版本号。',
+  '基础镜像 Docker Image ID：',
   '',
-  '[Foundry 完整构建与复现记录](https://github.com/wio1997/Inference-Foundry/blob/10f4d66389ba91b36cddb960366d8cb6956c4b1a/docs/task-18-xllm/REPRODUCTION.md)',
+  '`sha256:08367522c4f9803fb876808c2cd4afe459e7e2b0adaab5a0daf36061edf8e517`',
+  '',
+  '#### 融合版开发与构建信息',
+  '',
+  '| 配置项 | 版本及配置 |',
+  '|---|---|',
+  '| 研发任务 | TASK-18 |',
+  '| 研发仓库 | Inference-Foundry |',
+  '| 融合开发分支 | fusion-sglang(xllm_deepinfer)-dsv4.1flash1017-910c |',
+  '| 单机融合版构建 Commit | 718cad4d6662c4e4a88dae0e0c74c0269375b98a |',
+  '| 单机发行版本 | 20261218-r02 |',
+  '| PD 融合版归档 Commit | 911b6366522acd0c45d6c2bff68dfefab8d1e1ba |',
+  '| PD 发行版本 | 20261220-r01 |',
+  '',
+  '#### 融合优化范围',
+  '',
+  '- DeepSeek-V4.1-Flash-1017 W8A8 模型适配。',
+  '- Ascend A3 Attention、SWA 有界回放及 QLI 优化。',
+  '- FuseEP 专家并行、动态路由及专家副本布局优化。',
+  '- DSpark 投机解码及目标模型验证优化。',
+  '- Suffix Prompt 历史匹配提案。',
+  '- Prefill 与 Decode 请求调度及跨 DP 组同步优化。',
+  '- Engram 主机内存卸载及访问路径优化。',
+  '- 自定义 Ascend 算子及运行时覆盖。',
+  '- 编译缓存预置及长尾时延优化。',
+  '- PD 版本额外集成 Mooncake KV 传输、双端角色调度、计算图复用及专用解码优化。',
+  '',
+  '#### 版本及构建依据',
+  '',
+  '- [官方基础镜像清单](https://github.com/wio1997/Inference-Foundry/blob/911b6366522acd0c45d6c2bff68dfefab8d1e1ba/reproduction/20261215/task18/images.json)',
+  '- [融合版实际运行框架版本](https://github.com/wio1997/Inference-Foundry/blob/911b6366522acd0c45d6c2bff68dfefab8d1e1ba/reproduction/20261215/task18/receipts/fused_sglang/32768/server_info_before.json)',
+  '- [单机融合版镜像构建校验](https://github.com/wio1997/Inference-Foundry/blob/911b6366522acd0c45d6c2bff68dfefab8d1e1ba/reproduction/20261215/deployment_audit/published-image-contract-check.json)',
+  '- [融合版研发仓库首页](https://github.com/wio1997/Inference-Foundry/tree/fusion-sglang%28xllm_deepinfer%29-dsv4.1flash1017-910c)',
+  '- [PD融合版部署及验收记录](https://github.com/wio1997/Inference-Foundry/blob/911b6366522acd0c45d6c2bff68dfefab8d1e1ba/reproduction/20261215/cohort_refill/pd-decode-c52-32k/live-1278-1279/intake-and-loops/matrix.md)',
 ].join('\n');
 
 function buildDualSpecTemplateForAgent(descTpl: string, usageTpl: string): string {
@@ -323,7 +350,7 @@ function buildDualSpecTemplateForAgent(descTpl: string, usageTpl: string): strin
     '',
     '> **完整性强制要求（确保他人复制即可独立复现同等性能与精度）**：',
     '> 1. 所有影响性能与精度的参数（架构/卡型/宿主驱动/固件/CANN/框架 Commit、TP/EP/DP、上下文与批处理上限、Chunked Prefill、显存占比、Attention/MoE/投机解码配置、随机种子与确定性开关、全部生效环境变量、挂载路径、完整启动与压测复现命令）必须写全写实，禁止使用“略/同上/默认”省略。',
-    '> 2. 必须在「构建说明」中写清本调优镜像基于哪个官方基础镜像/官方仓库/Commit/PR 构建、在官方基线上叠加的调优内容与版本演进关系，便于后续源码升级和性能回溯对比。',
+    '> 2. 必须在「构建说明」中写清本镜像基于哪个官方基础镜像（含镜像 Tag、Manifest Digest、Docker Image ID、官方源码仓库与 Commit）、二次开发/融合构建分支与 Commit、优化改动范围以及版本构建依据链接，便于后续源码升级和性能回溯对比。',
     '> 3. 仅依据真实实测记录填写，未验证项或依赖外部复现包/预编译缓存/权重的条件必须在「注意事项」与「前置依赖」中明确声明，严禁编造数据。',
     '',
     '---',
@@ -432,11 +459,16 @@ function buildUniformDescPreview(descText: string, usageText: string): string {
   return fromDesc || fromUsage;
 }
 
+function imageReleaseTimeMs(item: Row): number {
+  const regTs = Date.parse(String(item.registry_created_at || '')) || 0;
+  if (regTs > 0) return regTs;
+  return Date.parse(String(item.created_at || '')) || 0;
+}
+
 function imageEffectiveTimeMs(item: Row): number {
   return Math.max(
+    imageReleaseTimeMs(item),
     Date.parse(String(item.updated_at || '')) || 0,
-    Date.parse(String(item.created_at || '')) || 0,
-    Date.parse(String(item.registry_created_at || '')) || 0,
   );
 }
 
@@ -453,12 +485,10 @@ function extractTagVersionTuple(tag: unknown): [number, number, number] {
 
 function compareDockerImageVersions(a: Row, b: Row): number {
   if (a.status !== b.status) return a.status === 'pending' ? -1 : 1;
-  const ta = imageEffectiveTimeMs(a);
-  const tb = imageEffectiveTimeMs(b);
-  if (Math.abs(tb - ta) > 1000) return tb - ta;
   const aLatest = String(a.tag || '').toLowerCase() === 'latest';
   const bLatest = String(b.tag || '').toLowerCase() === 'latest';
   if (a.digest && a.digest === b.digest && aLatest !== bLatest) return aLatest ? -1 : 1;
+  // T18: Rank by semantic date/revision tag, then image release/push timestamp (NEVER metadata updated_at!)
   const da = extractTagDateNum(a.tag);
   const db = extractTagDateNum(b.tag);
   if (db !== da) return db - da;
@@ -467,6 +497,9 @@ function compareDockerImageVersions(a: Row, b: Row): number {
   for (let i = 0; i < 3; i++) {
     if (vb[i] !== va[i]) return vb[i] - va[i];
   }
+  const ta = imageReleaseTimeMs(a);
+  const tb = imageReleaseTimeMs(b);
+  if (Math.abs(tb - ta) > 1000) return tb - ta;
   if (aLatest !== bLatest) return aLatest ? -1 : 1;
   return String(b.tag || '').localeCompare(String(a.tag || ''), undefined, { numeric: true });
 }
@@ -1369,8 +1402,17 @@ export function DockerHubBoard({ me, tabsSlot }: { me: Identity; tabsSlot?: Reac
                               >
                                 {isPending ? '待提交' : '已入库'}
                               </span>
-                              {!isHistory && group.history.length > 0 && (
+                                {!isHistory && group.history.length > 0 && (
                                 <span className="dh-chip is-latest">最新</span>
+                              )}
+                              {img.auto_inherited && (
+                                <span
+                                  className="dh-chip is-inherited"
+                                  data-testid={`dh-inherited-badge-${img.repository}-${img.tag}`}
+                                  title={`由私有仓库直接推送同步，已自动继承自 ${String(img.inherited_from_tag || '上一版本')} 的描述、说明与标签；点击「编辑」主动修改保存后该标识消失`}
+                                >
+                                  自动继承
+                                </span>
                               )}
                               {isHistory && (
                                 <span className="dh-chip is-muted">历史版本</span>
@@ -1479,6 +1521,16 @@ export function DockerHubBoard({ me, tabsSlot }: { me: Identity; tabsSlot?: Reac
                               <>
                                 <div className="dh-meta-author">{img.created_by_name}</div>
                                 {img.updated_at && <div className="dh-meta-time">{chineseDate(img.updated_at, true)}</div>}
+                              </>
+                            ) : img.auto_inherited ? (
+                              <>
+                                <div className="dh-meta-author" style={{ color: '#6b5e8a' }}>私有仓库同步</div>
+                                <div
+                                  className="dh-meta-time"
+                                  title={`自动继承自 ${String(img.inherited_from_ref || img.inherited_from_tag || '上一版本')}${img.inherited_from_author ? `（原维护：${img.inherited_from_author}）` : ''}`}
+                                >
+                                  继承自 {String(img.inherited_from_tag || '上一版本')}
+                                </div>
                               </>
                             ) : (
                               <span className="muted" style={{ fontSize: '.8rem' }}>私有仓库同步</span>
@@ -1787,6 +1839,15 @@ function DockerOtherImagesModal({
                               <span className={`dh-chip ${img.status === 'pending' ? 'is-warn' : 'is-ok'}`}>
                                 {img.status === 'pending' ? '待提交' : '已入库'}
                               </span>
+                              {img.auto_inherited && (
+                                <span
+                                  className="dh-chip is-inherited"
+                                  data-testid={`dh-other-inherited-badge-${img.repository}-${img.tag}`}
+                                  title={`自动继承自 ${String(img.inherited_from_tag || '上一版本')}，编辑保存后消失`}
+                                >
+                                  自动继承
+                                </span>
+                              )}
                               {!isHistory && group.history.length > 0 && (
                                 <button
                                   type="button"
@@ -2118,6 +2179,15 @@ function DockerDetailModal({
               <span className={`dh-chip ${isPending ? 'is-warn' : 'is-ok'}`}>
                 {isPending ? '待提交' : '已入库'}
               </span>
+              {img.auto_inherited && (
+                <span
+                  className="dh-chip is-inherited"
+                  data-testid="dh-detail-inherited-badge"
+                  title={`自动继承自 ${String(img.inherited_from_tag || '上一版本')}，编辑保存后消失`}
+                >
+                  自动继承
+                </span>
+              )}
               {img.architecture && <span className="dh-chip is-neutral">{img.architecture}</span>}
               {img.hardware_target && !customTags.some(t => t.text.toLowerCase() === String(img.hardware_target).trim().toLowerCase()) && (
                 <span className="dh-chip is-accent">{img.hardware_target}</span>
@@ -2175,6 +2245,15 @@ function DockerDetailModal({
             {metaFacts.length > 0 && (
               <div className="dh-detail-meta-facts">{metaFacts.join(' · ')}</div>
             )}
+          </div>
+        )}
+
+        {img.auto_inherited && (
+          <div className="dh-inherited-notice" data-testid="dh-detail-inherited-notice">
+            <span>
+              当前镜像说明、环境配置与标签<strong>自动继承</strong>自上一版本 <code>{String(img.inherited_from_tag || '')}</code>
+              {img.inherited_from_author ? `（原维护：${String(img.inherited_from_author)}）` : ''}；点击下方「编辑」核对或修改保存后，将转为本版本独立说明并移除此标识。
+            </span>
           </div>
         )}
 
@@ -2346,12 +2425,15 @@ function DockerImageModal({
   const isEdit = mode === 'edit';
   const origRepo = String(initial?.repository || '');
   const origTag = String(initial?.tag || '');
+  const [expectedVersion, setExpectedVersion] = useState<number | null>(() => (
+    isEdit && initial?.version != null ? Number(initial.version) : null
+  ));
   const [repository, setRepository] = useState(origRepo);
   const [tag, setTag] = useState(origTag);
   const isRenaming = isEdit && (repository.trim().toLowerCase() !== origRepo.toLowerCase() || tag.trim() !== origTag);
   const [sourceImage, setSourceImage] = useState(String(initial?.source_image || ''));
   const [architecture, setArchitecture] = useState(String(initial?.architecture || 'arm64'));
-  const [hardwareTarget, setHardwareTarget] = useState(String(initial?.hardware_target || 'Ascend 910C'));
+  const [hardwareTarget, setHardwareTarget] = useState(String(initial?.hardware_target || (isEdit ? '' : 'Ascend 910C')));
   const [frameworkStack, setFrameworkStack] = useState(String(initial?.framework_stack || ''));
   const [modelTarget, setModelTarget] = useState(String(initial?.model_target || ''));
   const [topology, setTopology] = useState(String(initial?.topology || ''));
@@ -2497,6 +2579,16 @@ function DockerImageModal({
           color: newTagColor,
           category: newTagCategory,
         });
+        // T17: Synchronize current image's optimistic-lock expectedVersion after our own global tag mutation so saving this modal never hits self-conflict 409!
+        if (isEdit && Array.isArray(res.updated_images)) {
+          const hit = res.updated_images.find((u: Row) => (
+            (initial?.id && String(u.id) === String(initial.id))
+            || (String(u.repository || '').toLowerCase() === origRepo.toLowerCase() && String(u.tag || '') === origTag)
+          ));
+          if (hit && hit.version != null) {
+            setExpectedVersion(Number(hit.version));
+          }
+        }
         setTags(prev => normalizeLabels(prev.map(t => (
           t.text.toLowerCase() === origLower
             ? { text: clean, color: newTagColor, category: newTagCategory }
@@ -2528,6 +2620,15 @@ function DockerImageModal({
     setErr(null);
     try {
       const res = await api<Row>('/dockerhub/tags/delete', 'POST', { text: tagText });
+      if (isEdit && Array.isArray(res.updated_images)) {
+        const hit = res.updated_images.find((u: Row) => (
+          (initial?.id && String(u.id) === String(initial.id))
+          || (String(u.repository || '').toLowerCase() === origRepo.toLowerCase() && String(u.tag || '') === origTag)
+        ));
+        if (hit && hit.version != null) {
+          setExpectedVersion(Number(hit.version));
+        }
+      }
       const targetLower = tagText.toLowerCase();
       setTags(prev => prev.filter(t => t.text.toLowerCase() !== targetLower));
       if (editingTag && editingTag.origText.toLowerCase() === targetLower) {
@@ -2563,12 +2664,13 @@ function DockerImageModal({
   }
 
   function togglePresetTag(preset: DockerLabel) {
+    const clean: DockerLabel = { text: preset.text, color: preset.color, category: preset.category };
     setTags(prev => {
-      if (prev.some(t => t.text.toLowerCase() === preset.text.toLowerCase())) {
-        return prev.filter(t => t.text.toLowerCase() !== preset.text.toLowerCase());
+      if (prev.some(t => t.text.toLowerCase() === clean.text.toLowerCase())) {
+        return prev.filter(t => t.text.toLowerCase() !== clean.text.toLowerCase());
       }
       if (prev.length >= 24) return prev;
-      return [...prev, preset];
+      return [...prev, clean];
     });
   }
 
@@ -2746,11 +2848,13 @@ function DockerImageModal({
     setBusy(true);
     setErr(null);
     try {
-      // Auto-commit any pending text typed into the label input so it is never silently dropped on submit
+      // Auto-commit any pending text typed into the label input & strip any UI-only fields before sending to API
       const pendingTagText = !editingTag ? newTagText.trim().slice(0, 48) : '';
-      const finalTags = pendingTagText
-        ? normalizeLabels([...tags, { text: pendingTagText, color: newTagColor, category: newTagCategory }])
-        : tags;
+      const finalTags = normalizeLabels(
+        pendingTagText
+          ? [...tags, { text: pendingTagText, color: newTagColor, category: newTagCategory }]
+          : tags,
+      );
       const payload = {
         repository: repository.trim(),
         tag: tag.trim(),
@@ -2766,7 +2870,7 @@ function DockerImageModal({
         tags: finalTags,
         is_other: isOther,
         ...(isEdit ? { original_repository: origRepo, original_tag: origTag } : {}),
-        ...(isEdit && initial?.version ? { expected_version: Number(initial.version) } : {}),
+        ...(isEdit && expectedVersion != null ? { expected_version: Number(expectedVersion) } : {}),
       };
       if (isEdit) {
         const res = await api<Row>('/dockerhub/images/config', 'POST', payload);
@@ -2808,6 +2912,13 @@ function DockerImageModal({
         <form onSubmit={e => void onSubmit(e)} style={{ display: 'contents' }}>
           <div className="am-modal-body">
             <ErrorMessage error={err} />
+            {isEdit && initial?.auto_inherited && (
+              <div className="dh-inherited-notice is-modal" data-testid="dh-edit-inherited-notice">
+                <span>
+                  当前表单内容已<strong>自动继承</strong>自上一版本 <code>{String(initial.inherited_from_tag || '')}</code>，可直接在此基础上补充或修改差异；点击底部「保存配置」后即转为本版本独立配置，「自动继承」标识将自动消失。
+                </span>
+              </div>
+            )}
             <div className="tuning-form-grid">
               <Field label="镜像名称（Repository · 规范：<软件/推理框架-环境>）">
                 <div className="dh-input-with-inherit" ref={repoPickerRef}>

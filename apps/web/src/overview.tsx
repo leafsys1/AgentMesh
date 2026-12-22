@@ -142,7 +142,7 @@ function DockerHubZone({ dockerhub }: { dockerhub?: Row }) {
       {items.length ? items.map(img => {
         const refShort = `${img.repository}:${img.tag}`;
         const isPending = img.status === 'pending';
-        const timeVal = img.updated_at || img.registry_created_at || img.created_at;
+        const timeVal = img.registry_created_at || img.created_at || img.updated_at;
         const summaryParts = [
           img.hardware_target,
           img.topology,
@@ -161,6 +161,7 @@ function DockerHubZone({ dockerhub }: { dockerhub?: Row }) {
           img.description_preview ? img.description_preview : '',
           [
             isPending ? '待提交' : '已入库',
+            img.auto_inherited ? `自动继承自 ${String(img.inherited_from_tag || '上一版本')}` : '',
             Number(img.history_count || 0) > 0 ? `最新版（共 ${img.version_count} 个版本）` : '',
             img.size_bytes != null ? bytes(Number(img.size_bytes)) : '',
             img.updated_by_name || img.created_by_name ? `维护 ${img.updated_by_name || img.created_by_name}` : '',
@@ -174,6 +175,15 @@ function DockerHubZone({ dockerhub }: { dockerhub?: Row }) {
           <div className="mini-line docker">
             <span className="mini-title one-line">{refShort}</span>
             <span className={'badge b-' + (isPending ? 'pending' : 'done')}>{isPending ? '待提交' : '已入库'}</span>
+            {img.auto_inherited && (
+              <span
+                className="dh-chip is-inherited"
+                style={{ height: 18, lineHeight: '16px', fontSize: '10.5px', padding: '0 5px' }}
+                title={`自动继承自 ${String(img.inherited_from_tag || '上一版本')}，编辑保存后消失`}
+              >
+                自动继承
+              </span>
+            )}
             <span className="mini-time">{relative(timeVal)}</span>
           </div>
           <p className="mini-summary">{summaryLine}</p>
