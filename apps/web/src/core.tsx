@@ -98,7 +98,7 @@ export function ActionForm({title,close,action,children,label='保存',wide=fals
   const [busy,setBusy]=useState(false),[error,setError]=useState<unknown>(null),[saved,setSaved]=useState('');
   const cache=useQueryClient();
   useEffect(()=>{const dialog=ref.current;dialog?.showModal();return()=>dialog?.close();},[]);
-  return <dialog ref={ref} className={wide?'dialog wide':'dialog'} onCancel={event=>{event.preventDefault();if(!busy)close();}}>
+  return <dialog ref={ref} className={wide?'dialog wide':'dialog'} onCancel={event=>{if(event.target!==event.currentTarget)return;event.preventDefault();if(!busy)close();}}>
     <div className="dialog-head"><h2>{title}</h2><button type="button" className="button icon-button" aria-label="关闭" onClick={close} disabled={busy}><Icon name="close"/></button></div>
     <form onSubmit={async event=>{
       event.preventDefault();

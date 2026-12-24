@@ -174,17 +174,18 @@ function DockerHubZone({ dockerhub }: { dockerhub?: Row }) {
           {...bind(refShort, hoverLines)}>
           <div className="mini-line docker">
             <span className="mini-title one-line">{refShort}</span>
-            <span className={'badge b-' + (isPending ? 'pending' : 'done')}>{isPending ? '待提交' : '已入库'}</span>
-            {img.auto_inherited && (
-              <span
-                className="dh-chip is-inherited"
-                style={{ height: 18, lineHeight: '16px', fontSize: '10.5px', padding: '0 5px' }}
-                title={`自动继承自 ${String(img.inherited_from_tag || '上一版本')}，编辑保存后消失`}
-              >
-                自动继承
-              </span>
-            )}
-            <span className="mini-time">{relative(timeVal)}</span>
+            <span className="mini-docker-meta">
+              <span className={'badge b-' + (isPending ? 'pending' : 'done')}>{isPending ? '待提交' : '已入库'}</span>
+              {img.auto_inherited && (
+                <span
+                  className="dh-chip is-inherited mini-inherited-chip"
+                  title={`自动继承自 ${String(img.inherited_from_tag || '上一版本')}，编辑保存后消失`}
+                >
+                  自动继承
+                </span>
+              )}
+              <span className="mini-time">{relative(timeVal)}</span>
+            </span>
           </div>
           <p className="mini-summary">{summaryLine}</p>
         </li>;

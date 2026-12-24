@@ -6,6 +6,7 @@ import {
 import { SkillLogicGraph, type SkillGraphData, type SkillVersionMeta } from './SkillLogicGraph';
 import { BackupDelegatePoolSection, BranchDelegationDrawer, type BackupDelegateDraft } from './tuning-collab';
 import { MarkdownDocument } from './markdown-document';
+import { BranchSideChatPane } from './tuning-sidechat';
 
 export type EventDetailLine = { label: string; text: string; mono?: boolean; tone?: string };
 
@@ -333,6 +334,7 @@ function useEscapeClose(enabled: boolean, onClose: () => void) {
     if (!enabled) return;
     const onKey = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape') {
+        if (document.querySelector('dialog[open]')) return;
         ev.preventDefault();
         onClose();
       }
@@ -377,7 +379,7 @@ export function SubtaskProgressModal({
   canEditBranch?: boolean;
   canInteractDelegation?: boolean;
   initialDelegationOpen?: boolean;
-  initialTab?: 'overview' | 'timeline' | 'waits' | 'rules';
+  initialTab?: 'overview' | 'timeline' | 'waits' | 'rules' | 'sidechat';
   busy: boolean;
   onClose: () => void;
   onEdit: () => void;
@@ -386,7 +388,7 @@ export function SubtaskProgressModal({
   onOpenModal: (modal: { kind: string; branch_key?: string }) => void;
 }) {
   const cache = useQueryClient();
-  const [modalTab, setModalTab] = useState<'overview' | 'timeline' | 'waits' | 'rules'>(initialTab);
+  const [modalTab, setModalTab] = useState<'overview' | 'timeline' | 'waits' | 'rules' | 'sidechat'>(initialTab);
   const [promptOpen, setPromptOpen] = useState(false);
   const [delegationOpen, setDelegationOpen] = useState(initialDelegationOpen);
   const effectiveRulesText = String(wf.effective_orchestration_rules || wf.objective_json?.orchestration_rules || '');
@@ -569,15 +571,15 @@ export function SubtaskProgressModal({
             <span className="tuning-pill">Token {fmtTokens(branch.tokens_used)}</span>
             {Number(rt.token_breakdown?.context_used || 0) > 0 && (
               <span
-                className={`tuning-pill mono ${rt.pending_context_rotation || Number(rt.token_breakdown?.context_used || 0) >= Number(wf.cost_guard?.context_rotate_threshold ?? 180000) ? 'warn' : ''}`}
+                className={`tuning-pill mono ${rt.pending_context_rotation || Number(rt.token_breakdown?.context_used || 0) >= Number(wf.cost_guard?.context_rotate_threshold ?? 450000) ? 'warn' : ''}`}
                 data-testid={`subtask-ctx-badge-${branch.branch_key}`}
-                title={`当前单会话上下文窗口用量（自动轮换阈值 ${fmtTokens(Number(wf.cost_guard?.context_rotate_threshold ?? 180000))}）`}
+                title={`当前单会话上下文窗口用量（原生原地压缩 /compact 阈值 ${fmtTokens(Number(wf.cost_guard?.context_rotate_threshold ?? 450000))}，不新增临时会话）`}
               >
-                {rt.pending_context_rotation ? '🧹待瘦身 ' : ''}上下文 {fmtTokens(rt.token_breakdown.context_used)}{Number(rt.token_breakdown.context_window || 0) > 0 ? `/${fmtTokens(rt.token_breakdown.context_window)}` : ''}
+                {rt.pending_context_rotation ? '🗜️待压缩 ' : ''}上下文 {fmtTokens(rt.token_breakdown.context_used)}{Number(rt.token_breakdown.context_window || 0) > 0 ? `/${fmtTokens(rt.token_breakdown.context_window)}` : ''}
               </span>
             )}
             {Number(rt.context_rotations_count || 0) > 0 && (
-              <span className="tuning-pill overlay">已瘦身 ×{rt.context_rotations_count}</span>
+              <span className="tuning-pill overlay">已压缩 ×{rt.context_rotations_count}</span>
             )}
             {rt.usage_unconfirmed === true && (
               <span className="tuning-pill warn" title={String(rt.usage_unconfirmed_reason || '中断时原生网关未返回可靠增量用量')}>用量待核对</span>
@@ -655,6 +657,14 @@ export function SubtaskProgressModal({
                 📜 主控默认规则 (r{rulesVersion})
               </button>
             )}
+            <button
+              type="button"
+              className={modalTab === 'sidechat' ? 'active' : ''}
+              onClick={() => setModalTab('sidechat')}
+              data-testid="subtask-tab-sidechat"
+            >
+              💬 问进展
+            </button>
           </div>
 
           {wfPaused && (
@@ -718,8 +728,8 @@ export function SubtaskProgressModal({
                   </div>
                 </div>
                 {effectiveStorageRoot && (
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', paddingTop: 4, borderTop: '1px dashed #e3ddf5' }}>
-                    <span className="mono" style={{ fontSize: '.75rem', color: '#453b6b' }} data-testid="subtask-storage-root-hint">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', paddingTop: 4, borderTop: '1px dashed var(--stroke, #e3ddf5)' }}>
+                    <span className="mono" style={{ fontSize: '.75rem', color: 'var(--ink-2, #453b6b)' }} data-testid="subtask-storage-root-hint">
                       💾 远端规范落盘：{branch.role === 'master' ? `${effectiveStorageRoot}/` : `${effectiveStorageRoot}/${branch.branch_key}/`}
                     </span>
                     {branch.role === 'master' && (
@@ -1237,6 +1247,10 @@ export function SubtaskProgressModal({
             </form>
           )}
 
+          {modalTab === 'sidechat' && (
+            <BranchSideChatPane workflowId={String(wf.id)} branch={branch} />
+          )}
+
           {/* Dedicated Reconcile Verification Drawer (R02 & R03: NEVER fake confirmed_clean!) */}
           {canEditBranch && reconcileOpen && hasQuarantine && (
             <form onSubmit={submitReconcile} className="reconcile-box" data-testid="reconcile-form">
@@ -1411,15 +1425,15 @@ export function SubtaskProgressModal({
                     className="button"
                     disabled={isBusy || hasQuarantine}
                     data-testid={`subtask-rotate-context-btn-${branch.branch_key}`}
-                    title="保留累计进展与交接摘要，切至洁净新会话以大幅降低后续缓存重读 Token（运行中分支会在本轮结束后自动生效，不打断在途任务）"
+                    title="调用 Codex / AGY 原生 /compact 在原会话内原地压缩上下文，保留原会话、不新增临时会话（运行中会在本轮结束后自动压缩）"
                     onClick={() => void doAction(
                       { action: 'rotate_branch_context', branch_key: branch.branch_key },
                       branch.status === 'running'
-                        ? `已预约 ${branch.branch_key} 在本轮结束后自动瘦身切至洁净新会话`
-                        : `已将 ${branch.branch_key} 瘦身轮换至洁净新会话，下轮即生效`,
+                        ? `已预约 ${branch.branch_key} 在本轮结束后原地执行原生 /compact 压缩`
+                        : `已对 ${branch.branch_key} 原会话执行原生 /compact 压缩（不新增临时会话）`,
                     )}
                   >
-                    🧹 瘦身换会话
+                    🗜️ 原地压缩
                   </button>
                 )}
                 <select

@@ -358,7 +358,7 @@ export const tools = {
     }),
   },
   tuning_ask: {
-    desc: '发起跨分支协作提问、资源代取求助或升级人工确认。分支间协作一律向 to_branch="lead" 求助。向 to_branch="human" 提问时请如实标注 escalation_category：若属于业务口径二选一/需求拍板（business_decision）或外部权限/凭据授权（permission_required），可直接一次询问人类负责人无需凑尝试次数；若属于工程/环境/容器/依赖/代码故障（engineering_blocker），必须先由团队自主排障修复并在 attempted_fixes 中提供至少 2 项不重复且含实测结果/证据的不同修复方案（禁止空泛计划或重复文本）。人工待决事项必须由真人在 Web 端确认，禁止 MCP 代答。',
+    desc: '发起跨分支协作提问、资源代取求助或升级人工确认。分支间协作一律向 to_branch="lead" 求助。严禁将选空机/机位排期/换机避让/拉镜像/纯 CPU 核验或内部脚本自设操作授权门禁升级问人类（此类请求会被服务端自动拦截退回，没空卡时平台后台会定时确认空卡并自动唤醒主控）。仅在确需改动最终业务目标/预算/外部私有账号时才允许向 to_branch="human" 提问，且必须用负责人 5 秒能看懂的三段大白话（【卡在哪】/【可选方案】/【主控建议】，禁堆脚本名/SHA/文件代号黑话）。工程类故障必须先自主修复并提供至少 2 项不同的 attempted_fixes 实测证据。人工待决事项必须由真人在 Web 端确认，禁止 MCP 代答。',
     schema: object({
       ...req,
       workflow_id: id,

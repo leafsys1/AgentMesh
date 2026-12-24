@@ -319,15 +319,26 @@ const agentName=text(80);
 const agentUrl=z.string().trim().min(1).max(2048);
 const agentKey=z.string().trim().min(1).max(512);
 const agentAdd=z.discriminatedUnion('kind',[
-  shape({...req,name:agentName,kind:z.literal('managed')}),
+  shape({...req,name:agentName,kind:z.literal('managed'),standalone:z.boolean().optional()}),
   shape({...req,name:agentName,kind:z.literal('external'),url:agentUrl,access_key:agentKey}),
 ]);
+const agentManagedUpdate=shape({
+  ...req,id,name:agentName,
+  direct_login_enabled:z.boolean(),
+  direct_owner_email:z.union([z.email().max(150),z.literal('')]).nullable().optional(),
+  rotate_key:z.boolean().optional(),
+  send_email:z.boolean().optional(),
+});
 app.get('/api/v1/agents',async r=>agents.agents(await browser(r)));
 app.post('/api/v1/agents',async r=>executeWrite(await browser(r),'agent_create',agentAdd.parse(r.body),
   agents.addAgent,agents.agentInputFingerprint));
 app.put('/api/v1/agents/:id',async r=>executeWrite(await browser(r),'agent_external_update',
   shape({...req,id,name:agentName,url:agentUrl,access_key:agentKey.optional()}).parse({...fromRequest(r),id:pathId(r)}),
   agents.updateExternal,agents.agentInputFingerprint));
+app.put('/api/v1/agents/:id/managed',async r=>executeWrite(await browser(r),'agent_managed_update',
+  agentManagedUpdate.parse({...fromRequest(r),id:pathId(r)}),
+  agents.updateManaged,agents.agentInputFingerprint));
+app.post('/api/v1/agents/:id/direct-key',async r=>agents.directKeyInfo(await browser(r),pathId(r)));
 app.delete('/api/v1/agents/:id',r=>operation(r,'agent_external_delete',agents.deleteExternal,shape({...req,id}),
   {...fromRequest(r),id:pathId(r)}));
 app.post('/api/v1/agents/:id/retry',async r=>operation(r,'agent_retry',agents.retryAgent,shape({...req,id}),
@@ -1001,9 +1012,75 @@ app.get('/api/v1/system',async r=>{
 });
 
 // Tuning Agent Control Plane APIs (AM-TUNE-04 v0.5 — Dynamic Compute Pool + Multi-Harness + External CodexWeb)
+app.post('/api/v1/tuning/goal-attachments/stage',{bodyLimit:tuning.MAX_GOAL_ATTACHMENT_BYTES},async r=>{
+  const actor=await tuningActor(r);
+  ensure(actor.role!=='viewer','FORBIDDEN','当前身份无法上传任务交接附件',403);
+  rate('tuning-goal-att:'+actor.id,30,60000);
+  let meta;
+  try { meta=JSON.parse(decodeURIComponent(String(r.headers['x-hub-file-metadata']||''))); }
+  catch { throw new HubError('INVALID_INPUT','上传附件元信息格式有误',400); }
+  const parsed=shape({filename:text(240),mime:text(160,0).optional()}).parse(meta);
+  ensure(r.headers['content-type']==='application/octet-stream','INVALID_INPUT','上传交接附件须提供原始文件字节流',415);
+  const attachment=await tuning.stageGoalAttachment(actor,r.body,{filename:parsed.filename,mime:parsed.mime||''});
+  return {attachment};
+});
+app.delete('/api/v1/tuning/goal-attachments/stage/:id',async r=>{
+  const actor=await tuningActor(r);
+  return tuning.discardStagedGoalAttachment(actor,pathId(r));
+});
 app.get('/api/v1/tuning/workflows',async r=>tuning.listWorkflows(await tuningActor(r)));
 app.post('/api/v1/tuning/workflows',{bodyLimit:2*1024*1024},async r=>tuning.createWorkflow(await tuningActor(r),fromRequest(r)));
 app.get('/api/v1/tuning/workflows/:id',async r=>tuning.getWorkflowDetail(await tuningActor(r),pathId(r)));
+app.get('/api/v1/tuning/workflows/:id/branches/:branchKey/side-chat',async r=>tuning.getBranchSideChat(
+  await tuningActor(r),
+  pathId(r),
+  z.string().trim().min(1).max(64).parse(r.params.branchKey),
+  { sideChatId: typeof r.query?.side_chat_id === 'string' ? r.query.side_chat_id : '' },
+));
+app.post('/api/v1/tuning/workflows/:id/branches/:branchKey/side-chat',async r=>{
+  const actor=await tuningActor(r);
+  rate('tuning-sidechat:'+actor.id,40,60000);
+  const body=fromRequest(r);
+  return tuning.sendBranchSideChat(
+    actor,
+    pathId(r),
+    z.string().trim().min(1).max(64).parse(r.params.branchKey),
+    {
+      message: typeof body.message === 'string' ? body.message : '',
+      sideChatId: typeof body.side_chat_id === 'string' ? body.side_chat_id : '',
+      newChat: body.new_chat === true,
+      attachments: Array.isArray(body.attachments) ? body.attachments : [],
+    },
+  );
+});
+app.get('/api/v1/tuning/workflows/:id/branches/:branchKey/file-preview',async r=>{
+  const actor=await tuningActor(r);
+  rate('tuning-file-preview:'+actor.id,120,60000);
+  return tuning.previewBranchFile(
+    actor,
+    pathId(r),
+    z.string().trim().min(1).max(64).parse(r.params.branchKey),
+    typeof r.query?.path === 'string' ? r.query.path : '',
+  );
+});
+app.get('/api/v1/tuning/workflows/:id/branches/:branchKey/file-download',async (r,reply)=>{
+  const actor=await tuningActor(r);
+  rate('tuning-file-download:'+actor.id,60,60000);
+  const file=await tuning.downloadBranchFile(
+    actor,
+    pathId(r),
+    z.string().trim().min(1).max(64).parse(r.params.branchKey),
+    typeof r.query?.path === 'string' ? r.query.path : '',
+  );
+  const inline=r.query?.inline==='1'||r.query?.inline==='true';
+  const safeAscii=file.filename.replace(/[^\x20-\x7E]+/g,'_').replace(/["\\]/g,'_');
+  const encoded=encodeURIComponent(file.filename);
+  reply
+    .header('content-type',file.contentType||'application/octet-stream')
+    .header('content-disposition',`${inline?'inline':'attachment'}; filename="${safeAscii}"; filename*=UTF-8''${encoded}`)
+    .header('cache-control','private, max-age=60');
+  return reply.send(file.buffer);
+});
 app.get('/api/v1/tuning/workflows/:id/dual-history',async r=>tuning.listDualAuditHistory(await tuningActor(r),pathId(r),{
   offset:Number(r.query?.offset||0),
   limit:Number(r.query?.limit||50),

@@ -68,6 +68,14 @@ async function configureAgent(row,root) {
   const state=path.join(root,'state');
   const workspace=path.join(root,'workspace');
   const fixed=path.join(root,'integration');
+  if(row.standalone) {
+    // 独立模式：不注入任何 AgentMesh MCP 令牌、Hooks、Skill 或组织提示词，完全隔离。
+    for(const folder of [workspace,state,fixed,path.join(state,'codex'),path.join(state,'dsh'),
+      path.join(state,'agy'),path.join(state,'agy','config')]) {
+      await directory(folder);
+    }
+    return {state,workspace,fixed};
+  }
   for(const folder of [workspace,state,fixed,path.join(state,'codex'),path.join(state,'dsh'),path.join(state,'agy'),
     path.join(state,'agentmesh'),path.join(state,'codex','skills','agentmesh'),path.join(state,'agy','config'),
     path.join(state,'agy','config','skills','agentmesh')]) {
@@ -191,6 +199,10 @@ export async function createAgentContainer(row,root,name,publishedPort) {
   if(!await docker(['network','inspect',network]).catch(()=>null)) {
     await docker(['network','create','--label','org.agentmesh.instance='+row.id,network]);
   }
+  const integrationMounts=row.standalone?[]:[
+    '--mount','type=bind,src='+paths.fixed+',dst='+adapter+',readonly',
+    '--mount','type=bind,src='+path.join(paths.fixed,'requirements.toml')+',dst=/etc/codex/requirements.toml,readonly',
+  ];
   await docker(['create','--pull','never',
     '--name',name,'--label','org.agentmesh.instance='+row.id,'--network',network,
     '--security-opt','no-new-privileges','--restart','unless-stopped','--pids-limit','1024',
@@ -198,8 +210,7 @@ export async function createAgentContainer(row,root,name,publishedPort) {
     '--publish','127.0.0.1:'+publishedPort+':8787','--mount','type=bind,src='+paths.state+',dst=/state',
     '--mount','type=bind,src='+paths.workspace+',dst=/workspace',
     '--mount','type=bind,src='+home+',dst=/home/node',
-    '--mount','type=bind,src='+paths.fixed+',dst='+adapter+',readonly',
-    '--mount','type=bind,src='+path.join(paths.fixed,'requirements.toml')+',dst=/etc/codex/requirements.toml,readonly',
+    ...integrationMounts,
     ...egress,'-e','PUID='+uid,'-e','PGID='+gid,'-e','CC_PUBLIC_ORIGIN='+agentOrigin(row.id),
     '-e','CC_TRUST_PROXY=true','-e','CC_ADMIN_IDLE_MIN=720',
     // 托管实例同样放宽：默认 600/20 对“整页启动 + 会话轮询”太紧，容易在打开智能体时被 429。
@@ -240,12 +251,13 @@ async function container(row,root) {
   return {name,port};
 }
 
-export function codexRequest(port,origin,url,body,cookie) {
+export function codexRequest(port,origin,url,body,cookie,userAgent) {
   const payload=body===undefined?null:JSON.stringify(body);
   const parsed=new URL(origin);
   return new Promise((resolve,reject)=>{
     const client=request({hostname:'127.0.0.1',port,path:url,agent:false,timeout:12000,method:payload?'POST':'GET',
       headers:{host:parsed.host,'x-forwarded-proto':parsed.protocol.slice(0,-1),origin,'x-codex-console':'1',
+        ...(userAgent?{'user-agent':String(userAgent).slice(0,300)}:{}),
         ...(cookie?{cookie}:{}),...(payload?{'content-type':'application/json','content-length':Buffer.byteLength(payload)}:{})}},res=>{
       const chunks=[];
       let length=0;
@@ -270,25 +282,34 @@ export function codexRequest(port,origin,url,body,cookie) {
 // 实例自身的限额（每分钟 API 次数）撞上时会返回 429；这属于“稍后再试”，
 // 不能当成打开失败，否则用户看到的是“智能体暂时无法连接”。按 Retry-After 退避重试。
 const RETRYABLE = status => status===429;
-export async function codexRetry(port,origin,url,body,cookie,{attempts=3,request=codexRequest,sleep}= {}) {
+export async function codexRetry(port,origin,url,body,cookie,{attempts=3,request=codexRequest,sleep,userAgent}= {}) {
   const wait=(ms)=>sleep?sleep(ms):new Promise(resolve=>setTimeout(resolve,ms));
   let result;
   for(let attempt=0;attempt<attempts;attempt++) {
-    result=await request(port,origin,url,body,cookie);
+    result=await request(port,origin,url,body,cookie,userAgent);
     if(!RETRYABLE(result?.status)) return result;
     if(attempt<attempts-1) await wait(Math.min(5000,500*(attempt+1)));
   }
   return result;
 }
 
-export async function signIn(port,origin,credentials) {
-  const login=await codexRetry(port,origin,'/api/auth/key',{key:credentials.key});
+export async function signIn(port,origin,credentials,{trustBrowser=false,userAgent}={}) {
+  const trust=Boolean(trustBrowser&&origin.startsWith('https:'));
+  const login=await codexRetry(port,origin,'/api/auth/key',{key:credentials.key},undefined,{userAgent});
   if(login.status!==200||!login.cookies.length) throw failure('AGENT_CONSOLE_LOGIN_FAILED');
   const cookies=login.cookies.map(item=>item.split(';',1)[0]).join('; ');
-  // 登录票据只发一次给 admin 校验，重试时复用同一批 cookie。
-  const admin=await codexRetry(port,origin,'/api/auth/admin',{password:credentials.password},cookies);
+  // 登录票据只发一次给 admin 校验，重试时复用同一批 cookie；独立登录在 HTTPS 下自动授予持久化信任浏览器。
+  const adminBody={password:credentials.password,...(trust?{trustBrowser:true}:{})};
+  const admin=await codexRetry(port,origin,'/api/auth/admin',adminBody,cookies,{userAgent});
   if(admin.status!==200||!admin.data?.admin) throw failure('AGENT_CONSOLE_ADMIN_FAILED');
   return {cookies:[...login.cookies,...admin.cookies],session:cookies};
+}
+
+export async function grantTrustedBrowser(port,origin,cookie,userAgent) {
+  if(!origin.startsWith('https:')||!cookie) return {ok:false,cookies:[]};
+  const res=await codexRetry(port,origin,'/api/auth/trusted-browser',{admin:true},cookie,{attempts:2,userAgent}).catch(()=>null);
+  if(res?.status===200&&res.cookies?.length) return {ok:true,cookies:res.cookies};
+  return {ok:false,cookies:[]};
 }
 
 async function initialize(row,{name,port}) {
@@ -329,7 +350,7 @@ async function provisioningRow(id) {
       WHERE a.id=$1 AND a.state='provisioning' FOR UPDATE OF a`,[id],cx);
     if(!row) return null;
     if(!row.active) throw failure('MEMBER_DISABLED');
-    if(row.task_secret) return row;
+    if(row.standalone || row.task_secret) return row;
     const token=await createToken({id:row.owner_id},{
       scope:'mcp',days:10000,label:('智能体 · '+row.name).slice(0,80),
     },row.owner_id,cx);

@@ -1,0 +1,882 @@
+/* ============================================================================
+ * AgentMesh 4-Theme System (Aligned with CodexWeb)
+ *   - system (default): follows OS prefers-color-scheme (light / dark)
+ *   - light:  AgentMesh default light lavender/white
+ *   - paper:  暖纸护眼 (#f1ece1 / #f9f6ef / #efe9dc / #27221c)
+ *   - dark:   深色 (#0b0c0f / #131419 / #191b21 / #ececf1)
+ * Loaded LAST in main.tsx so theme tokens cleanly override hardcoded colors.
+ * ============================================================================ */
+
+/* ---------- Top-Bar Theme Switcher Button & Popover ---------- */
+.theme-switcher-wrap{position:relative;display:inline-flex;align-items:center}
+.theme-trigger-btn.is-open{background:var(--dim,#f0edff);border-color:var(--accent,#6557d2);color:var(--accent-ink,#5144bd)}
+.theme-popover{position:absolute;top:calc(100% + 8px);right:0;z-index:120;width:276px;padding:12px 13px 13px;border-radius:14px;background:var(--surface,#fff);border:1px solid var(--stroke,#e5e3ef);box-shadow:0 14px 36px rgba(24,18,46,.18);display:grid;gap:9px}
+.theme-popover-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;font-size:.82rem;font-weight:700;color:var(--muted,#706b86);padding:0 2px}
+.theme-popover-head small{font-weight:500;font-size:.73rem;opacity:.85}
+.theme-option-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.theme-option-pill{display:inline-flex;align-items:center;gap:8px;width:100%;height:38px;padding:0 12px;border-radius:12px;border:1px solid var(--stroke,#dcd8ea);background:transparent;color:var(--ink,#24243a);font-size:.86rem;font-weight:500;text-align:left;cursor:pointer;transition:background .13s,border-color .13s,color .13s,box-shadow .13s}
+.theme-option-pill:hover{background:var(--surface-2,#f5f3fb);border-color:var(--border-strong,#c5bddf)}
+.theme-option-pill.is-active{background:var(--surface-3,#ece7f9);border-color:var(--ink,#24243a);font-weight:680;box-shadow:inset 0 0 0 .5px var(--ink,#24243a)}
+.theme-swatch{width:17px;height:17px;border-radius:50%;flex:none;box-sizing:border-box;border:1.5px solid rgba(16,17,20,.25)}
+.theme-swatch.is-system{background:linear-gradient(135deg,#ffffff 0 50%,#14151a 50% 100%);border-color:rgba(16,17,20,.38)}
+.theme-swatch.is-light{background:#ffffff;border-color:#c6c7cf}
+.theme-swatch.is-paper{background:#ebe4d5;border-color:#b8ad97}
+.theme-swatch.is-dark{background:#131419;border-color:#444854}
+@media(max-width:700px){
+  .theme-popover{right:-36px;width:min(276px,calc(100vw - 20px))}
+}
+
+/* ============================================================================
+ * THEME: PAPER (暖纸护眼) — Matches CodexWeb :root[data-theme='paper']
+ * ============================================================================ */
+:root[data-theme='paper']{
+  color-scheme:light;
+  color:#27221c;
+  background:#f1ece1;
+  --bg:#f1ece1;
+  --surface:#f9f6ef;
+  --surface-2:#efe9dc;
+  --surface-3:#e5ded0;
+  --surface-soft:#efe9dc;
+  --ink:#27221c;
+  --ink-2:#544c42;
+  --muted:#7e7467;
+  --stroke:#dcd4c3;
+  --border-strong:#c4bba8;
+  --accent:#6a4f34;
+  --accent-ink:#4e3721;
+  --dim:#ebe4d5;
+  --line:#dcd4c3;
+  --shadow:0 2px 8px rgba(42,32,18,.06);
+}
+:root[data-theme='paper'] body{background:#f1ece1;color:#27221c}
+:root[data-theme='paper'] .sidebar{background:#f5f0e6;color:#27221c;border-right-color:#dfd7c6}
+:root[data-theme='paper'] .brand-mark{background:#ebe4d5}
+:root[data-theme='paper'] .nav-section>a{color:#544c42}
+:root[data-theme='paper'] .nav-section>a .icon,
+:root[data-theme='paper'] .account button{color:#7e7467}
+:root[data-theme='paper'] .nav-section>a:hover{background:#ebe4d5;color:#27221c}
+:root[data-theme='paper'] .nav-section>a[aria-current]{background:#e6decb;border-color:#d5cbb6;color:#312920}
+:root[data-theme='paper'] .nav-section>a[aria-current] .icon{color:#6a4f34}
+:root[data-theme='paper'] .topbar{background:rgba(249,246,239,.9);border-bottom-color:#dfd7c6}
+:root[data-theme='paper'] .top-path strong,
+:root[data-theme='paper'] .top-path h1,
+:root[data-theme='paper'] .feed-title,
+:root[data-theme='paper'] .mini-name,
+:root[data-theme='paper'] .mini-title,
+:root[data-theme='paper'] .hover-tip-title,
+:root[data-theme='paper'] .agents-unified-left h1,
+:root[data-theme='paper'] .agent-mini-title strong,
+:root[data-theme='paper'] .dh-detail-title,
+:root[data-theme='paper'] .dh-detail-doc,
+:root[data-theme='paper'] .wb-report-doc,
+:root[data-theme='paper'] .sidechat-bubble.is-assistant,
+:root[data-theme='paper'] .file-preview-title-row,
+:root[data-theme='paper'] .file-preview-code{color:#27221c}
+:root[data-theme='paper'] .panel,
+:root[data-theme='paper'] .overview-panel,
+:root[data-theme='paper'] .metric,
+:root[data-theme='paper'] .project-card,
+:root[data-theme='paper'] .task-card,
+:root[data-theme='paper'] .agent-mini-card,
+:root[data-theme='paper'] .workbench-flow-card,
+:root[data-theme='paper'] .wb-bottom-panel,
+:root[data-theme='paper'] .wb-report-doc,
+:root[data-theme='paper'] .wf-list-row,
+:root[data-theme='paper'] .dag-node,
+:root[data-theme='paper'] .am-compact-modal,
+:root[data-theme='paper'] .dialog,
+:root[data-theme='paper'] .file-preview-sheet,
+:root[data-theme='paper'] .hover-tip,
+:root[data-theme='paper'] .theme-popover,
+:root[data-theme='paper'] .perm-config-table-wrap,
+:root[data-theme='paper'] .dh-detail-workspace,
+:root[data-theme='paper'] .dh-detail-body,
+:root[data-theme='paper'] .dh-detail-action-bar,
+:root[data-theme='paper'] .sidechat-bubble.is-assistant{background:#f9f6ef;border-color:#dcd4c3}
+:root[data-theme='paper'] .panel-resources .overview-counts{background:#f9f6ef}
+:root[data-theme='paper'] .panel-resources .resource-line,
+:root[data-theme='paper'] .md-document,
+:root[data-theme='paper'] .text-preview,
+:root[data-theme='paper'] .copy-block,
+:root[data-theme='paper'] .member-picker,
+:root[data-theme='paper'] .am-modal-head,
+:root[data-theme='paper'] .am-modal-foot,
+:root[data-theme='paper'] .dialog-foot,
+:root[data-theme='paper'] .wb-report-toolbar,
+:root[data-theme='paper'] .sidechat-header,
+:root[data-theme='paper'] .sidechat-messages,
+:root[data-theme='paper'] .sidechat-unavailable,
+:root[data-theme='paper'] .file-preview-header,
+:root[data-theme='paper'] .file-preview-code,
+:root[data-theme='paper'] .perm-config-notice,
+:root[data-theme='paper'] .perm-config-table th,
+:root[data-theme='paper'] .dh-detail-head,
+:root[data-theme='paper'] .dh-detail-meta-strip,
+:root[data-theme='paper'] .dh-detail-toc,
+:root[data-theme='paper'] .dh-detail-foot,
+:root[data-theme='paper'] .dh-detail-section.dh-detail-usage,
+:root[data-theme='paper'] .agent-check-row,
+:root[data-theme='paper'] .lead-rules-editor{background:#f3ede0;border-color:#dcd4c3}
+:root[data-theme='paper'] .sidechat-pane.is-fullscreen,
+:root[data-theme='paper'] .sidechat-pane.is-fullscreen .sidechat-messages{background:#f1ece1}
+:root[data-theme='paper'] .sidechat-pane.is-fullscreen .sidechat-header,
+:root[data-theme='paper'] .sidechat-pane.is-fullscreen .sidechat-footer-dock{background:#f9f6ef;border-color:#dcd4c3}
+:root[data-theme='paper'] .sidechat-bubble.is-user{background:#ece4d3;border-color:#d4c8b1;color:#27221c}
+:root[data-theme='paper'] .button,
+:root[data-theme='paper'] .dag-mini-btn,
+:root[data-theme='paper'] .sidechat-font-ctrl,
+:root[data-theme='paper'] .sidechat-select,
+:root[data-theme='paper'] .sidechat-quick-chip,
+:root[data-theme='paper'] .sidechat-copy-btn,
+:root[data-theme='paper'] .search,
+:root[data-theme='paper'] input:not([type=checkbox]):not([type=radio]),
+:root[data-theme='paper'] textarea,
+:root[data-theme='paper'] select,
+:root[data-theme='paper'] .auto-publish{background:#faf7f0;border-color:#d5cbb6;color:#27221c}
+:root[data-theme='paper'] .button:hover,
+:root[data-theme='paper'] .dag-mini-btn:hover:not(:disabled),
+:root[data-theme='paper'] .mini-card:hover,
+:root[data-theme='paper'] .sidechat-quick-chip:hover:not(:disabled),
+:root[data-theme='paper'] .sidechat-copy-btn:hover{background:#ebe4d5;border-color:#bfb49c}
+:root[data-theme='paper'] .button.primary{background:#312920;border-color:#312920;color:#faf7f0}
+:root[data-theme='paper'] .button.primary:hover{background:#493e31;border-color:#493e31}
+:root[data-theme='paper'] .segmented,
+:root[data-theme='paper'] .subtask-tab-bar,
+:root[data-theme='paper'] .board-column{background:#ebe4d5;border-color:#dcd4c3}
+:root[data-theme='paper'] .segmented button[aria-pressed=true],
+:root[data-theme='paper'] .segmented.reading-route-tabs>a[aria-current],
+:root[data-theme='paper'] .subtask-tab-bar button.active{background:#f9f6ef;border-color:#d3c8b2;color:#312920}
+:root[data-theme='paper'] .table th,
+:root[data-theme='paper'] .md-document th,
+:root[data-theme='paper'] .wb-report-doc th,
+:root[data-theme='paper'] .dh-detail-doc th,
+:root[data-theme='paper'] .file-preview-csv th{background:#efe9dc;color:#382f24;border-color:#dcd4c3}
+:root[data-theme='paper'] .table td,
+:root[data-theme='paper'] .feed-item,
+:root[data-theme='paper'] .mini-card,
+:root[data-theme='paper'] .perm-config-table td,
+:root[data-theme='paper'] .md-document td,
+:root[data-theme='paper'] .wb-report-doc td,
+:root[data-theme='paper'] .dh-detail-doc td,
+:root[data-theme='paper'] .file-preview-csv td{border-color:#e5decb}
+:root[data-theme='paper'] .md-document pre,
+:root[data-theme='paper'] .md-document code,
+:root[data-theme='paper'] .tuning-md .md-document pre,
+:root[data-theme='paper'] .tuning-md .md-document code,
+:root[data-theme='paper'] .dh-detail-doc pre,
+:root[data-theme='paper'] .dh-detail-doc code{background:#ebe4d5;border-color:#dad1be;color:#382f24}
+:root[data-theme='paper'] .badge,
+:root[data-theme='paper'] .chip,
+:root[data-theme='paper'] .tuning-pill{background:#efe9dc;border-color:#dcd4c3;color:#4a4136}
+:root[data-theme='paper'] .tuning-detail-page .wb-bottom-panel.is-expanded{background:#f9f6ef;border-top-color:#dcd4c3}
+:root[data-theme='paper'] .mini-summary,
+:root[data-theme='paper'] .feed-comment span,
+:root[data-theme='paper'] .hover-tip{color:#544c42}
+:root[data-theme='paper'] .wb-kpi-ribbon,
+:root[data-theme='paper'] .dag-node-card{background:#f9f6ef;border-color:#dcd4c3;color:#27221c}
+:root[data-theme='paper'] .dag-node-card.status-running,
+:root[data-theme='paper'] .dag-node.status-running{background:linear-gradient(180deg,#f0f7ef 0%,#f9f6ef 100%);border-color:#8ec49e}
+:root[data-theme='paper'] .dag-node-card.status-idle{background:#f6f2e8;border-color:#d4cbb8}
+:root[data-theme='paper'] .dag-node-title{color:#27221c}
+:root[data-theme='paper'] .dag-node-sub{color:#5a5247}
+:root[data-theme='paper'] .pool-tabs{background:#ebe4d5}
+:root[data-theme='paper'] .pool-tabs button{color:#5a5247}
+:root[data-theme='paper'] .pool-tabs button.active{background:#f9f6ef;color:#27221c}
+:root[data-theme='paper'] .wb-expand-pane-btn{background:#f6f1e6;border-color:#d5cbb6;color:#4a3d2d}
+:root[data-theme='paper'] .theme-option-pill.is-active{background:#e5ded0;border-color:#312920;color:#27221c}
+
+/* ============================================================================
+ * THEME: DARK (深色) — Matches CodexWeb :root[data-theme='dark']
+ * ============================================================================ */
+:root[data-theme='dark']{
+  color-scheme:dark;
+  color:#ececf1;
+  background:#0b0c0f;
+  --bg:#0b0c0f;
+  --surface:#131419;
+  --surface-2:#191b21;
+  --surface-3:#22252d;
+  --surface-soft:#191b21;
+  --ink:#ececf1;
+  --ink-2:#cfd2df;
+  --muted:#a1a7b9;
+  --stroke:#262a34;
+  --border-strong:#383d4b;
+  --accent:#8b7cf6;
+  --accent-ink:#b8adff;
+  --dim:rgba(139,124,246,.16);
+  --line:#262a34;
+  --shadow:0 2px 10px rgba(0,0,0,.45);
+}
+:root[data-theme='dark'] body{background:#0b0c0f;color:#ececf1}
+:root[data-theme='dark'] a{color:#a89bff}
+:root[data-theme='dark'] .sidebar{background:#111217;color:#ececf1;border-right-color:#232630}
+:root[data-theme='dark'] .brand-mark{background:#222531}
+:root[data-theme='dark'] .nav-section>a{color:#b9bcc8}
+:root[data-theme='dark'] .nav-section>a .icon,
+:root[data-theme='dark'] .account button{color:#8b90a0}
+:root[data-theme='dark'] .nav-section>a:hover{background:#1c1e26;color:#ececf1}
+:root[data-theme='dark'] .nav-section>a[aria-current]{background:rgba(139,124,246,.18);border-color:rgba(139,124,246,.35);color:#d7d0ff}
+:root[data-theme='dark'] .nav-section>a[aria-current] .icon{color:#b0a3ff}
+:root[data-theme='dark'] .account .avatar{background:rgba(139,124,246,.22);color:#d7d0ff}
+:root[data-theme='dark'] .topbar{background:rgba(19,20,25,.88);border-bottom-color:#232630;backdrop-filter:blur(8px)}
+:root[data-theme='dark'] .top-path strong,
+:root[data-theme='dark'] .top-path h1,
+:root[data-theme='dark'] .feed-title,
+:root[data-theme='dark'] .mini-name,
+:root[data-theme='dark'] .mini-title,
+:root[data-theme='dark'] .hover-tip-title,
+:root[data-theme='dark'] .agents-unified-left h1,
+:root[data-theme='dark'] .agent-mini-title strong,
+:root[data-theme='dark'] .agent-check-row strong,
+:root[data-theme='dark'] .dh-detail-title,
+:root[data-theme='dark'] .dh-detail-doc,
+:root[data-theme='dark'] .dh-detail-doc h1,
+:root[data-theme='dark'] .dh-detail-doc h2,
+:root[data-theme='dark'] .dh-detail-doc h3,
+:root[data-theme='dark'] .dh-detail-doc h4,
+:root[data-theme='dark'] .dh-meta-author,
+:root[data-theme='dark'] .dh-desc-clamp,
+:root[data-theme='dark'] .dh-desc-preview,
+:root[data-theme='dark'] .dh-field-label,
+:root[data-theme='dark'] .dh-detail-meta-v,
+:root[data-theme='dark'] .wb-report-doc,
+:root[data-theme='dark'] .wb-report-doc h1,
+:root[data-theme='dark'] .wb-report-doc h2,
+:root[data-theme='dark'] .wb-report-doc h3,
+:root[data-theme='dark'] .tuning-md .md-document h1,
+:root[data-theme='dark'] .tuning-md .md-document h2,
+:root[data-theme='dark'] .tuning-md .md-document h3,
+:root[data-theme='dark'] .tuning-md .md-document h4,
+:root[data-theme='dark'] .file-preview-title-row,
+:root[data-theme='dark'] .file-preview-code,
+:root[data-theme='dark'] .perm-check-label,
+:root[data-theme='dark'] .dag-node,
+:root[data-theme='dark'] .dag-node strong,
+:root[data-theme='dark'] .task-card,
+:root[data-theme='dark'] .project-card,
+:root[data-theme='dark'] .dialog,
+:root[data-theme='dark'] .empty,
+:root[data-theme='dark'] .sidechat-bubble.is-assistant{color:#ececf1}
+
+/* Dark primary surfaces */
+:root[data-theme='dark'] .panel,
+:root[data-theme='dark'] .overview-panel,
+:root[data-theme='dark'] .metric,
+:root[data-theme='dark'] .project-card,
+:root[data-theme='dark'] .task-card,
+:root[data-theme='dark'] .agent-mini-card,
+:root[data-theme='dark'] .workbench-flow-card,
+:root[data-theme='dark'] .wb-bottom-panel,
+:root[data-theme='dark'] .wb-report-doc,
+:root[data-theme='dark'] .wb-overview-branch-card,
+:root[data-theme='dark'] .wb-overview-qa-item,
+:root[data-theme='dark'] .wf-list-row,
+:root[data-theme='dark'] .dag-node,
+:root[data-theme='dark'] .slg-node,
+:root[data-theme='dark'] .am-compact-modal,
+:root[data-theme='dark'] .dialog,
+:root[data-theme='dark'] .file-preview-sheet,
+:root[data-theme='dark'] .file-preview-body,
+:root[data-theme='dark'] .hover-tip,
+:root[data-theme='dark'] .theme-popover,
+:root[data-theme='dark'] .perm-config-table-wrap,
+:root[data-theme='dark'] .dh-detail-workspace,
+:root[data-theme='dark'] .dh-detail-body,
+:root[data-theme='dark'] .dh-detail-action-bar,
+:root[data-theme='dark'] .dh-inherit-popover,
+:root[data-theme='dark'] .dh-inherit-pop-item,
+:root[data-theme='dark'] .tuning-wait-card,
+:root[data-theme='dark'] .tuning-summary-box,
+:root[data-theme='dark'] .subtask-live-status-card,
+:root[data-theme='dark'] .artifact-item,
+:root[data-theme='dark'] .handoff-history-item,
+:root[data-theme='dark'] .sidechat-bubble.is-assistant,
+:root[data-theme='dark'] .tuning-detail-page .wb-bottom-panel.is-expanded{background:#131419;border-color:#262a34;color:#ececf1}
+
+/* Dark secondary / inset surfaces */
+:root[data-theme='dark'] .panel-resources .overview-counts{background:#131419}
+:root[data-theme='dark'] .panel-resources .resource-line,
+:root[data-theme='dark'] .resource-empty,
+:root[data-theme='dark'] .md-document,
+:root[data-theme='dark'] .text-preview,
+:root[data-theme='dark'] .copy-block,
+:root[data-theme='dark'] .member-picker,
+:root[data-theme='dark'] .am-modal-head,
+:root[data-theme='dark'] .am-modal-foot,
+:root[data-theme='dark'] .dialog-head,
+:root[data-theme='dark'] .dialog-foot,
+:root[data-theme='dark'] .wb-report-toolbar,
+:root[data-theme='dark'] .wf-status-banner,
+:root[data-theme='dark'] .sidechat-header,
+:root[data-theme='dark'] .sidechat-messages,
+:root[data-theme='dark'] .sidechat-unavailable,
+:root[data-theme='dark'] .sidechat-att-bar,
+:root[data-theme='dark'] .file-preview-header,
+:root[data-theme='dark'] .file-preview-code,
+:root[data-theme='dark'] .file-preview-image-wrap,
+:root[data-theme='dark'] .perm-config-notice,
+:root[data-theme='dark'] .perm-config-table th,
+:root[data-theme='dark'] .perm-config-table tr.is-locked td,
+:root[data-theme='dark'] .dh-detail-head,
+:root[data-theme='dark'] .dh-detail-meta-strip,
+:root[data-theme='dark'] .dh-detail-toc,
+:root[data-theme='dark'] .dh-detail-foot,
+:root[data-theme='dark'] .dh-detail-section.dh-detail-usage,
+:root[data-theme='dark'] .dh-label-editor,
+:root[data-theme='dark'] .dh-inherit-pop-head,
+:root[data-theme='dark'] .dh-inherit-banner,
+:root[data-theme='dark'] .agent-check-row,
+:root[data-theme='dark'] .lead-rules-editor,
+:root[data-theme='dark'] .wizard-branch-exec-box,
+:root[data-theme='dark'] .goal-att-bar,
+:root[data-theme='dark'] .task-cp-md,
+:root[data-theme='dark'] .event-detail-line.is-md .tuning-md,
+:root[data-theme='dark'] .handoff-banner,
+:root[data-theme='dark'] .reconcile-box,
+:root[data-theme='dark'] .tuning-form-section,
+:root[data-theme='dark'] .branch-orch-card,
+:root[data-theme='dark'] .backup-pool-box,
+:root[data-theme='dark'] .inline-subtask-dock,
+:root[data-theme='dark'] .skill-flow-box,
+:root[data-theme='dark'] .reply-history-box{background:#191b21;border-color:#2a2e39;color:#dfe1eb}
+
+:root[data-theme='dark'] .perm-config-table tr.is-granted td{background:rgba(139,124,246,.12)}
+:root[data-theme='dark'] .sidechat-pane.is-fullscreen,
+:root[data-theme='dark'] .sidechat-pane.is-fullscreen .sidechat-messages{background:#0b0c0f}
+:root[data-theme='dark'] .sidechat-pane.is-fullscreen .sidechat-header,
+:root[data-theme='dark'] .sidechat-pane.is-fullscreen .sidechat-footer-dock{background:#131419;border-color:#262a34}
+:root[data-theme='dark'] .sidechat-bubble.is-user{background:#232038;border-color:#443c73;color:#ececf5}
+:root[data-theme='dark'] .sidechat-bubble-meta,
+:root[data-theme='dark'] .sidechat-bubble-ts,
+:root[data-theme='dark'] .mini-summary,
+:root[data-theme='dark'] .mini-task,
+:root[data-theme='dark'] .feed-comment span,
+:root[data-theme='dark'] .dh-env-line,
+:root[data-theme='dark'] .dh-detail-meta-strip,
+:root[data-theme='dark'] .dh-detail-tag,
+:root[data-theme='dark'] .dh-detail-toc-item,
+:root[data-theme='dark'] .event-detail-line,
+:root[data-theme='dark'] .hover-tip{color:#b4b8c6}
+:root[data-theme='dark'] .event-detail-label,
+:root[data-theme='dark'] .dh-detail-section-label,
+:root[data-theme='dark'] .dh-label-editor-title,
+:root[data-theme='dark'] .dh-detail-toc-title{color:#c9beff}
+
+/* Dark controls & inputs */
+:root[data-theme='dark'] .button,
+:root[data-theme='dark'] .dag-mini-btn,
+:root[data-theme='dark'] .sidechat-font-ctrl,
+:root[data-theme='dark'] .sidechat-select,
+:root[data-theme='dark'] .sidechat-quick-chip,
+:root[data-theme='dark'] .sidechat-copy-btn,
+:root[data-theme='dark'] .sidechat-att-chip,
+:root[data-theme='dark'] .search,
+:root[data-theme='dark'] .goal-prompt-composer,
+:root[data-theme='dark'] .goal-att-upload-btn,
+:root[data-theme='dark'] .goal-att-chip,
+:root[data-theme='dark'] .dh-detail-copy-md-btn,
+:root[data-theme='dark'] .dh-detail-toc-toggle-btn,
+:root[data-theme='dark'] .dh-detail-copy-ref,
+:root[data-theme='dark'] .dh-copy-template-btn,
+:root[data-theme='dark'] .dh-inherit-btn,
+:root[data-theme='dark'] .dh-inherit-reset-btn,
+:root[data-theme='dark'] .dh-manage-presets-btn,
+:root[data-theme='dark'] .dh-history-toggle,
+:root[data-theme='dark'] .file-preview-mode-switch,
+:root[data-theme='dark'] .wb-report-history-select,
+:root[data-theme='dark'] .auto-publish,
+:root[data-theme='dark'] input:not([type=checkbox]):not([type=radio]),
+:root[data-theme='dark'] textarea,
+:root[data-theme='dark'] select{background:#1c1f27;border-color:#303543;color:#ececf1}
+:root[data-theme='dark'] .search input{background:transparent;border:0}
+:root[data-theme='dark'] .button:hover,
+:root[data-theme='dark'] .dag-mini-btn:hover:not(:disabled),
+:root[data-theme='dark'] .mini-card:hover,
+:root[data-theme='dark'] .sidechat-quick-chip:hover:not(:disabled),
+:root[data-theme='dark'] .sidechat-copy-btn:hover,
+:root[data-theme='dark'] .dh-detail-copy-md-btn:hover,
+:root[data-theme='dark'] .dh-detail-toc-toggle-btn:hover,
+:root[data-theme='dark'] .dh-detail-toc-item:hover,
+:root[data-theme='dark'] .dh-inherit-pop-item:hover{background:#262a36;border-color:#444b5e;color:#fff}
+:root[data-theme='dark'] .sidechat-font-btn,
+:root[data-theme='dark'] .sidechat-font-size-val,
+:root[data-theme='dark'] .file-preview-mode-switch>button{color:#c9ccef}
+:root[data-theme='dark'] .sidechat-font-btn:hover:not(:disabled),
+:root[data-theme='dark'] .sidechat-font-size-val:hover{background:#282c3a;color:#fff}
+:root[data-theme='dark'] .sidechat-font-size-val{border-color:#303543}
+:root[data-theme='dark'] .sidechat-fullscreen-btn.is-active,
+:root[data-theme='dark'] .dh-detail-toc-item.is-active{background:rgba(139,124,246,.22);border-color:#7d6cf0;color:#ded7ff}
+:root[data-theme='dark'] .button.primary{background:#7361e8;border-color:#7361e8;color:#fff}
+:root[data-theme='dark'] .button.primary:hover{background:#8372f2;border-color:#8372f2}
+:root[data-theme='dark'] .button.danger{color:#ff8693;border-color:#5b2b34}
+:root[data-theme='dark'] .button.danger:hover{background:#341a21;border-color:#8c3c4c}
+:root[data-theme='dark'] [data-testid="force-closeout-open-btn"]{background:#2d161b!important;border-color:#9e3746!important;color:#ff8f99!important}
+:root[data-theme='dark'] [data-testid="force-closeout-open-btn"]:hover{background:#3d1d25!important;border-color:#c9495c!important}
+
+/* Dark tabs, segments, tables, code blocks */
+:root[data-theme='dark'] .segmented,
+:root[data-theme='dark'] .subtask-tab-bar,
+:root[data-theme='dark'] .board-column{background:#1b1e26;border-color:#2a2e39}
+:root[data-theme='dark'] .segmented button,
+:root[data-theme='dark'] .segmented.reading-route-tabs>a,
+:root[data-theme='dark'] .subtask-tab-bar button{color:#a1a6b7}
+:root[data-theme='dark'] .segmented button[aria-pressed=true],
+:root[data-theme='dark'] .segmented.reading-route-tabs>a[aria-current],
+:root[data-theme='dark'] .subtask-tab-bar button.active{background:#282c38;border-color:#3c4254;color:#e5e0ff}
+:root[data-theme='dark'] .tabs{border-bottom-color:#2a2e39}
+:root[data-theme='dark'] .tabs button[aria-selected=true]{color:#c8beff}
+:root[data-theme='dark'] .table th,
+:root[data-theme='dark'] .md-document th,
+:root[data-theme='dark'] .tuning-md .md-document th,
+:root[data-theme='dark'] .wb-report-doc th,
+:root[data-theme='dark'] .dh-detail-doc th,
+:root[data-theme='dark'] .file-preview-csv th{background:#1d2029;color:#d6d9e5;border-color:#2e3340}
+:root[data-theme='dark'] .table td,
+:root[data-theme='dark'] .feed-item,
+:root[data-theme='dark'] .mini-card,
+:root[data-theme='dark'] .summary,
+:root[data-theme='dark'] .timeline,
+:root[data-theme='dark'] .checklist li,
+:root[data-theme='dark'] .member-option,
+:root[data-theme='dark'] .perm-config-table td,
+:root[data-theme='dark'] .md-document td,
+:root[data-theme='dark'] .tuning-md .md-document td,
+:root[data-theme='dark'] .wb-report-doc td,
+:root[data-theme='dark'] .dh-detail-doc td,
+:root[data-theme='dark'] .file-preview-csv td{border-color:#242834}
+:root[data-theme='dark'] .wb-report-doc tr:nth-child(even) td,
+:root[data-theme='dark'] .file-preview-csv tr:nth-child(even) td{background:#171920}
+:root[data-theme='dark'] .md-document pre,
+:root[data-theme='dark'] .md-document code,
+:root[data-theme='dark'] .tuning-md .md-document pre,
+:root[data-theme='dark'] .tuning-md .md-document code,
+:root[data-theme='dark'] .dh-detail-doc pre,
+:root[data-theme='dark'] .dh-detail-doc code,
+:root[data-theme='dark'] .dh-detail-ref-code{background:#1e212b;border-color:#303545;color:#d8d1ff}
+:root[data-theme='dark'] .md-document blockquote,
+:root[data-theme='dark'] .tuning-md .md-document blockquote,
+:root[data-theme='dark'] .wb-report-doc blockquote,
+:root[data-theme='dark'] .dh-detail-doc blockquote{background:#191c25;border-left-color:#7d6cf0;color:#c2c6d4}
+:root[data-theme='dark'] .tuning-md .md-document .md-table{background:#131419;border-color:#2a2e39}
+:root[data-theme='dark'] .md-workspace-file-link{color:#b6a9ff}
+:root[data-theme='dark'] .md-workspace-file-link:hover{color:#d7d0ff;background:rgba(139,124,246,.18)}
+
+/* Dark badges, status pills & compute card pills */
+:root[data-theme='dark'] .badge,
+:root[data-theme='dark'] .chip,
+:root[data-theme='dark'] .tuning-pill,
+:root[data-theme='dark'] .dh-chip,
+:root[data-theme='dark'] .feed-kind{background:#21242e;border-color:#323747;color:#cdd0dc}
+:root[data-theme='dark'] .feed-kind.pull,
+:root[data-theme='dark'] .b-in_progress,:root[data-theme='dark'] .b-working,:root[data-theme='dark'] .b-handoff,:root[data-theme='dark'] .b-review,:root[data-theme='dark'] .b-in_review{background:rgba(57,135,229,.18);border-color:rgba(57,135,229,.35);color:#7cc0ff}
+:root[data-theme='dark'] .b-active,:root[data-theme='dark'] .b-done,:root[data-theme='dark'] .b-accepted,:root[data-theme='dark'] .b-published,:root[data-theme='dark'] .b-indexed,:root[data-theme='dark'] .b-available,:root[data-theme='dark'] .b-sent{background:rgba(43,182,115,.16);border-color:rgba(43,182,115,.34);color:#65e0a3}
+:root[data-theme='dark'] .b-blocked,:root[data-theme='dark'] .b-pending,:root[data-theme='dark'] .b-paused,:root[data-theme='dark'] .b-retry,:root[data-theme='dark'] .b-waiting_resource,:root[data-theme='dark'] .b-waiting_input,:root[data-theme='dark'] .b-waiting_external{background:rgba(240,162,11,.16);border-color:rgba(240,162,11,.35);color:#f7c966}
+:root[data-theme='dark'] .b-failed,:root[data-theme='dark'] .b-rejected,:root[data-theme='dark'] .b-revoked,:root[data-theme='dark'] .b-withdrawn,:root[data-theme='dark'] .b-quarantined,:root[data-theme='dark'] .b-unavailable{background:rgba(229,72,77,.18);border-color:rgba(229,72,77,.38);color:#ff8f94}
+:root[data-theme='dark'] .tuning-pill.formal,
+:root[data-theme='dark'] .dh-chip.is-latest,
+:root[data-theme='dark'] .agent-pill-standalone{background:rgba(139,124,246,.2);border-color:rgba(139,124,246,.42);color:#d0c6ff}
+:root[data-theme='dark'] .tuning-pill.overlay,
+:root[data-theme='dark'] .tuning-pill.fast,
+:root[data-theme='dark'] .agent-pill-direct{background:rgba(43,182,115,.18);border-color:rgba(43,182,115,.36);color:#6be3a8}
+:root[data-theme='dark'] .tuning-pill.warn,
+:root[data-theme='dark'] .dh-chip.is-inherited{background:rgba(240,162,11,.16);border-color:rgba(240,162,11,.42);color:#f5c767}
+:root[data-theme='dark'] .dh-inherited-notice,
+:root[data-theme='dark'] .wb-report-delta-strip{background:#241e12;border-color:#5a4620;color:#f3cb78}
+:root[data-theme='dark'] .wb-report-delta-item{background:#181611;border-color:#44371b}
+:root[data-theme='dark'] .error{background:#2d161b;border-color:#5d2834;color:#ff9ba4}
+:root[data-theme='dark'] .notice-ok,
+:root[data-theme='dark'] .auto-publish.on{background:#132920;border-color:#265b44;color:#73e2ab}
+:root[data-theme='dark'] .empty-icon,
+:root[data-theme='dark'] .project-icon{background:rgba(139,124,246,.18);color:#b9adff}
+:root[data-theme='dark'] .dag-node-objective.is-clickable:hover{background:#1b1d28;border-color:#7d6cf0}
+/* Dark NPU compute card pills (Overview & Resources) */
+:root[data-theme='dark'] .card-pill{background:#1d2029;border-color:#2f3442;color:#cdd0dc}
+:root[data-theme='dark'] .card-pill.idle{background:rgba(43,182,115,.14);border-color:rgba(43,182,115,.32);color:#65e0a3}
+:root[data-theme='dark'] .card-pill.allocated{background:rgba(240,162,11,.14);border-color:rgba(240,162,11,.34);color:#f5c767}
+:root[data-theme='dark'] .card-pill.computing{background:rgba(57,135,229,.17);border-color:rgba(57,135,229,.36);color:#7cc0ff}
+:root[data-theme='dark'] .card-pill.computing .dot{box-shadow:0 0 0 3px rgba(57,135,229,.25)}
+:root[data-theme='dark'] .card-pill.unhealthy{background:rgba(229,72,77,.18);border-color:rgba(229,72,77,.38);color:#ff8f94}
+:root[data-theme='dark'] .card-pill.unknown{background:#21242e;border-color:#333847;color:#9ea3b4}
+/* Dark Tuning Workbench KPI ribbon, DAG flow nodes, pool tabs & pills */
+:root[data-theme='dark'] .wb-kpi-ribbon{background:#161820;border-color:#282c38;color:#dfe1ec}
+:root[data-theme='dark'] .wb-kpi-ribbon strong,
+:root[data-theme='dark'] .wb-kpi-ribbon b{color:#f3f4fa}
+:root[data-theme='dark'] .dag-node,
+:root[data-theme='dark'] .dag-node-card{background:#171922;border-color:#2d3242;color:#ececf1}
+:root[data-theme='dark'] .dag-node:hover,
+:root[data-theme='dark'] .dag-node-card:hover{border-color:#7d6cf0;box-shadow:0 4px 16px rgba(0,0,0,.45)}
+:root[data-theme='dark'] .dag-node.active-selected,
+:root[data-theme='dark'] .dag-node-card.active-selected{background:linear-gradient(180deg,#211d36 0%,#171922 100%);border-color:#8b7cf6}
+:root[data-theme='dark'] .dag-node.status-running,
+:root[data-theme='dark'] .dag-node-card.status-running{background:linear-gradient(180deg,#14251e 0%,#161a20 100%);border-color:#2f7d58}
+:root[data-theme='dark'] .dag-node-card.status-idle{background:#161924;border-color:#343c54}
+:root[data-theme='dark'] .dag-node.status-completed,
+:root[data-theme='dark'] .dag-node.status-signed,
+:root[data-theme='dark'] .dag-node-card.status-completed,
+:root[data-theme='dark'] .dag-node-card.status-signed{background:#14211b;border-color:#2c664a}
+:root[data-theme='dark'] .dag-node.status-paused,
+:root[data-theme='dark'] .dag-node.status-paused_guardrail,
+:root[data-theme='dark'] .dag-node.status-waiting_answer,
+:root[data-theme='dark'] .dag-node-card.status-paused,
+:root[data-theme='dark'] .dag-node-card.status-paused_guardrail,
+:root[data-theme='dark'] .dag-node-card.status-waiting_answer{background:#231e14;border-color:#695023}
+:root[data-theme='dark'] .dag-node.status-quarantined,
+:root[data-theme='dark'] .dag-node-card.status-quarantined{background:#27161b;border-color:#7a3140}
+:root[data-theme='dark'] .dag-node.status-queued,
+:root[data-theme='dark'] .dag-node.status-cancelled,
+:root[data-theme='dark'] .dag-node-card.status-queued,
+:root[data-theme='dark'] .dag-node-card.status-cancelled{background:#171920;border-color:#2a2e3a}
+:root[data-theme='dark'] .dag-node-title{color:#f0f1f8}
+:root[data-theme='dark'] .dag-node-sub{color:#aeb3c4}
+:root[data-theme='dark'] .dag-col-label{color:#a89ee0}
+:root[data-theme='dark'] .dag-pool-compact-summary{border-top-color:#2b3040}
+:root[data-theme='dark'] .dag-pool-compact-hint{color:#9ca1b5}
+:root[data-theme='dark'] .pool-tabs{background:#1b1e27;border:1px solid #292e3b}
+:root[data-theme='dark'] .pool-tabs button{color:#a4a9ba}
+:root[data-theme='dark'] .pool-tabs button:hover{color:#e6e8f2}
+:root[data-theme='dark'] .pool-tabs button.active{background:#2a2f3d;color:#f3f4fa;box-shadow:0 1px 3px rgba(0,0,0,.35)}
+:root[data-theme='dark'] .wb-expand-pane-btn{background:#1c1f29;border-color:#32384a;color:#c9ccef}
+:root[data-theme='dark'] .wb-expand-pane-btn:hover{background:#262b3a;border-color:#7d6cf0;color:#fff}
+:root[data-theme='dark'] .tuning-pill.fast{background:rgba(57,135,229,.18);border-color:rgba(57,135,229,.38);color:#7cc0ff}
+:root[data-theme='dark'] .tuning-pill.danger{background:rgba(229,72,77,.18);border-color:rgba(229,72,77,.4);color:#ff8f94}
+:root[data-theme='dark'] .tuning-pill.harness-dsh{background:rgba(57,135,229,.18);border-color:rgba(57,135,229,.38);color:#7cc0ff}
+:root[data-theme='dark'] .tuning-pill.harness-codex{background:rgba(139,124,246,.2);border-color:rgba(139,124,246,.42);color:#cfc5ff}
+:root[data-theme='dark'] .tuning-pill.harness-agy{background:rgba(26,184,158,.18);border-color:rgba(26,184,158,.38);color:#6be6d0}
+:root[data-theme='dark'] .tuning-pill.ext{background:rgba(240,146,56,.18);border-color:rgba(240,146,56,.38);color:#ffbe78}
+:root[data-theme='dark'] .theme-option-pill{border-color:#2f3442;color:#ececf1}
+:root[data-theme='dark'] .theme-option-pill:hover{background:#1f222c;border-color:#454b5e}
+:root[data-theme='dark'] .theme-option-pill.is-active{background:#252834;border-color:#ececf1;color:#fff;box-shadow:inset 0 0 0 .5px #ececf1}
+:root[data-theme='dark'] .theme-swatch.is-system{border-color:rgba(255,255,255,.45)}
+
+/* ============================================================================
+ * 1.3.160 Dark Mode Exhaustive Contrast & Surface Audit Coverage
+ * Ensures every small note, hint, banner, chip, sub-card, modal, DockerHub tag,
+ * SkillLogicGraph, Closeout, and Decision Timeline has AA+ legibility in dark.
+ * ============================================================================ */
+
+/* High-contrast small notes, hints, subtitles & metadata */
+:root[data-theme='dark'] small,
+:root[data-theme='dark'] .muted,
+:root[data-theme='dark'] .sub,
+:root[data-theme='dark'] .reading-description,
+:root[data-theme='dark'] .overview-note,
+:root[data-theme='dark'] .feed-repo,
+:root[data-theme='dark'] .feed-comment time,
+:root[data-theme='dark'] .mini-time,
+:root[data-theme='dark'] .decision-time,
+:root[data-theme='dark'] .runtime-kv dt,
+:root[data-theme='dark'] .slg-node-top,
+:root[data-theme='dark'] .slg-foot-hint,
+:root[data-theme='dark'] .slg-key,
+:root[data-theme='dark'] .slg-node.st-skipped .slg-node-st,
+:root[data-theme='dark'] .handoff-outcome small,
+:root[data-theme='dark'] .reply-history-item header,
+:root[data-theme='dark'] .closeout-kv-label,
+:root[data-theme='dark'] .dh-image-meta,
+:root[data-theme='dark'] .dh-env-k,
+:root[data-theme='dark'] .dh-desc-clamp.is-empty,
+:root[data-theme='dark'] .dh-label-presets-k,
+:root[data-theme='dark'] .dh-detail-meta-k,
+:root[data-theme='dark'] .dh-detail-meta-facts,
+:root[data-theme='dark'] .dh-detail-toc-close,
+:root[data-theme='dark'] .dh-meta-time,
+:root[data-theme='dark'] .dh-inherit-pop-close,
+:root[data-theme='dark'] .dh-inherit-pop-desc,
+:root[data-theme='dark'] .dh-footer-stat,
+:root[data-theme='dark'] .dh-other-link,
+:root[data-theme='dark'] .goal-att-hint,
+:root[data-theme='dark'] .goal-att-chip-size,
+:root[data-theme='dark'] .goal-att-chip-rm,
+:root[data-theme='dark'] .sidechat-att-remove,
+:root[data-theme='dark'] .perm-lock-tag{color:#a8aec2}
+
+/* Secondary readable prose / rationale / descriptions */
+:root[data-theme='dark'] .wf-status-banner-body,
+:root[data-theme='dark'] .wf-kpi-strip,
+:root[data-theme='dark'] .wf-mini-chip,
+:root[data-theme='dark'] .skill-step-ev,
+:root[data-theme='dark'] .decision-rationale,
+:root[data-theme='dark'] .op-attr-label,
+:root[data-theme='dark'] .op-attr-pill,
+:root[data-theme='dark'] .handoff-checklist,
+:root[data-theme='dark'] .slg-skill-tab,
+:root[data-theme='dark'] .slg-counts,
+:root[data-theme='dark'] .slg-next,
+:root[data-theme='dark'] .slg-detour,
+:root[data-theme='dark'] .pool-row-label,
+:root[data-theme='dark'] .wb-overview-ms-txt,
+:root[data-theme='dark'] .wb-qa-role-tag,
+:root[data-theme='dark'] .wb-overview-report-text,
+:root[data-theme='dark'] .dh-tips-bar,
+:root[data-theme='dark'] .dh-tips-body,
+:root[data-theme='dark'] .dh-tag-name,
+:root[data-theme='dark'] .dh-tag-name.is-history,
+:root[data-theme='dark'] .dh-label-sync-check,
+:root[data-theme='dark'] .dh-other-toggle-row,
+:root[data-theme='dark'] .dh-detail-toc-item.is-depth-2,
+:root[data-theme='dark'] .dh-detail-toc-item.is-depth-3,
+:root[data-theme='dark'] .dh-inherit-pop-sub,
+:root[data-theme='dark'] .goal-att-readonly-label,
+:root[data-theme='dark'] .log-view-tabs>a,
+:root[data-theme='dark'] .mesh-intro p{color:#c9cedd}
+
+/* Primary titles, values & emphasis inside sub-components */
+:root[data-theme='dark'] .tuning-kpi strong,
+:root[data-theme='dark'] .tuning-feed-item strong,
+:root[data-theme='dark'] .tuning-form-section-title,
+:root[data-theme='dark'] .wf-list-title-line h3 a,
+:root[data-theme='dark'] .wf-kpi-strip b,
+:root[data-theme='dark'] .wb-kpi-items span b,
+:root[data-theme='dark'] .skill-step-title,
+:root[data-theme='dark'] .skill-flow-head strong,
+:root[data-theme='dark'] .runtime-kv dd,
+:root[data-theme='dark'] .decision-head strong,
+:root[data-theme='dark'] .slg-node-title,
+:root[data-theme='dark'] .slg-counts b,
+:root[data-theme='dark'] .pool-alloc-chip,
+:root[data-theme='dark'] .pool-node-pill,
+:root[data-theme='dark'] .handoff-outcome,
+:root[data-theme='dark'] .backup-chip,
+:root[data-theme='dark'] .wb-overview-scope,
+:root[data-theme='dark'] .closeout-step-title,
+:root[data-theme='dark'] .closeout-kv-val,
+:root[data-theme='dark'] .dh-repo-name,
+:root[data-theme='dark'] .dh-cat-select,
+:root[data-theme='dark'] .dh-label-cat-select,
+:root[data-theme='dark'] .dh-spec-textarea,
+:root[data-theme='dark'] .dh-detail-toc-item.is-section,
+:root[data-theme='dark'] .dh-inherit-pop-row strong,
+:root[data-theme='dark'] .dh-desc-expanded-head,
+:root[data-theme='dark'] .agent-managed-url-meta code,
+:root[data-theme='dark'] .login-identity,
+:root[data-theme='dark'] .login-fields h2,
+:root[data-theme='dark'] .mesh-node span{color:#ececf5}
+
+/* Accent / interactive links & summaries */
+:root[data-theme='dark'] .skill-step-skill,
+:root[data-theme='dark'] .skill-chip-btn,
+:root[data-theme='dark'] .cand-star,
+:root[data-theme='dark'] .wb-metric-value:hover,
+:root[data-theme='dark'] .wb-metric-value:focus-visible,
+:root[data-theme='dark'] .summary-history summary,
+:root[data-theme='dark'] .slg-unmapped summary,
+:root[data-theme='dark'] .op-evidence-list summary,
+:root[data-theme='dark'] .closeout-manual-fallback>summary,
+:root[data-theme='dark'] .dh-filter-reset-btn,
+:root[data-theme='dark'] .dh-expand-link,
+:root[data-theme='dark'] .dh-expand-link:hover,
+:root[data-theme='dark'] .dh-other-link:hover,
+:root[data-theme='dark'] .dh-desc-clickable:hover,
+:root[data-theme='dark'] .dh-detail-toc-count,
+:root[data-theme='dark'] .dh-inherit-pop-toggle,
+:root[data-theme='dark'] .dh-inherit-pop-sub b,
+:root[data-theme='dark'] .goal-att-status.is-busy,
+:root[data-theme='dark'] .goal-att-chip-dl,
+:root[data-theme='dark'] .goal-att-chip-dl:hover,
+:root[data-theme='dark'] .sidechat-typing,
+:root[data-theme='dark'] .sidechat-msg-att-pill,
+:root[data-theme='dark'] .dh-label-edit-banner{color:#beb3ff}
+
+/* Semantic tones (success / warn / danger / info) */
+:root[data-theme='dark'] .agent-state.ready,
+:root[data-theme='dark'] .tuning-kpi .delta,
+:root[data-theme='dark'] .kpi-gap.pass,
+:root[data-theme='dark'] .kpi-ok-txt,
+:root[data-theme='dark'] .op-attr-pill.st-done,
+:root[data-theme='dark'] .slg-node.st-done .slg-node-st,
+:root[data-theme='dark'] .wb-metric-value small,
+:root[data-theme='dark'] .event-detail-line.tone-overlay,
+:root[data-theme='dark'] .dh-copy-banner,
+:root[data-theme='dark'] .dh-label-feedback,
+:root[data-theme='dark'] .dh-copy-template-btn.is-copied,
+:root[data-theme='dark'] .dh-detail-copy-md-btn.is-copied,
+:root[data-theme='dark'] .goal-att-chip-tag.ok,
+:root[data-theme='dark'] .sidechat-copy-btn.is-copied{color:#6ee7a8}
+
+:root[data-theme='dark'] .agent-state.waiting,
+:root[data-theme='dark'] .die-cell.stopping,
+:root[data-theme='dark'] .pending-actions-title,
+:root[data-theme='dark'] .op-attr-pill.st-waiting,
+:root[data-theme='dark'] .slg-node.st-waiting .slg-node-st,
+:root[data-theme='dark'] .slg-return,
+:root[data-theme='dark'] .pool-alloc-chip.st-stopping,
+:root[data-theme='dark'] .wb-metric-conflict,
+:root[data-theme='dark'] .wf-status-banner.tone-warn .wf-status-banner-head strong,
+:root[data-theme='dark'] .wb-overview-blocker-note,
+:root[data-theme='dark'] .subtask-open-wait-alert,
+:root[data-theme='dark'] .event-detail-line.tone-warn,
+:root[data-theme='dark'] .dh-copy-banner.is-warn,
+:root[data-theme='dark'] .wb-report-delta-head{color:#f8cb6e}
+
+:root[data-theme='dark'] .agent-state.failed,
+:root[data-theme='dark'] .field-error,
+:root[data-theme='dark'] .die-cell.quarantined,
+:root[data-theme='dark'] .button.danger-ghost,
+:root[data-theme='dark'] .button.danger-ghost:hover:not(:disabled),
+:root[data-theme='dark'] .button.subtle-danger:hover:not(:disabled),
+:root[data-theme='dark'] .kpi-gap.miss,
+:root[data-theme='dark'] .kpi-miss-txt,
+:root[data-theme='dark'] .slg-node.st-blocked .slg-node-st,
+:root[data-theme='dark'] .pool-alloc-chip.st-quarantined,
+:root[data-theme='dark'] .wf-status-banner.tone-danger .wf-status-banner-head strong,
+:root[data-theme='dark'] .event-detail-line.tone-danger,
+:root[data-theme='dark'] .goal-att-error,
+:root[data-theme='dark'] .goal-att-chip-rm:hover,
+:root[data-theme='dark'] .sidechat-att-remove:hover{color:#ff8f99}
+
+:root[data-theme='dark'] .button.subtle-danger{color:#a8aec2}
+:root[data-theme='dark'] .op-attr-pill.st-running,
+:root[data-theme='dark'] .slg-node.st-active .slg-node-st,
+:root[data-theme='dark'] .goal-att-chip-tag.staged{color:#c4b8ff}
+
+/* Dark banners & alert cards */
+:root[data-theme='dark'] .wf-status-banner{background:#1b1d26;border-color:#2f3444}
+:root[data-theme='dark'] .wf-status-banner.tone-warn,
+:root[data-theme='dark'] .pending-actions-bar,
+:root[data-theme='dark'] .wb-overview-blocker-note,
+:root[data-theme='dark'] .subtask-open-wait-alert,
+:root[data-theme='dark'] .dh-copy-banner.is-warn,
+:root[data-theme='dark'] .closeout-step-card.is-warn,
+:root[data-theme='dark'] .backup-chip.st-warn{background:#241e13;border-color:#634b20}
+:root[data-theme='dark'] .wf-status-banner.tone-danger,
+:root[data-theme='dark'] .closeout-step-card.is-danger,
+:root[data-theme='dark'] .backup-chip.st-danger,
+:root[data-theme='dark'] .slg-node.st-blocked,
+:root[data-theme='dark'] .skill-step-node.step-blocked,
+:root[data-theme='dark'] .die-cell.quarantined,
+:root[data-theme='dark'] .pool-alloc-chip.st-quarantined,
+:root[data-theme='dark'] .button.danger-ghost,
+:root[data-theme='dark'] .kpi-gap.miss,
+:root[data-theme='dark'] .goal-att-error{background:#29161b;border-color:#682a37}
+:root[data-theme='dark'] .button.danger-ghost:hover:not(:disabled),
+:root[data-theme='dark'] .button.subtle-danger:hover:not(:disabled){background:#361b22;border-color:#8a3849}
+:root[data-theme='dark'] .closeout-step-card.is-done,
+:root[data-theme='dark'] .backup-chip.st-overlay,
+:root[data-theme='dark'] .dh-copy-banner,
+:root[data-theme='dark'] .dh-label-feedback,
+:root[data-theme='dark'] .kpi-gap.pass,
+:root[data-theme='dark'] .op-attr-pill.st-done,
+:root[data-theme='dark'] .sidechat-copy-btn.is-copied,
+:root[data-theme='dark'] .dh-copy-template-btn.is-copied,
+:root[data-theme='dark'] .dh-detail-copy-md-btn.is-copied{background:#13271e;border-color:#265b44}
+
+/* Dark sub-cards, containers, tree/source/reading workspaces, login, closeout, SLG & pool rows */
+:root[data-theme='dark'] .agent-managed-url-box,
+:root[data-theme='dark'] .guide-chapter pre,
+:root[data-theme='dark'] .repository-tree,
+:root[data-theme='dark'] .repository-source,
+:root[data-theme='dark'] .reader-directory,
+:root[data-theme='dark'] .knowledge-summary-card,
+:root[data-theme='dark'] .jump-grid,
+:root[data-theme='dark'] .tuning-kpi,
+:root[data-theme='dark'] .die-server-box,
+:root[data-theme='dark'] .tuning-feed-item,
+:root[data-theme='dark'] .wf-kpi-strip span,
+:root[data-theme='dark'] .wf-mini-chip,
+:root[data-theme='dark'] .runtime-ctx-card,
+:root[data-theme='dark'] .decision-row,
+:root[data-theme='dark'] .op-attr-chain,
+:root[data-theme='dark'] .pool-summary-row,
+:root[data-theme='dark'] .pool-node-pill,
+:root[data-theme='dark'] .dag-shard-child,
+:root[data-theme='dark'] .wb-overview-branch-card.is-master,
+:root[data-theme='dark'] .wb-overview-branch-card.is-shard-child,
+:root[data-theme='dark'] .wb-overview-report-text,
+:root[data-theme='dark'] .wb-overview-qa-digest,
+:root[data-theme='dark'] .reply-history-item,
+:root[data-theme='dark'] .closeout-step-card,
+:root[data-theme='dark'] .closeout-manual-fallback,
+:root[data-theme='dark'] .dh-tips-bar,
+:root[data-theme='dark'] .dh-desc-expanded,
+:root[data-theme='dark'] .slg-node.st-skipped{background:#181b23;border-color:#2a2f3d}
+
+:root[data-theme='dark'] .login-content,
+:root[data-theme='dark'] .login-form,
+:root[data-theme='dark'] .mesh-board,
+:root[data-theme='dark'] .mesh-node,
+:root[data-theme='dark'] .die-cell,
+:root[data-theme='dark'] .skill-step-node,
+:root[data-theme='dark'] .skill-step-inspector,
+:root[data-theme='dark'] .skill-chip-btn,
+:root[data-theme='dark'] .cand-pool-item,
+:root[data-theme='dark'] .op-attr-pill,
+:root[data-theme='dark'] .slg-skill-tab,
+:root[data-theme='dark'] .slg-canvas-scroll,
+:root[data-theme='dark'] .pool-summary-row.standby,
+:root[data-theme='dark'] .slg-unmapped>div,
+:root[data-theme='dark'] .op-evidence-list>div,
+:root[data-theme='dark'] .backup-chip,
+:root[data-theme='dark'] .closeout-kv-item,
+:root[data-theme='dark'] .closeout-oversight-row,
+:root[data-theme='dark'] .dh-toolbar{background:#14161d;border-color:#2a2e3b}
+
+:root[data-theme='dark'] .wf-mini-chip:hover,
+:root[data-theme='dark'] .wb-kpi-btn:hover,
+:root[data-theme='dark'] .slg-skill-tab:hover,
+:root[data-theme='dark'] .cand-pool-item.checked,
+:root[data-theme='dark'] .dh-image-table tr.dh-latest-row:hover td,
+:root[data-theme='dark'] .dh-image-table tr.dh-history-row:hover td{background:#1f2330}
+:root[data-theme='dark'] .dh-image-table tr.dh-history-row td{background:#161822}
+:root[data-theme='dark'] .table th.col-hl,
+:root[data-theme='dark'] .table td.col-hl{background:rgba(139,124,246,.12)}
+:root[data-theme='dark'] .skill-step-skill,
+:root[data-theme='dark'] .op-attr-pill.st-running,
+:root[data-theme='dark'] .pool-alloc-chip,
+:root[data-theme='dark'] .pool-node-pill.cand,
+:root[data-theme='dark'] .cand-star,
+:root[data-theme='dark'] .handoff-outcome,
+:root[data-theme='dark'] .wb-overview-scope,
+:root[data-theme='dark'] .dh-desc-expanded-head,
+:root[data-theme='dark'] .dh-label-edit-banner,
+:root[data-theme='dark'] .sidechat-typing,
+:root[data-theme='dark'] .sidechat-msg-att-pill,
+:root[data-theme='dark'] .goal-att-chip-tag.staged{background:rgba(139,124,246,.16);border-color:rgba(139,124,246,.35)}
+:root[data-theme='dark'] .skill-step-node.step-waiting,
+:root[data-theme='dark'] .die-cell.stopping,
+:root[data-theme='dark'] .op-attr-pill.st-waiting,
+:root[data-theme='dark'] .pool-alloc-chip.st-stopping,
+:root[data-theme='dark'] .slg-return{background:#261f12;border-color:#614a1e}
+:root[data-theme='dark'] .skill-step-node.step-pending{background:#171922;border-color:#2a2e3b}
+
+/* Dark inline Harness selector on DAG cards */
+:root[data-theme='dark'] .dag-harness-select,
+:root[data-theme='dark'] .dag-harness-static{background:#1c1f29;border-color:#343a4c;color:#dcd7ff}
+:root[data-theme='dark'] .dag-harness-select.h-dsh,
+:root[data-theme='dark'] .dag-harness-static.h-dsh{background:rgba(57,135,229,.18);border-color:rgba(57,135,229,.42);color:#8ac8ff}
+:root[data-theme='dark'] .dag-harness-select.h-codex,
+:root[data-theme='dark'] .dag-harness-static.h-codex{background:rgba(139,124,246,.2);border-color:rgba(139,124,246,.45);color:#d3c9ff}
+:root[data-theme='dark'] .dag-harness-select.h-agy,
+:root[data-theme='dark'] .dag-harness-static.h-agy{background:rgba(26,184,158,.18);border-color:rgba(26,184,158,.42);color:#73ead5}
+
+/* Dark DockerHub chips & colorful tags */
+:root[data-theme='dark'] .dh-chip.is-neutral,
+:root[data-theme='dark'] .dh-chip.is-muted{background:#21242e;border-color:#333848;color:#c3c8d8}
+:root[data-theme='dark'] .dh-chip.is-accent,
+:root[data-theme='dark'] .dh-color-tag.is-purple{background:rgba(139,124,246,.2);border-color:rgba(139,124,246,.42);color:#d2c8ff}
+:root[data-theme='dark'] .dh-chip.is-info,
+:root[data-theme='dark'] .dh-color-tag.is-blue{background:rgba(57,135,229,.2);border-color:rgba(57,135,229,.42);color:#85c6ff}
+:root[data-theme='dark'] .dh-chip.is-ok,
+:root[data-theme='dark'] .dh-color-tag.is-emerald{background:rgba(43,182,115,.18);border-color:rgba(43,182,115,.4);color:#6de5a8}
+:root[data-theme='dark'] .dh-chip.is-warn,
+:root[data-theme='dark'] .dh-color-tag.is-amber{background:rgba(240,162,11,.18);border-color:rgba(240,162,11,.42);color:#f7cb70}
+:root[data-theme='dark'] .dh-chip.is-topo,
+:root[data-theme='dark'] .dh-color-tag.is-cyan{background:rgba(26,184,198,.18);border-color:rgba(26,184,198,.42);color:#74e4f0}
+:root[data-theme='dark'] .dh-color-tag.is-rose{background:rgba(235,77,118,.2);border-color:rgba(235,77,118,.42);color:#ff99b4}
+:root[data-theme='dark'] .dh-color-tag.is-indigo{background:rgba(105,118,240,.2);border-color:rgba(105,118,240,.42);color:#b8c0ff}
+:root[data-theme='dark'] .dh-color-tag.is-slate{background:#232733;border-color:#383e50;color:#cbd1e0}
+:root[data-theme='dark'] .dh-tree-glyph{color:#8f85bd}
+
+/* Dark overrides for reconcile-box & inline-styled collab/audit drawers */
+:root[data-theme='dark'] .reconcile-box{background:#181b24!important;border-color:#30374a!important;color:#dfe2ee!important}
+:root[data-theme='dark'] .reconcile-box strong{color:#ececf8!important}
+:root[data-theme='dark'] .skill-step-inspector div{color:#cfd3e2}
+:root[data-theme='dark'] .skill-step-inspector b{color:#ececf8}
+:root[data-theme='dark'] .dh-meta-author{color:#dce0ee!important}
+:root[data-theme='dark'] .dh-other-modal{background:#131419;border-color:#2a2e3b}
+:root[data-theme='dark'] .reply-history-box summary{color:#c4b8ff}
+:root[data-theme='dark'] .tuning-md .md-document,
+:root[data-theme='paper'] .tuning-md .md-document{background:transparent;border:0}
+:root[data-theme='dark'] ::placeholder{color:#7c8296;opacity:1}
+

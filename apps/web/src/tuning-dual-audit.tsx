@@ -7,6 +7,13 @@ import {
   formatEffortLabel,
   type ModelsByHarness,
 } from './tuning-subtask';
+import {
+  GoalAttachmentsBar,
+  GoalAttachmentsReadonlyList,
+  normalizeGoalAttachments,
+  toGoalAttachmentPayload,
+  type GoalAttachmentItem,
+} from './tuning-attachments';
 
 export const DEFAULT_DUAL_AUDIT_PROMPT = [
   '请作为严格、独立的对抗审计与验收专家，核查开发方送审的阶段交付：',
@@ -269,6 +276,8 @@ export function DualAuditWorkbench({
   const isPeerMode = String(loop.mode || '') === 'peer_goal_steer';
   const [goalEditOpen, setGoalEditOpen] = useState(false);
   const [goalDraft, setGoalDraft] = useState<string>(String(obj.goal_prompt || ''));
+  const [dualAttsDraft, setDualAttsDraft] = useState<GoalAttachmentItem[]>(() => normalizeGoalAttachments(obj.goal_attachments));
+  const [dualAttUploading, setDualAttUploading] = useState(false);
   const [devGoalModeDraft, setDevGoalModeDraft] = useState<boolean>(loop.dev_goal_mode !== false);
   const [maxRoundsDraft, setMaxRoundsDraft] = useState<number>(Number(loop.max_rounds || 5));
   const [auditPromptDraft, setAuditPromptDraft] = useState<string>(String(loop.audit_prompt || DEFAULT_DUAL_AUDIT_PROMPT));
@@ -481,6 +490,7 @@ export function DualAuditWorkbench({
                 data-testid="dual-btn-edit-goal"
                 onClick={() => {
                   setGoalDraft(String(obj.goal_prompt || ''));
+                  setDualAttsDraft(normalizeGoalAttachments(obj.goal_attachments));
                   setGoalEditOpen(v => !v);
                 }}
               >
@@ -490,32 +500,46 @@ export function DualAuditWorkbench({
           </div>
           {goalEditOpen ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 6 }} data-testid="dual-goal-editor">
-              <textarea
-                rows={4}
-                value={goalDraft}
-                onChange={e => setGoalDraft(e.target.value)}
-                placeholder="修改开发方任务目标，保存后将实时同步至目标模式并插话通知开发方…"
-                data-testid="dual-goal-textarea"
-              />
+              <div className="goal-prompt-composer">
+                <textarea
+                  rows={4}
+                  value={goalDraft}
+                  onChange={e => setGoalDraft(e.target.value)}
+                  placeholder="修改开发方任务目标，保存后将实时同步至目标模式并插话通知开发方…"
+                  data-testid="dual-goal-textarea"
+                />
+                <GoalAttachmentsBar
+                  items={dualAttsDraft}
+                  onChange={setDualAttsDraft}
+                  disabled={busy}
+                  onUploadingChange={setDualAttUploading}
+                  testIdPrefix="dual-goal-att"
+                  compactHint="可补充或调整交接附件，保存后同步给开发方"
+                />
+              </div>
               <div className="row-actions">
                 <button
                   type="button"
                   className="button primary"
-                  disabled={busy || goalDraft.trim().length < 4}
+                  disabled={busy || dualAttUploading || goalDraft.trim().length < 4}
                   data-testid="dual-goal-save"
                   onClick={() => void onRunControl({
                     action: 'dual_control',
                     sub_action: 'update_goal',
                     goal_prompt: goalDraft.trim(),
+                    goal_attachments: toGoalAttachmentPayload(dualAttsDraft),
                   }, '已更新开发目标并实时同步至目标模式').then(() => setGoalEditOpen(false))}
                 >
-                  💾 保存并实时同步给开发方
+                  {dualAttUploading ? '附件上传中…' : '💾 保存并实时同步给开发方'}
                 </button>
                 <button type="button" className="button" onClick={() => setGoalEditOpen(false)}>取消</button>
               </div>
             </div>
           ) : (
-            <div style={{ fontSize: '.84rem', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{String(obj.goal_prompt)}</div>
+            <>
+              <div style={{ fontSize: '.84rem', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{String(obj.goal_prompt)}</div>
+              <GoalAttachmentsReadonlyList raw={obj.goal_attachments} testId="dual-goal-att-readonly" />
+            </>
           )}
         </div>
       )}

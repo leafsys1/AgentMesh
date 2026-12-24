@@ -524,14 +524,16 @@ export async function resolveAuthorizedCodexWebTarget(grantRow) {
   });
 }
 
-export async function openCodexWebSession(target) {
-  const origin = target.originHeader || new URL(target.apiBaseUrl).origin;
-  const baseHeaders = {
-    host: target.hostHeader,
-    origin,
-    ...(target.forwardedProto ? { 'x-forwarded-proto': target.forwardedProto } : {}),
-    'x-codex-console': '1',
-  };
+const cwSessionCookieCache = new Map();
+const CW_SESSION_CACHE_TTL_MS = 4 * 60 * 1000;
+
+function cwSessionCacheKey(target) {
+  const secret = String(target.accessKey || target.managedPassword || '');
+  const secretHash = secret ? crypto.createHash('sha256').update(secret).digest('hex').slice(0, 16) : 'none';
+  return `${target.apiBaseUrl}|${target.hostHeader || ''}|${secretHash}`;
+}
+
+async function authenticateCodexWebFresh(target, baseHeaders) {
   if (target.accessKey) {
     const login = await httpJsonRequest(`${target.apiBaseUrl}/api/auth/key`, {
       method: 'POST',
@@ -566,24 +568,8 @@ export async function openCodexWebSession(target) {
         authenticated: true,
         authMode: target.managedPassword ? 'managed_key_admin' : 'access_key',
         cookie,
-        req: (p, opts = {}) =>
-          httpJsonRequest(`${effBase}${p}`, {
-            ...opts,
-            headers: {
-              ...effHeaders,
-              ...(cookie ? { cookie } : {}),
-              ...(opts.headers || {}),
-            },
-          }),
-        rawReq: (p, opts = {}) =>
-          httpRawRequest(`${effBase}${p}`, {
-            ...opts,
-            headers: {
-              ...effHeaders,
-              ...(cookie ? { cookie } : {}),
-              ...(opts.headers || {}),
-            },
-          }),
+        effBase,
+        effHeaders,
       };
     }
   }
@@ -599,26 +585,77 @@ export async function openCodexWebSession(target) {
         authenticated: true,
         authMode: 'managed_sso',
         cookie,
-        req: (p, opts = {}) =>
-          httpJsonRequest(`${target.apiBaseUrl}${p}`, {
-            ...opts,
-            headers: {
-              ...baseHeaders,
-              ...(cookie ? { cookie } : {}),
-              ...(opts.headers || {}),
-            },
-          }),
-        rawReq: (p, opts = {}) =>
-          httpRawRequest(`${target.apiBaseUrl}${p}`, {
-            ...opts,
-            headers: {
-              ...baseHeaders,
-              ...(cookie ? { cookie } : {}),
-              ...(opts.headers || {}),
-            },
-          }),
+        effBase: target.apiBaseUrl,
+        effHeaders: baseHeaders,
       };
     }
+  }
+  return null;
+}
+
+export async function openCodexWebSession(target, { bypassCache = false } = {}) {
+  const origin = target.originHeader || new URL(target.apiBaseUrl).origin;
+  const baseHeaders = {
+    host: target.hostHeader,
+    origin,
+    ...(target.forwardedProto ? { 'x-forwarded-proto': target.forwardedProto } : {}),
+    'x-codex-console': '1',
+  };
+  const cacheKey = cwSessionCacheKey(target);
+  const now = Date.now();
+  let auth = null;
+  if (!bypassCache) {
+    const hit = cwSessionCookieCache.get(cacheKey);
+    if (hit && now - hit.cachedAt < CW_SESSION_CACHE_TTL_MS && hit.cookie) {
+      auth = hit;
+    }
+  }
+  if (!auth) {
+    auth = await authenticateCodexWebFresh(target, baseHeaders);
+    if (auth && auth.cookie) {
+      if (cwSessionCookieCache.size > 64) {
+        const oldestKey = cwSessionCookieCache.keys().next().value;
+        if (oldestKey) cwSessionCookieCache.delete(oldestKey);
+      }
+      cwSessionCookieCache.set(cacheKey, { ...auth, cachedAt: Date.now() });
+    }
+  }
+  if (auth) {
+    let curAuth = auth;
+    const execWithRetry = async (fn, p, opts = {}) => {
+      const res = await fn(`${curAuth.effBase}${p}`, {
+        ...opts,
+        headers: {
+          ...curAuth.effHeaders,
+          ...(curAuth.cookie ? { cookie: curAuth.cookie } : {}),
+          ...(opts.headers || {}),
+        },
+      });
+      if ((res.status === 401 || res.status === 403) && curAuth.cookie) {
+        cwSessionCookieCache.delete(cacheKey);
+        const refreshed = await authenticateCodexWebFresh(target, baseHeaders);
+        if (refreshed && refreshed.cookie) {
+          curAuth = { ...refreshed, cachedAt: Date.now() };
+          cwSessionCookieCache.set(cacheKey, curAuth);
+          return fn(`${curAuth.effBase}${p}`, {
+            ...opts,
+            headers: {
+              ...curAuth.effHeaders,
+              cookie: curAuth.cookie,
+              ...(opts.headers || {}),
+            },
+          });
+        }
+      }
+      return res;
+    };
+    return {
+      authenticated: true,
+      authMode: curAuth.authMode,
+      cookie: curAuth.cookie,
+      req: (p, opts = {}) => execWithRetry(httpJsonRequest, p, opts),
+      rawReq: (p, opts = {}) => execWithRetry(httpRawRequest, p, opts),
+    };
   }
   // A14: Platform runner_secret header is ONLY allowed when contacting the internal default managed container!
   const allowRunnerSecret = Boolean(target.isDefaultManaged && target.runnerSecret);

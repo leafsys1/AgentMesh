@@ -13,10 +13,12 @@ import { McpLogsPage } from './mcp-logs';
 import { RepositoriesPage } from './repositories';
 import { TuningDetailPage, TuningListPage } from './tuning';
 import { BrandMark, MeshVisual } from './mesh-visual';
+import { ThemeSwitcher } from './theme';
 import './style.css';
 import './mesh.css';
 import './reading-workspace.css';
 import './tuning.css';
+import './theme.css';
 
 const HelpPage=lazy(()=>import('./help').then(module=>({default:module.HelpPage})));
 
@@ -159,6 +161,7 @@ function Layout({me}:{me:Identity}){
         </nav>
         <div className="top-tools"><Link className="button small" to="/access"><Icon name="access"/> MCP 接入</Link>
           <Link className="button small top-help" to="/help" aria-label="帮助" title="帮助" aria-current={pathname==='/help'?'page':undefined}><Icon name="help"/><span>帮助</span></Link>
+          <ThemeSwitcher/>
           <Link className="button icon-button notification-button" aria-label={count>0?'站内通知，'+count+' 条未读':'站内通知'} to="/notifications"><Icon name="bell"/>{count>0&&<small>{count}</small>}</Link></div>
       </header>
       <main className={reading?'main reading-main':'main'}>{content()}</main>

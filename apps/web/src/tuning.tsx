@@ -9,8 +9,16 @@ import { CloseoutModal } from './tuning-closeout';
 import { BackupDelegateInviteBanner, BackupDelegatePoolSection, OversightPanel, type BackupDelegateDraft } from './tuning-collab';
 import { AgentsCompactSection } from './agents';
 import { CreateCustomTemplateModal, type TaskTemplate } from './tuning-templates';
-import { MarkdownDocument } from './markdown-document';
+import { BranchMarkdownWithFileLinks } from './tuning-file-preview';
+import { WorkflowMemberPermissionsForm } from './tuning-permissions';
 import { DEFAULT_DUAL_AUDIT_PROMPT, DEFAULT_DUAL_FIX_PROMPT, DualAuditWorkbench } from './tuning-dual-audit';
+import {
+  GoalAttachmentsBar,
+  goalAttachmentsSignature,
+  normalizeGoalAttachments,
+  toGoalAttachmentPayload,
+  type GoalAttachmentItem,
+} from './tuning-attachments';
 
 const STAGE_LABELS: Record<string, string> = {
   single_boot_baseline: '阶段 1 · 单次拉起基线',
@@ -164,6 +172,7 @@ function TuningModal({
       className={wide ? 'dialog wide' : 'dialog'}
       aria-label={ariaLabel || title}
       onCancel={e => {
+        if (e.target !== e.currentTarget) return;
         e.preventDefault();
         if (!busy) onClose();
       }}
@@ -706,7 +715,7 @@ function WorkflowLogicGraph({
           {(() => {
             const ctxUsed = Number(b.runtime_context_json?.token_breakdown?.context_used || 0);
             const ctxWin = Number(b.runtime_context_json?.token_breakdown?.context_window || 0);
-            const threshold = Number(wf.cost_guard?.context_rotate_threshold ?? 180000);
+            const threshold = Number(wf.cost_guard?.context_rotate_threshold ?? 450000);
             const rotPending = Boolean(b.runtime_context_json?.pending_context_rotation);
             const rotCnt = Number(b.runtime_context_json?.context_rotations_count || 0);
             const bloated = threshold > 0 && ctxUsed >= threshold;
@@ -716,13 +725,13 @@ function WorkflowLogicGraph({
                   <span
                     className={`tuning-pill mono ${rotPending || bloated ? 'warn' : ''}`}
                     data-testid={`node-ctx-${b.branch_key}`}
-                    title={`当前单会话上下文窗口：${fmtTokens(ctxUsed)}${ctxWin > 0 ? ` / ${fmtTokens(ctxWin)}` : ''}（自动轮换阈值 ${threshold > 0 ? fmtTokens(threshold) : '关闭'}）${rotPending ? '\n已预约下轮自动瘦身切至洁净新会话' : ''}`}
+                    title={`当前单会话上下文窗口：${fmtTokens(ctxUsed)}${ctxWin > 0 ? ` / ${fmtTokens(ctxWin)}` : ''}（自动原地压缩 /compact 阈值 ${threshold > 0 ? fmtTokens(threshold) : '关闭'}）${rotPending ? '\n已预约本轮结束后在原会话原地执行 /compact 压缩' : ''}`}
                   >
-                    {rotPending ? '🧹待轮换 ' : ''}ctx {fmtTokens(ctxUsed)}{ctxWin > 0 ? `/${fmtTokens(ctxWin)}` : ''}
+                    {rotPending ? '🗜️待压缩 ' : ''}ctx {fmtTokens(ctxUsed)}{ctxWin > 0 ? `/${fmtTokens(ctxWin)}` : ''}
                   </span>
                 )}
                 {rotCnt > 0 && (
-                  <span className="tuning-pill overlay" title={`已完成 ${rotCnt} 次洁净新会话瘦身轮换`}>瘦身 ×{rotCnt}</span>
+                  <span className="tuning-pill overlay" title={`已完成 ${rotCnt} 次原会话原生 /compact 压缩（不新增临时会话）`}>压缩 ×{rotCnt}</span>
                 )}
               </>
             );
@@ -839,9 +848,18 @@ function WorkflowLogicGraph({
                 {poolSummary.chipsText && <span className="tuning-pill">{poolSummary.chipsText}</span>}
                 {poolSummary.totalCards > 0 && <span className="tuning-pill mono">{poolSummary.totalCards} 卡</span>}
                 {poolSummary.activeLeased > 0 && <span className="tuning-pill fast">已借用 {poolSummary.activeLeased} 卡</span>}
+                {Array.isArray(obj.goal_attachments) && obj.goal_attachments.length > 0 && (
+                  <span
+                    className="tuning-pill overlay"
+                    data-testid="dag-objective-attachments-pill"
+                    title={`交接附件：${obj.goal_attachments.map((a: Row) => a.filename).join('、')}`}
+                  >
+                    📎 {obj.goal_attachments.length} 份交接附件
+                  </span>
+                )}
               </div>
               {onEditObjectivePool && (
-                <div className="dag-pool-compact-hint">点击修改目标或调整候选算力池</div>
+                <div className="dag-pool-compact-hint">点击修改目标、查看/补充交接附件或调整候选算力池</div>
               )}
             </div>
           </div>
@@ -994,6 +1012,7 @@ type DraftBranch = {
   role: 'master' | 'framework' | 'operator' | 'verifier';
   track: 'lead' | 'track_fast' | 'track_formal' | 'standalone_op';
   harness: 'dsh' | 'codex' | 'agy';
+  target_agent_id: string;
   llm_provider: string;
   llm_model: string;
   reasoning_effort: string;
@@ -1010,6 +1029,79 @@ type DraftBranch = {
   backup_delegates: BackupDelegateDraft[];
   template_name?: string;
 };
+
+/** Helper to load live models/projects/skills for a subtask bound to a non-default CodexWeb instance. */
+function WizardSubtaskModelProjectFields({
+  branch,
+  leadAgentId,
+  leadCatalog,
+  customTemplates,
+  busy,
+  onUpdate,
+}: {
+  branch: DraftBranch;
+  leadAgentId: string;
+  leadCatalog: Row | undefined;
+  customTemplates: TaskTemplate[];
+  busy: boolean;
+  onUpdate: (patch: Partial<DraftBranch>) => void;
+}) {
+  const ownAgentId = !branch.delegate_to_member_id && branch.target_agent_id && branch.target_agent_id !== leadAgentId
+    ? branch.target_agent_id
+    : '';
+  const ownCatQ = useData(
+    `/tuning/codexweb/catalog?agent_id=${encodeURIComponent(ownAgentId)}`,
+    Boolean(ownAgentId),
+    0,
+  );
+  const effCatalog = ownAgentId ? ownCatQ.data : leadCatalog;
+  const effProjects: Row[] = effCatalog?.projects || [];
+  const effModels: ModelsByHarness = effCatalog?.models_by_harness || {};
+
+  return (
+    <>
+      <div className="tuning-form-grid">
+        <Field label={branch.role === 'master' ? '主控名称' : '子任务名称'}>
+          <input value={branch.title} onChange={e => onUpdate({ title: e.target.value })} />
+        </Field>
+        <Field label="CodexWeb 大类 Project（AM- 复用 · 自动建任务号+任务名子目录）">
+          {effProjects.length > 0 ? (
+            <select value={branch.project_path} onChange={e => onUpdate({ project_path: e.target.value })}>
+              {!effProjects.some(p => p.path === 'projects/AM-推理框架调优') && (
+                <option value="projects/AM-推理框架调优">✨ AM-推理框架调优（自动建/复用 · projects/AM-推理框架调优）</option>
+              )}
+              {!effProjects.some(p => p.path === 'projects/AM-算子调优') && (
+                <option value="projects/AM-算子调优">✨ AM-算子调优（自动建/复用 · projects/AM-算子调优）</option>
+              )}
+              {customTemplates.filter(ct => !effProjects.some(p => p.path === ct.project_path)).map(ct => (
+                <option value={ct.project_path} key={ct.id}>✨ {ct.am_project_name}（自定义模板 · {ct.project_path}）</option>
+              ))}
+              {effProjects.map(p => <option value={p.path} key={p.id}>{p.name} ({p.path})</option>)}
+              {!effProjects.some(p => p.path === branch.project_path)
+                && branch.project_path !== 'projects/AM-推理框架调优'
+                && branch.project_path !== 'projects/AM-算子调优'
+                && !customTemplates.some(ct => ct.project_path === branch.project_path) && (
+                  <option value={branch.project_path}>{branch.project_path}</option>
+              )}
+            </select>
+          ) : (
+            <input value={branch.project_path} onChange={e => onUpdate({ project_path: e.target.value })} />
+          )}
+        </Field>
+      </div>
+      <HarnessModelEffortPicker
+        harness={branch.harness}
+        modelsByHarness={effModels}
+        model={branch.llm_model}
+        effort={branch.reasoning_effort}
+        loading={Boolean(ownAgentId && ownCatQ.isLoading)}
+        disabled={busy}
+        testIdPrefix={`wizard-model-${branch.branch_key}`}
+        onChange={next => onUpdate(next)}
+      />
+    </>
+  );
+}
 
 const AM_CATEGORY_DEFAULT_AGENTS: Record<string, string> = {
   'projects/AM-推理框架调优': [
@@ -1096,6 +1188,7 @@ function defaultMasterOnlyBranches(): DraftBranch[] {
       role: 'master',
       track: 'lead',
       harness: 'dsh',
+      target_agent_id: '',
       llm_provider: '',
       llm_model: '',
       reasoning_effort: '',
@@ -1180,6 +1273,8 @@ function LaunchWorkflowWizard({
   const [drafts, setDrafts] = useState<DraftBranch[]>(defaultMasterOnlyBranches);
   const [wizardTitle, setWizardTitle] = useState<string>('');
   const [wizardMode, setWizardMode] = useState<'free_collab' | 'dual_audit'>('free_collab');
+  const [goalAttachments, setGoalAttachments] = useState<GoalAttachmentItem[]>([]);
+  const [attUploading, setAttUploading] = useState<boolean>(false);
   const [dualDevHarness, setDualDevHarness] = useState<'agy' | 'codex' | 'dsh'>('agy');
   const [dualDevProvider, setDualDevProvider] = useState<string>('');
   const [dualDevModel, setDualDevModel] = useState<string>('');
@@ -1257,6 +1352,7 @@ function LaunchWorkflowWizard({
         role: tpl.default_role || 'framework',
         track: tpl.default_track || 'track_fast',
         harness: tpl.default_harness || 'dsh',
+        target_agent_id: '',
         llm_provider: tpl.default_llm_provider || '',
         llm_model: tpl.default_llm_model || '',
         reasoning_effort: tpl.default_reasoning_effort || '',
@@ -1359,6 +1455,10 @@ function LaunchWorkflowWizard({
 
   async function onCreate(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (attUploading) {
+      setErr(new Error('交接附件正在上传中，请稍候上传完成后再发起任务'));
+      return;
+    }
     setErr(null);
     setBusy(true);
     try {
@@ -1401,6 +1501,7 @@ function LaunchWorkflowWizard({
           candidate_resources: dualChosenRes,
           objective: {
             goal_prompt: goalPrompt || derivedTitle,
+            ...(goalAttachments.length > 0 ? { goal_attachments: toGoalAttachmentPayload(goalAttachments) } : {}),
             workflow_mode: 'dual_audit',
             auto_kickoff: autoKickDual,
             delivery_kind: dualChosenRes.length > 0 ? 'auto' : 'file_artifact',
@@ -1512,6 +1613,7 @@ function LaunchWorkflowWizard({
           ...(d.role !== 'master' ? {
             allow_split: d.allow_split,
             max_splits: d.max_splits,
+            ...(!d.delegate_to_member_id && d.target_agent_id && d.target_agent_id !== targetAgentId ? { target_agent_id: d.target_agent_id } : {}),
             ...(d.backup_delegates.length > 0 ? {
               backup_delegates: d.backup_delegates
                 .filter(bk => bk.member_id && bk.member_id !== d.delegate_to_member_id)
@@ -1543,6 +1645,7 @@ function LaunchWorkflowWizard({
 
       const objectivePayload: Record<string, unknown> = {
         goal_prompt: goalPrompt,
+        ...(goalAttachments.length > 0 ? { goal_attachments: toGoalAttachmentPayload(goalAttachments) } : {}),
         ...(optTtft != null ? { ttft_ms: optTtft } : {}),
         ...(optTpot != null ? { tpot_ms: optTpot } : {}),
         ...(optTps != null ? { throughput_tps: optTps } : {}),
@@ -1728,18 +1831,27 @@ function LaunchWorkflowWizard({
                       </select>
                     </Field>
                   </div>
-                  <Field
-                    label="自然语言任务目标与交付要求"
-                    hint="开发方将按此目标在目标模式下持续推进，达到阶段里程碑时通过工具主动插消息送审给审计方，审计不阻塞开发"
-                  >
-                    <textarea
-                      name="goal_prompt"
-                      rows={4}
-                      placeholder="清晰描述你要开发或调优的目标、约束、验收标准与证据要求…"
-                      required
-                      data-testid="dual-wizard-goal"
-                    />
-                  </Field>
+                  <div className="field">
+                    <b>自然语言任务目标与交付要求</b>
+                    <div className="goal-prompt-composer">
+                      <textarea
+                        name="goal_prompt"
+                        rows={4}
+                        placeholder="清晰描述你要开发或调优的目标、约束、验收标准与证据要求…"
+                        required
+                        data-testid="dual-wizard-goal"
+                      />
+                      <GoalAttachmentsBar
+                        items={goalAttachments}
+                        onChange={setGoalAttachments}
+                        disabled={busy}
+                        onUploadingChange={setAttUploading}
+                        testIdPrefix="dual-wizard-goal-att"
+                        compactHint="支持上传交接文档/规范/测试集（单文件 ≤20 MiB），自动同步给开发方与对抗审计方"
+                      />
+                    </div>
+                    <small>开发方将按此目标在目标模式下持续推进，达到阶段里程碑时通过工具主动插消息送审给审计方，审计不阻塞开发</small>
+                  </div>
                 </div>
 
                 {/* Dual Section 2: Developer & Auditor Dual Cards */}
@@ -1969,92 +2081,33 @@ function LaunchWorkflowWizard({
               </div>
             ) : (
             <>
-            {/* Section 1: Target CodexWeb (Managed OR External) + Live Skills Discovery */}
+            {/* Section 1: Natural-Language Goal Prompt + Project + Dynamic Shared Compute Pool */}
             <div className="tuning-form-section">
               <div className="tuning-form-section-title">
-                <span>1. 目标 CodexWeb 执行引擎（托管容器 / 外部 CodexWeb）</span>
-                <Link to="/agents" style={{ fontSize: '.76rem' }}>+ 添加外部 CodexWeb ↗</Link>
-              </div>
-              <div className="tuning-form-grid">
-                <Field label="选择 CodexWeb 实例">
-                  {instances.length > 0 ? (
-                    <select value={targetAgentId} onChange={e => setTargetAgentId(e.target.value)} required>
-                      {instances.map(inst => (
-                        <option value={inst.id} key={inst.id}>
-                          [{inst.kind === 'external' ? '外部' : '托管'}] {inst.name}{inst.url ? ` (${inst.url})` : ''}
-                        </option>
-                      ))}
-                    </select>
-                  ) : (
-                    <div className="tuning-pill warn" style={{ padding: '6px 10px', borderRadius: 8, whiteSpace: 'normal' }}>
-                      {instancesQ.isLoading ? '正在加载您的 CodexWeb 实例…' : '您名下暂无可用 CodexWeb，请先返回「智能体」页创建托管智能体或添加外部 CodexWeb'}
-                    </div>
-                  )}
-                </Field>
-                <Field label="归属 AgentMesh 项目">
-                  <select name="project_id" defaultValue={defaultProject} required>
-                    {me.projects.map(p => <option value={p.id} key={p.id}>{p.name}</option>)}
-                  </select>
-                </Field>
-              </div>
-              <div className="tuning-tags">
-                {catalogQ.isPending && catalogQ.failureCount === 0 ? (
-                  <span className="tuning-pill">正在实时拉取 CodexWeb 项目、Skills 与 AGENTS.md…</span>
-                ) : catalog?.reachable && catalogQ.failureCount === 0 ? (
-                  <>
-                    <span className="tuning-pill overlay">
-                      已实时读取 {cwProjects.length} 个项目 · {cwSkills.length} 个 Skills
-                    </span>
-                    <span className={`tuning-pill ${harnesses.dsh?.ready ? 'harness-dsh' : 'warn'}`}>
-                      DSH: {harnesses.dsh?.ready ? '就绪' : (harnesses.dsh?.state || '未就绪')}
-                    </span>
-                    <span className="tuning-pill harness-codex">
-                      Codex: {harnesses.codex?.state || '可选'}
-                    </span>
-                    <span className={`tuning-pill ${harnesses.agy?.ready ? 'harness-agy' : ''}`}>
-                      AGY: {harnesses.agy?.ready ? '就绪' : (harnesses.agy?.state || '未配置')}
-                    </span>
-                  </>
-                ) : (
-                  <>
-                    <span className="tuning-pill danger">
-                      待确认 · 目标不可直连（{catalogQ.error || catalogQ.failureCount > 0 ? '请求超时/网关异常' : (catalog?.error || '未探测到在线响应')}）
-                    </span>
-                    <button type="button" className="dag-mini-btn" onClick={() => void catalogQ.refetch()}>
-                      重试探测
-                    </button>
-                    {(() => {
-                      const managedAlt = instances.find(i => i.kind === 'managed' && String(i.id) !== targetAgentId && i.state === 'ready');
-                      return managedAlt ? (
-                        <button type="button" className="dag-mini-btn" onClick={() => setTargetAgentId(String(managedAlt.id))}>
-                          切回托管默认
-                        </button>
-                      ) : null;
-                    })()}
-                  </>
-                )}
-              </div>
-            </div>
-
-            {/* Section 2: Natural-Language Goal Prompt + Dynamic Shared Compute Pool */}
-            <div className="tuning-form-section">
-              <div className="tuning-form-section-title">
-                <span>2. 自然语言任务目标（目标模式 · 无需写死框架/模型）与动态算力池</span>
+                <span>1. 自然语言任务目标（目标模式 · 无需写死框架/模型）与动态算力池</span>
                 <Link to="/resources" style={{ fontSize: '.76rem' }}>维护计算资源 ↗</Link>
               </div>
-              <Field
-                label="任务目标与指令（自然语言下发）"
-                hint="像目标模式一样自由描述你的目标、期望产出与约束；需要硬件/框架时由主控登录目标机自动探测权重、架构与推理栈"
-              >
-                <textarea
-                  name="goal_prompt"
-                  data-testid="wizard-goal-prompt"
-                  rows={4}
-                  required
-                  placeholder="例如：登录候选 910B1 服务器，自动检查本地模型权重、NPU 拓扑与已安装的推理框架/算子栈，针对目标模型把端到端吞吐提升至最优同时保证首字延迟与精度无回退，最后沉淀可复现交付包；遇他人占卡自动切换备机，任务完成立即释放算力。"
-                />
-              </Field>
-              <div className="tuning-form-grid">
+              <div className="field">
+                <b>任务目标与指令（自然语言下发）</b>
+                <div className="goal-prompt-composer">
+                  <textarea
+                    name="goal_prompt"
+                    data-testid="wizard-goal-prompt"
+                    rows={4}
+                    required
+                    placeholder="例如：登录候选 910B1 服务器，自动检查本地模型权重、NPU 拓扑与已安装的推理框架/算子栈，针对目标模型把端到端吞吐提升至最优同时保证首字延迟与精度无回退，最后沉淀可复现交付包；遇他人占卡自动切换备机，任务完成立即释放算力。"
+                  />
+                  <GoalAttachmentsBar
+                    items={goalAttachments}
+                    onChange={setGoalAttachments}
+                    disabled={busy}
+                    onUploadingChange={setAttUploading}
+                    testIdPrefix="wizard-goal-att"
+                  />
+                </div>
+                <small>像目标模式一样自由描述你的目标、期望产出与约束；可随目标上传交接文档/脚本/配置，主控将获得完整交接信息并据此拆解派发子任务</small>
+              </div>
+              <div className="tuning-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))' }}>
                 <Field label="任务标题（可选，留空自动从目标首句提炼）">
                   <input
                     name="title"
@@ -2064,7 +2117,12 @@ function LaunchWorkflowWizard({
                     placeholder="例如：910B1 端到端推理联合优化 / 跨模块代码重构专项"
                   />
                 </Field>
-                <Field label="Token 柔性守护轮次 (K)" hint="无硬性断电；连续 K 轮无进展通知主控，2K 轮无人响应自动暂停">
+                <Field label="归属 AgentMesh 项目">
+                  <select name="project_id" defaultValue={defaultProject} required>
+                    {me.projects.map(p => <option value={p.id} key={p.id}>{p.name}</option>)}
+                  </select>
+                </Field>
+                <Field label="Token 柔性守护轮次 (K)" hint="无硬性断电；连续 K 轮无进展通知主控">
                   <input name="k_rounds" type="number" min="1" max="20" defaultValue="3" required />
                 </Field>
               </div>
@@ -2161,11 +2219,12 @@ function LaunchWorkflowWizard({
               </details>
             </div>
 
-            {/* Section 3: Fixed Master + Modular `+` Template Subtask Composer */}
+            {/* Section 2: Fixed Master + Modular `+` Template Subtask Composer (with Per-Node CodexWeb Instance Picker) */}
             <div className="tuning-form-section">
               <div className="tuning-form-section-title">
-                <span>3. 主控编排与子任务模块拼装（按 + 号从预设或自定义模板添加）</span>
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                <span>2. 主控 (Lead) 与子任务模块编排（每节点可自由选择自己名下不同 CodexWeb 实例或委派同事）</span>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                  <Link to="/agents" style={{ fontSize: '.75rem', marginRight: 2 }}>+ 添加外部 CodexWeb ↗</Link>
                   <button
                     type="button"
                     className="button small"
@@ -2249,68 +2308,138 @@ function LaunchWorkflowWizard({
                         )}
                       </div>
                     </div>
-                    <div className="tuning-form-grid">
-                      <Field label={b.role === 'master' ? '主控名称' : '子任务名称'}>
-                        <input value={b.title} onChange={e => updateDraft(b.branch_key, { title: e.target.value })} />
-                      </Field>
-                      <Field label="CodexWeb 大类 Project（AM- 复用 · 自动建任务号+任务名子目录）">
-                        {cwProjects.length > 0 ? (
-                          <select value={b.project_path} onChange={e => updateDraft(b.branch_key, { project_path: e.target.value })}>
-                            {!cwProjects.some(p => p.path === 'projects/AM-推理框架调优') && (
-                              <option value="projects/AM-推理框架调优">✨ AM-推理框架调优（自动建/复用 · projects/AM-推理框架调优）</option>
-                            )}
-                            {!cwProjects.some(p => p.path === 'projects/AM-算子调优') && (
-                              <option value="projects/AM-算子调优">✨ AM-算子调优（自动建/复用 · projects/AM-算子调优）</option>
-                            )}
-                            {customTemplates.filter(ct => !cwProjects.some(p => p.path === ct.project_path)).map(ct => (
-                              <option value={ct.project_path} key={ct.id}>✨ {ct.am_project_name}（自定义模板 · {ct.project_path}）</option>
-                            ))}
-                            {cwProjects.map(p => <option value={p.path} key={p.id}>{p.name} ({p.path})</option>)}
-                            {!cwProjects.some(p => p.path === b.project_path)
-                              && b.project_path !== 'projects/AM-推理框架调优'
-                              && b.project_path !== 'projects/AM-算子调优'
-                              && !customTemplates.some(ct => ct.project_path === b.project_path) && (
-                                <option value={b.project_path}>{b.project_path}</option>
-                            )}
-                          </select>
-                        ) : (
-                          <input value={b.project_path} onChange={e => updateDraft(b.branch_key, { project_path: e.target.value })} />
-                        )}
-                      </Field>
-                    </div>
-                    <HarnessModelEffortPicker
-                      harness={b.harness}
-                      modelsByHarness={modelsByHarness}
-                      model={b.llm_model}
-                      effort={b.reasoning_effort}
-                      disabled={busy}
-                      testIdPrefix={`wizard-model-${b.branch_key}`}
-                      onChange={next => updateDraft(b.branch_key, next)}
-                    />
-                    {b.role !== 'master' && colleagues.length > 0 && (
-                      <div style={{ display: 'grid', gap: 6, padding: '7px 9px', background: b.delegate_to_member_id ? '#f6f2ff' : '#fafafd', border: `1px solid ${b.delegate_to_member_id ? '#cbbdf5' : '#e8e8f2'}`, borderRadius: 8 }}>
-                        <div style={{ display: 'grid', gridTemplateColumns: b.delegate_to_member_id ? '1.3fr 1fr' : '1fr', gap: 8 }}>
-                          <Field label="🤝 委派给同事执行（A2A · 可选）">
+                    {/* Per-Node CodexWeb Execution Engine Picker (Master: picks Lead instance + live probe; Subtask: picks own CodexWeb instance OR delegates to colleague) */}
+                    {b.role === 'master' ? (
+                      <div className="wizard-branch-exec-box" data-testid="wizard-lead-agent-box">
+                        <Field label="🖥️ 主控执行的 CodexWeb 实例（托管容器 / 外部 CodexWeb）">
+                          {instances.length > 0 ? (
                             <select
-                              data-testid={`wizard-delegate-${b.branch_key}`}
-                              value={b.delegate_to_member_id}
+                              data-testid="wizard-lead-agent-select"
+                              value={targetAgentId}
                               onChange={e => {
-                                const nextPrimary = e.target.value;
-                                updateDraft(b.branch_key, {
-                                  delegate_to_member_id: nextPrimary,
-                                  backup_delegates: nextPrimary
-                                    ? b.backup_delegates.filter(bk => bk.member_id !== nextPrimary)
-                                    : b.backup_delegates,
-                                });
+                                setTargetAgentId(e.target.value);
+                                updateDraft(b.branch_key, { llm_provider: '', llm_model: '', reasoning_effort: '' });
                               }}
+                              required
                             >
-                              <option value="">主控自执行（不委派）</option>
-                              {colleagues.map(m => (
-                                <option key={m.id} value={m.id}>邀请同事：{m.name} (@{m.id})</option>
+                              {instances.map(inst => (
+                                <option value={inst.id} key={inst.id}>
+                                  [{inst.kind === 'external' ? '外部' : '托管'}] {inst.name}{inst.url ? ` (${inst.url})` : ''}
+                                </option>
                               ))}
                             </select>
+                          ) : (
+                            <div className="tuning-pill warn" style={{ padding: '6px 10px', borderRadius: 8, whiteSpace: 'normal' }}>
+                              {instancesQ.isLoading ? '正在加载您的 CodexWeb 实例…' : '您名下暂无可用 CodexWeb，请先返回「智能体」页创建托管智能体或添加外部 CodexWeb'}
+                            </div>
+                          )}
+                        </Field>
+                        <div className="tuning-tags" style={{ marginTop: 2 }}>
+                          {catalogQ.isPending && catalogQ.failureCount === 0 ? (
+                            <span className="tuning-pill">正在实时拉取 CodexWeb 项目、Skills 与模型列表…</span>
+                          ) : catalog?.reachable && catalogQ.failureCount === 0 ? (
+                            <>
+                              <span className="tuning-pill overlay">
+                                已实时读取 {cwProjects.length} 个项目 · {cwSkills.length} 个 Skills
+                              </span>
+                              <span className={`tuning-pill ${harnesses.dsh?.ready ? 'harness-dsh' : 'warn'}`}>
+                                DSH: {harnesses.dsh?.ready ? '就绪' : (harnesses.dsh?.state || '未就绪')}
+                              </span>
+                              <span className="tuning-pill harness-codex">
+                                Codex: {harnesses.codex?.state || '可选'}
+                              </span>
+                              <span className={`tuning-pill ${harnesses.agy?.ready ? 'harness-agy' : ''}`}>
+                                AGY: {harnesses.agy?.ready ? '就绪' : (harnesses.agy?.state || '未配置')}
+                              </span>
+                            </>
+                          ) : (
+                            <>
+                              <span className="tuning-pill danger">
+                                待确认 · 目标不可直连（{catalogQ.error || catalogQ.failureCount > 0 ? '请求超时/网关异常' : (catalog?.error || '未探测到在线响应')}）
+                              </span>
+                              <button type="button" className="dag-mini-btn" onClick={() => void catalogQ.refetch()}>
+                                重试探测
+                              </button>
+                              {(() => {
+                                const managedAlt = instances.find(i => i.kind === 'managed' && String(i.id) !== targetAgentId && i.state === 'ready');
+                                return managedAlt ? (
+                                  <button type="button" className="dag-mini-btn" onClick={() => setTargetAgentId(String(managedAlt.id))}>
+                                    切回托管默认
+                                  </button>
+                                ) : null;
+                              })()}
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    ) : (
+                      <div
+                        className="wizard-branch-exec-box"
+                        style={{
+                          background: b.delegate_to_member_id ? '#f6f2ff' : '#fafafd',
+                          borderColor: b.delegate_to_member_id ? '#cbbdf5' : '#e4e0f2',
+                        }}
+                        data-testid={`wizard-exec-box-${b.branch_key}`}
+                      >
+                        <div className="tuning-form-grid">
+                          <Field label="🖥️ 执行方式 / 自己的 CodexWeb 实例（支持与主控选不同实例）">
+                            {b.delegate_to_member_id ? (
+                              <div className="tuning-pill overlay" style={{ padding: '6px 10px', borderRadius: 8, whiteSpace: 'normal' }}>
+                                已委派给同事 @{b.delegate_to_member_id}（对方接收后使用其名下 CodexWeb）
+                              </div>
+                            ) : (
+                              <select
+                                data-testid={`wizard-agent-${b.branch_key}`}
+                                value={b.target_agent_id || ''}
+                                onChange={e => updateDraft(b.branch_key, {
+                                  target_agent_id: e.target.value,
+                                  llm_provider: '',
+                                  llm_model: '',
+                                  reasoning_effort: '',
+                                })}
+                              >
+                                {(() => {
+                                  const leadInst = instances.find(i => String(i.id) === targetAgentId);
+                                  return (
+                                    <option value="">
+                                      跟随主控默认（{leadInst ? `[${leadInst.kind === 'external' ? '外部' : '托管'}] ${leadInst.name}` : '主控实例'}）
+                                    </option>
+                                  );
+                                })()}
+                                {instances.map(inst => (
+                                  <option value={inst.id} key={inst.id}>
+                                    [{inst.kind === 'external' ? '外部' : '托管'}] {inst.name}{inst.url ? ` (${inst.url})` : ''}
+                                  </option>
+                                ))}
+                              </select>
+                            )}
                           </Field>
-                          {b.delegate_to_member_id && (
+                          {colleagues.length > 0 && (
+                            <Field label="🤝 或委派给其他同事执行（A2A · 可选）">
+                              <select
+                                data-testid={`wizard-delegate-${b.branch_key}`}
+                                value={b.delegate_to_member_id}
+                                onChange={e => {
+                                  const nextPrimary = e.target.value;
+                                  updateDraft(b.branch_key, {
+                                    delegate_to_member_id: nextPrimary,
+                                    ...(nextPrimary ? { target_agent_id: '' } : {}),
+                                    backup_delegates: nextPrimary
+                                      ? b.backup_delegates.filter(bk => bk.member_id !== nextPrimary)
+                                      : b.backup_delegates,
+                                  });
+                                }}
+                              >
+                                <option value="">自己执行（使用左侧所选 CodexWeb 实例）</option>
+                                {colleagues.map(m => (
+                                  <option key={m.id} value={m.id}>邀请同事：{m.name} (@{m.id})</option>
+                                ))}
+                              </select>
+                            </Field>
+                          )}
+                        </div>
+                        {b.delegate_to_member_id && (
+                          <div className="tuning-form-grid" style={{ marginTop: 4 }}>
                             <Field label="协作方式">
                               <select
                                 value={b.delegation_mode}
@@ -2320,20 +2449,28 @@ function LaunchWorkflowWizard({
                                 <option value="transfer">转让子任务负责权</option>
                               </select>
                             </Field>
-                          )}
-                        </div>
-                        {b.delegate_to_member_id && (
-                          <div style={{ display: 'grid', gap: 4 }}>
-                            <input
-                              value={b.delegation_note}
-                              onChange={e => updateDraft(b.branch_key, { delegation_note: e.target.value })}
-                              placeholder="委派交接说明（可选，例如：请用你的外部/托管 CodexWeb 负责本分支并回报主控）"
-                            />
-                            <small className="muted">启动后自动向 @{b.delegate_to_member_id} 发出邀请；对方接收后仅开通服务端 A2A 协作通道（隐私隔离，他人不可直跳进入对方 CodexWeb）。</small>
+                            <Field label="委派交接说明（可选）">
+                              <input
+                                value={b.delegation_note}
+                                onChange={e => updateDraft(b.branch_key, { delegation_note: e.target.value })}
+                                placeholder="例如：请用你的外部/托管 CodexWeb 负责本分支并回报主控"
+                              />
+                            </Field>
                           </div>
+                        )}
+                        {b.delegate_to_member_id && (
+                          <small className="muted">启动后自动向 @{b.delegate_to_member_id} 发出邀请；对方接收后仅开通服务端 A2A 协作通道（隐私隔离，他人不可直跳进入对方 CodexWeb）。</small>
                         )}
                       </div>
                     )}
+                    <WizardSubtaskModelProjectFields
+                      branch={b}
+                      leadAgentId={targetAgentId}
+                      leadCatalog={catalog}
+                      customTemplates={customTemplates}
+                      busy={busy}
+                      onUpdate={patch => updateDraft(b.branch_key, patch)}
+                    />
                     {b.role !== 'master' && (
                       <BackupDelegatePoolSection
                         allowSplit={b.allow_split}
@@ -2590,9 +2727,9 @@ function LaunchWorkflowWizard({
               )}
             </div>
 
-            {/* Section 4: Independent Colleague Oversight & Harness-Aware First Turn Kickoff */}
+            {/* Section 3: Independent Colleague Oversight & Harness-Aware First Turn Kickoff */}
             <div className="tuning-form-section">
-              <div className="tuning-form-section-title">4. 独立同事监管（可选）与主控首轮启动联动</div>
+              <div className="tuning-form-section-title">3. 独立同事监管（可选）与主控首轮启动联动</div>
               {colleagues.length > 0 && (
                 <div style={{ display: 'grid', gridTemplateColumns: overseerMemberId ? '1.2fr 1fr 1.4fr' : '1fr', gap: 8, padding: '7px 9px', background: overseerMemberId ? '#f4f8ff' : '#fafafd', border: `1px solid ${overseerMemberId ? '#c7dafc' : '#e8e8f2'}`, borderRadius: 8 }}>
                   <Field label="🛡️ 邀请独立同事监管 Agent（可选 · 仅限其他同事账户）">
@@ -2655,12 +2792,14 @@ function LaunchWorkflowWizard({
           </div>
           <div className="dialog-foot">
             <button type="button" className="button" onClick={onClose} disabled={busy}>取消</button>
-            <button type="submit" className="button primary" data-testid="wizard-submit-btn" disabled={busy}>
-              {busy
-                ? '正在启动…'
-                : wizardMode === 'dual_audit'
-                  ? (dualAuditMode === 'colleague' ? '发起双核对抗审计并邀请同事' : '立即启动双核对抗审计')
-                  : '发起任务并按 Harness 下发'}
+            <button type="submit" className="button primary" data-testid="wizard-submit-btn" disabled={busy || attUploading}>
+              {attUploading
+                ? '等待附件上传完成…'
+                : busy
+                  ? '正在启动…'
+                  : wizardMode === 'dual_audit'
+                    ? (dualAuditMode === 'colleague' ? '发起双核对抗审计并邀请同事' : '立即启动双核对抗审计')
+                    : '发起任务并按 Harness 下发'}
             </button>
           </div>
         </form>
@@ -3304,6 +3443,12 @@ export function TuningListPage({ me }: { me: Identity }) {
                         {wfAccessRole === 'assignee_overseer' && (
                           <span className="tuning-pill formal" data-testid={`wf-role-${wf.task_number}`}>👤 子任务协作 + 🛡️ 监管</span>
                         )}
+                        {wfAccessRole === 'member_sidechat' && (
+                          <span className="tuning-pill overlay" data-testid={`wf-role-${wf.task_number}`}>💬 只读 + 问进展</span>
+                        )}
+                        {wfAccessRole === 'member_readonly' && (
+                          <span className="tuning-pill" data-testid={`wf-role-${wf.task_number}`}>👁️ 只读权限</span>
+                        )}
                         <h3><Link to={`/tuning/${wf.id}`}>{wf.title}</Link></h3>
                       </div>
                       <div className="wf-list-meta-line">
@@ -3463,6 +3608,8 @@ function ObjectiveAndPoolModal({
   }, [cands, resources, reloadNonce]);
 
   const [goalPrompt, setGoalPrompt] = useState(String(obj.goal_prompt || ''));
+  const [goalAtts, setGoalAtts] = useState<GoalAttachmentItem[]>(() => normalizeGoalAttachments(obj.goal_attachments));
+  const [attUploading, setAttUploading] = useState(false);
   const [ttftRaw, setTtftRaw] = useState(obj.ttft_ms != null ? String(obj.ttft_ms) : '');
   const [tpotRaw, setTpotRaw] = useState(obj.tpot_ms != null ? String(obj.tpot_ms) : '');
   const [tpsRaw, setTpsRaw] = useState(obj.throughput_tps != null ? String(obj.throughput_tps) : '');
@@ -3471,8 +3618,11 @@ function ObjectiveAndPoolModal({
   const [selectedKeys, setSelectedKeys] = useState<string[]>(initialSelectedKeys);
   const [poolSearch, setPoolSearch] = useState('');
 
+  const initialAtts = useMemo(() => normalizeGoalAttachments(obj.goal_attachments), [baseVer, reloadNonce, JSON.stringify(obj.goal_attachments || [])]);
+
   useEffect(() => {
     setGoalPrompt(String(obj.goal_prompt || ''));
+    setGoalAtts(initialAtts);
     setTtftRaw(obj.ttft_ms != null ? String(obj.ttft_ms) : '');
     setTpotRaw(obj.tpot_ms != null ? String(obj.tpot_ms) : '');
     setTpsRaw(obj.throughput_tps != null ? String(obj.throughput_tps) : '');
@@ -3491,6 +3641,7 @@ function ObjectiveAndPoolModal({
   const initialKeySig = [...initialSelectedKeys].sort().join('|');
   const currentKeySig = [...new Set(selectedKeys)].sort().join('|');
   const poolChanged = initialKeySig !== currentKeySig;
+  const attachmentsChanged = goalAttachmentsSignature(initialAtts) !== goalAttachmentsSignature(goalAtts);
 
   const chipGroups = useMemo(() => {
     const s = new Set<string>();
@@ -3547,22 +3698,48 @@ function ObjectiveAndPoolModal({
 
   function handleSubmit(e: FormEvent) {
     e.preventDefault();
+    if (attUploading) {
+      onValidationError(new Error('交接附件正在上传中，请稍候完成后再保存'));
+      return;
+    }
     const chosenCands = buildChosenResources();
 
-    // Case 1: ONLY candidate compute pool changed -> update pool WITHOUT bumping objective version or invalidating scores!
-    if (!objectiveChanged && poolChanged) {
+    // Case 1a: ONLY attachments changed -> hot-sync attachments WITHOUT bumping objective version or invalidating scores!
+    if (!objectiveChanged && !poolChanged && attachmentsChanged) {
       void onSubmitControl(
         {
-          action: 'update_candidate_resources',
-          candidate_resources: chosenCands,
-          reason: reason.trim() || `在工作流中调整候选算力池为 ${chosenCands.length} 台`,
+          action: 'update_goal_attachments',
+          goal_attachments: toGoalAttachmentPayload(goalAtts),
         },
-        `候选算力池已更新为 ${chosenCands.length} 台（未变更目标，既有实验成绩保持有效）`,
+        `交接附件已更新为 ${goalAtts.length} 份并同步至主控工作区（不影响既有目标与有效成绩）`,
       ).catch(() => {});
       return;
     }
 
-    // Case 2: Objective changed (optionally together with candidate pool)
+    // Case 1b: ONLY candidate compute pool (and optionally attachments) changed -> update WITHOUT bumping objective version!
+    if (!objectiveChanged && poolChanged) {
+      void (async () => {
+        if (attachmentsChanged) {
+          await onSubmitControl(
+            { action: 'update_goal_attachments', goal_attachments: toGoalAttachmentPayload(goalAtts) },
+            `交接附件已更新为 ${goalAtts.length} 份`,
+          );
+        }
+        await onSubmitControl(
+          {
+            action: 'update_candidate_resources',
+            candidate_resources: chosenCands,
+            reason: reason.trim() || `在工作流中调整候选算力池为 ${chosenCands.length} 台`,
+          },
+          attachmentsChanged
+            ? `已同步交接附件 (${goalAtts.length} 份) 且候选算力池更新为 ${chosenCands.length} 台`
+            : `候选算力池已更新为 ${chosenCands.length} 台（未变更目标，既有实验成绩保持有效）`,
+        );
+      })().catch(() => {});
+      return;
+    }
+
+    // Case 2: Objective changed (optionally together with candidate pool & attachments)
     const nextGoalPrompt = goalPrompt.trim();
     const parseOpt = (s: string, maxVal: number) => {
       const clean = s.trim();
@@ -3589,6 +3766,7 @@ function ObjectiveAndPoolModal({
         reason: reason.trim() || '目标策略或验收口径更新，要求重新验证',
         objective: {
           goal_prompt: nextGoalPrompt,
+          ...(attachmentsChanged ? { goal_attachments: toGoalAttachmentPayload(goalAtts) } : {}),
           ...(ttft != null ? { ttft_ms: ttft } : {}),
           ...(tpot != null ? { tpot_ms: tpot } : {}),
           ...(tps != null ? { throughput_tps: tps } : {}),
@@ -3603,11 +3781,15 @@ function ObjectiveAndPoolModal({
     ).catch(() => {});
   }
 
-  const submitLabel = !objectiveChanged && poolChanged
-    ? `保存候选算力池（${selectedKeys.length} 台）`
-    : objectiveChanged && poolChanged
-      ? '变更目标并更新算力池'
-      : '确认变更目标';
+  const submitLabel = attUploading
+    ? '附件上传中…'
+    : !objectiveChanged && !poolChanged && attachmentsChanged
+      ? `保存交接附件（${goalAtts.length} 份）`
+      : !objectiveChanged && poolChanged
+        ? (attachmentsChanged ? `保存交接附件与算力池（${selectedKeys.length} 台）` : `保存候选算力池（${selectedKeys.length} 台）`)
+        : objectiveChanged && poolChanged
+          ? '变更目标并更新算力池'
+          : '确认变更目标';
 
   return (
     <TuningModal
@@ -3626,32 +3808,43 @@ function ObjectiveAndPoolModal({
             </div>
           )}
 
-          {!objectiveChanged && poolChanged ? (
+          {!objectiveChanged && (poolChanged || attachmentsChanged) ? (
             <div className="tuning-pill overlay" data-testid="pool-only-change-notice" style={{ borderRadius: 8, padding: '7px 10px', whiteSpace: 'normal' }}>
-              ✅ 当前仅调整候选算力池（选定 <b>{selectedKeys.length}</b> 台）：不升级目标版本、不作废已跑出的有效成绩，保存后将自动同步算力凭据并通知主控。
+              ✅ 当前仅调整{attachmentsChanged ? `交接附件（${goalAtts.length} 份）` : ''}{attachmentsChanged && poolChanged ? '与' : ''}{poolChanged ? `候选算力池（${selectedKeys.length} 台）` : ''}：不升级目标版本、不作废已跑出的有效成绩，保存后将自动同步至主控工作区并通知主控。
             </div>
           ) : objectiveChanged ? (
             <div className="tuning-pill warn" data-testid="objective-change-notice" style={{ borderRadius: 8, padding: '7px 10px', whiteSpace: 'normal' }}>
               ⚠️ 检测到任务目标变更：提交后将升级至 <b>v{baseVer + 1}</b>，旧目标成绩与旧局部签收将标记失效并通知分支按新目标重新验证{poolChanged ? `（同时更新候选算力池为 ${selectedKeys.length} 台）` : ''}。
             </div>
           ) : (
-            <small className="muted">可在此自由修改任务目标（修改目标将升级版本），或单独勾选/取消候选算力池节点（仅调整算力池不影响当前成绩）。</small>
+            <small className="muted">可在此自由修改任务目标（修改目标将升级版本）、查看/补充交接附件，或单独勾选/取消候选算力池节点（仅调整附件/算力池不影响当前成绩）。</small>
           )}
 
           <div className="tuning-form-section" style={{ margin: 0 }}>
             <div className="tuning-form-section-title">
               <span>1. 任务目标与验收口径（v{baseVer}）</span>
             </div>
-            <Field label="自然语言任务目标与指令（目标模式）">
-              <textarea
-                name="goal_prompt"
-                rows={5}
-                value={goalPrompt}
-                onChange={e => setGoalPrompt(e.target.value)}
-                placeholder="自由描述任务目标、测试口径、验收预期与约束…"
-                style={{ fontFamily: 'var(--mono, monospace)', fontSize: '.8rem', lineHeight: 1.5 }}
-              />
-            </Field>
+            <div className="field">
+              <b>自然语言任务目标与指令（目标模式）</b>
+              <div className="goal-prompt-composer">
+                <textarea
+                  name="goal_prompt"
+                  rows={5}
+                  value={goalPrompt}
+                  onChange={e => setGoalPrompt(e.target.value)}
+                  placeholder="自由描述任务目标、测试口径、验收预期与约束…"
+                  style={{ fontFamily: 'var(--mono, monospace)', fontSize: '.8rem', lineHeight: 1.5 }}
+                />
+                <GoalAttachmentsBar
+                  items={goalAtts}
+                  onChange={setGoalAtts}
+                  disabled={busy}
+                  onUploadingChange={setAttUploading}
+                  testIdPrefix="objective-modal-att"
+                  compactHint="点击下载已入库交接附件，或拖拽/点击补充新附件（热同步至主控，不作废有效成绩）"
+                />
+              </div>
+            </div>
             <details open={hadNumericObj} style={{ border: '1px solid #ece8f6', borderRadius: 8, padding: '7px 10px', background: '#fafafe' }}>
               <summary style={{ cursor: 'pointer', fontSize: '.79rem', fontWeight: 600, color: '#4c4570' }}>
                 附加量化阈值（TTFT / TPOT / 吞吐 · {hadNumericObj ? '已设定' : '选填'}）
@@ -3761,7 +3954,7 @@ function ObjectiveAndPoolModal({
               type="submit"
               className="button primary"
               data-testid="objective-pool-submit-btn"
-              disabled={busy || (!objectiveChanged && !poolChanged)}
+              disabled={busy || attUploading || (!objectiveChanged && !poolChanged && !attachmentsChanged)}
             >
               {submitLabel}
             </button>
@@ -3871,6 +4064,9 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
   const canInteractBranchDelegation = (bk?: string | null) => canManageWorkflow || (Boolean(bk) && (editableBranchSet.has(String(bk)) || pendingDelegateBranchSet.has(String(bk))));
   const accessRole = String(perms.access_role || (canManageWorkflow ? 'full' : 'none'));
   const isOverseerOnly = accessRole === 'overseer';
+  const isMemberReadOnly = accessRole === 'member_readonly';
+  const isMemberSideChat = accessRole === 'member_sidechat';
+  const isNonEditingObserver = isOverseerOnly || isMemberReadOnly || isMemberSideChat;
   const canAskCrossBranch = canManageWorkflow || editableBranchSet.size > 0;
   const branches: Row[] = detail.data.branches || [];
   const events: Row[] = detail.data.events || [];
@@ -4024,7 +4220,16 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
                     强停并放卡
                   </button>
                 ) : null}
-                <button type="button" className="button" disabled={busy} onClick={() => openModal({ kind: 'change_objective', baseVersion: Number(wf.objective_version || 1), reloadNonce: 0 })}>修改目标</button>
+                <button
+                  type="button"
+                  className="button"
+                  disabled={busy}
+                  data-testid="open-permissions-btn"
+                  title="配置群组成员的只读与问进展权限（修改目标可直接点击左侧任务目标卡片）"
+                  onClick={() => openModal({ kind: 'member_permissions' })}
+                >
+                  权限配置{Array.isArray(wf.member_permissions) && wf.member_permissions.length > 0 ? ` (${wf.member_permissions.length})` : ''}
+                </button>
                 {['running', 'paused'].includes(wf.status) && (
                   <>
                     <button
@@ -4111,6 +4316,14 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
                   前往独立监管发消息 →
                 </button>
               </>
+            ) : isMemberSideChat ? (
+              <span className="tuning-pill overlay" data-testid="wf-access-role-badge">
+                💬 只读 + 问进展权限 · 可查看进展、预览文件并向各分支侧聊提问
+              </span>
+            ) : isMemberReadOnly ? (
+              <span className="tuning-pill" data-testid="wf-access-role-badge">
+                👁️ 只读权限 · 仅可查看任务进展、日志与文件预览
+              </span>
             ) : (
               <span className="tuning-pill formal" data-testid="wf-access-role-badge">
                 👤 协作执行视角 · 仅可编辑归属子任务{ownedBranchKeys.length ? `（${ownedBranchKeys.join('、')}）` : '（待接收委派）'}
@@ -4665,7 +4878,7 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
           canManageWorkflow={canManageWorkflow}
           editableBranchKeys={editableBranchKeys}
           pendingDelegateBranchKeys={pendingDelegateBranchKeys}
-          isReadOnlyGraph={isOverseerOnly}
+          isReadOnlyGraph={isNonEditingObserver}
           onEditObjectivePool={canManageWorkflow ? () => openModal({ kind: 'change_objective', baseVersion: Number(wf.objective_version || 1), reloadNonce: 0 }) : undefined}
           onInspectBranch={b => { setInspectOpenDelegation(false); setInspectInitialTab('overview'); setInspectBranchKey(b.branch_key); }}
           onDelegateBranch={(canManageWorkflow || pendingDelegateBranchKeys.length > 0) ? b => { setInspectOpenDelegation(true); setInspectInitialTab('overview'); setInspectBranchKey(b.branch_key); } : undefined}
@@ -4750,8 +4963,8 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
           waiver_recorded: { label: '人工豁免', cls: 'warn' },
           force_closeout_started: { label: '强制封版收尾', cls: 'danger' },
           force_closeout_completed: { label: '强制封版结项', cls: 'overlay' },
-          context_rotation_scheduled: { label: '预约上下文瘦身', cls: 'warn' },
-          context_rotated: { label: '上下文瘦身轮换', cls: 'overlay' },
+          context_rotation_scheduled: { label: '预约原地压缩', cls: 'warn' },
+          context_rotated: { label: '原生 /compact 压缩', cls: 'overlay' },
           plateau_stop_suggested: { label: '平台期止损提醒', cls: 'warn' },
           plateau_alert_dismissed: { label: '确认继续探索', cls: 'formal' },
           cost_guard_updated: { label: '更新省Token策略', cls: 'formal' },
@@ -5056,7 +5269,7 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
                             <span className="muted mono" style={{ fontSize: '.74rem' }}>{chineseDate(d.created_at)}</span>
                           </div>
                           <div className="tuning-md">
-                            <MarkdownDocument source={String(d.markdown || '')} />
+                            <BranchMarkdownWithFileLinks source={String(d.markdown || '')} workflowId={wf.id} branchKey={String(d.branch_key || 'lead')} />
                           </div>
                         </div>
                       ))}
@@ -5067,7 +5280,7 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
 
               <article className="wb-report-doc tuning-md" data-testid="overall-progress-report-md">
                 {activeRep?.markdown ? (
-                  <MarkdownDocument source={String(activeRep.markdown)} />
+                  <BranchMarkdownWithFileLinks source={String(activeRep.markdown)} workflowId={wf.id} branchKey={String(activeRep.branch_key || 'lead')} />
                 ) : (
                   <Empty title="暂无整体进展汇报" description="主控或执行分支完成首轮按目标口径的实测后，此处将呈现完整报告。" />
                 )}
@@ -5215,7 +5428,7 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
                               {line.mono ? (
                                 <span>{line.text}</span>
                               ) : (
-                                <div className="tuning-md"><MarkdownDocument source={line.text} /></div>
+                                <div className="tuning-md"><BranchMarkdownWithFileLinks source={line.text} workflowId={wf.id} branchKey={String(ev.branch_key || 'lead')} /></div>
                               )}
                             </div>
                           ))}
@@ -5284,7 +5497,7 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
                   </div>
                   <div className="tuning-md" style={{ fontSize: '.84rem' }}>
                     <div className="wb-qa-role-tag"><b>求助/提问：</b></div>
-                    <MarkdownDocument source={String(w.question || '')} />
+                    <BranchMarkdownWithFileLinks source={String(w.question || '')} workflowId={wf.id} branchKey={String(w.from_branch || 'lead')} />
                     {Array.isArray(wMeta.attempted_fixes) && wMeta.attempted_fixes.length > 0 && (
                       <div style={{ marginTop: 6, padding: '6px 10px', borderRadius: 8, background: 'var(--surface-2, rgba(127,127,127,0.08))', fontSize: '.8rem' }}>
                         <b>已尝试的自主修复方案（{wMeta.attempted_fixes.length} 项）：</b>
@@ -5299,7 +5512,7 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
                   {w.answer ? (
                     <div className="muted tuning-md" style={{ fontSize: '.82rem', display: 'grid', gap: 4 }}>
                       <div className="wb-qa-role-tag"><b>答复 ({w.answered_by})：</b></div>
-                      <MarkdownDocument source={String(w.answer || '')} />
+                      <BranchMarkdownWithFileLinks source={String(w.answer || '')} workflowId={wf.id} branchKey={String(w.to_branch && w.to_branch !== 'human' ? w.to_branch : 'lead')} />
                       {artRefs.length > 0 && (
                         <div className="tuning-tags">
                           {artRefs.map((ref, idx) => <span key={idx} className="tuning-pill overlay mono">📎 {ref}</span>)}
@@ -5391,7 +5604,7 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
                       {line.mono ? (
                         <span>{line.text}</span>
                       ) : (
-                        <div className="tuning-md"><MarkdownDocument source={line.text} /></div>
+                        <div className="tuning-md"><BranchMarkdownWithFileLinks source={line.text} workflowId={wf.id} branchKey={String(ev.branch_key || 'lead')} /></div>
                       )}
                     </div>
                   ))}
@@ -5784,10 +5997,35 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
         );
       })()}
 
+      {modal?.kind === 'member_permissions' && (
+        <TuningModal
+          title={`🔐 任务成员权限配置（TASK-${wf.task_number}）`}
+          ariaLabel="任务成员权限配置"
+          className="modal-wide"
+          onClose={() => openModal(null)}
+        >
+          <WorkflowMemberPermissionsForm
+            wf={wf}
+            branches={branches}
+            overseers={overseers}
+            members={detail.data.members || []}
+            busy={busy}
+            onCancel={() => openModal(null)}
+            onSave={async (permissions) => {
+              await runControl(
+                { action: 'update_member_permissions', permissions },
+                `权限配置已保存（已向 ${permissions.length} 位其他成员开放访问权限）`,
+              );
+              openModal(null);
+            }}
+          />
+        </TuningModal>
+      )}
+
       {modal?.kind === 'cost_guard' && (() => {
         const cg = wf.cost_guard || {
           auto_rotate_context: true,
-          context_rotate_threshold: 180000,
+          context_rotate_threshold: 450000,
           plateau_alert_enabled: true,
           plateau_window_exps: 6,
           plateau_min_gain_pct: 2.0,
@@ -5807,7 +6045,7 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
                 e.preventDefault();
                 const fd = new FormData(e.currentTarget);
                 const autoRotate = fd.get('auto_rotate_context') === 'on';
-                const ctxK = Math.max(0, Math.min(1000, Number(fd.get('context_rotate_k') || 180)));
+                const ctxK = Math.max(0, Math.min(1000, Number(fd.get('context_rotate_k') || 450)));
                 const plateauOn = fd.get('plateau_alert_enabled') === 'on';
                 const winExps = Math.max(3, Math.min(50, Number(fd.get('plateau_window_exps') || 6)));
                 const minGain = Math.max(0, Math.min(100, Number(fd.get('plateau_min_gain_pct') || 2)));
@@ -5830,10 +6068,10 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
               <div className="am-modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                 <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '.84rem', fontWeight: 600 }}>
                   <input type="checkbox" name="auto_rotate_context" defaultChecked={cg.auto_rotate_context !== false} data-testid="cg-auto-rotate" />
-                  <span>开启长上下文自动瘦身轮换（分支每轮结束 idle 且上下文超阈时，下轮自动切洁净新会话）</span>
+                  <span>开启原生会话自动压缩（分支本轮 idle 且上下文超阈时，在原会话原地执行 /compact，绝不新增临时会话）</span>
                 </label>
-                <Field label="上下文自动轮换阈值（单位：K tokens，建议 150–200K；填 0 表示关闭）">
-                  <input type="number" name="context_rotate_k" min={0} max={1000} step={10} defaultValue={Math.round(Number(cg.context_rotate_threshold ?? 180000) / 1000)} data-testid="cg-ctx-k" />
+                <Field label="原地压缩触发阈值（单位：K tokens，默认 450K，建议 400–500K；填 0 表示关闭）">
+                  <input type="number" name="context_rotate_k" min={0} max={1000} step={10} defaultValue={Math.round(Number(cg.context_rotate_threshold ?? 450000) / 1000)} data-testid="cg-ctx-k" />
                 </Field>
                 <hr style={{ border: 0, borderTop: '1px solid #e2e8f0', margin: '2px 0' }} />
                 <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '.84rem', fontWeight: 600 }}>

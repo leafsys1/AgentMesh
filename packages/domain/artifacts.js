@@ -267,8 +267,31 @@ async function artifactBody(row) {
 export async function download(cx,actor,id,preview=false) {
   const row=await authorizedArtifact(cx,actor,id);
   if(preview) {
-    ensure(row.kind==='inline_text','PREVIEW_UNAVAILABLE','此产物可通过下载或原始链接访问',409);
-    return {id:row.id,filename:row.filename,content:row.inline_text,mime:row.mime,sha256:row.sha256};
+    if(row.kind==='inline_text') {
+      return {id:row.id,filename:row.filename,content:row.inline_text,mime:row.mime,sha256:row.sha256};
+    }
+    if(row.kind==='object') {
+      const ext=path.extname(String(row.filename||'').toLowerCase());
+      const mime=String(row.mime||'').toLowerCase();
+      const maybeText=mime.startsWith('text/')||['application/json','application/yaml','application/xml','application/javascript','application/x-ndjson'].includes(mime)
+        ||['.md','.markdown','.txt','.log','.json','.jsonl','.yaml','.yml','.toml','.ini','.cfg','.conf','.csv','.tsv','.xml','.html','.htm','.py','.js','.mjs','.cjs','.ts','.tsx','.jsx','.sh','.bash','.c','.cc','.cpp','.h','.hpp','.cu','.rs','.go','.java','.sql','.diff','.patch'].includes(ext);
+      if(maybeText) {
+        const limit=262144;
+        const totalBytes=Number(row.bytes||0);
+        const file=await open(await storedPath(row),'r');
+        try {
+          const readLen=Math.min(totalBytes,limit);
+          const {buffer,bytesRead}=await file.read({buffer:Buffer.alloc(readLen)});
+          const slice=buffer.subarray(0,bytesRead);
+          if(!slice.includes(0)) {
+            const truncated=totalBytes>limit;
+            const content=new TextDecoder('utf-8',{fatal:false}).decode(slice,{stream:truncated});
+            return {id:row.id,filename:row.filename,content,mime:row.mime,sha256:row.sha256,bytes:totalBytes,truncated};
+          }
+        } finally { await file.close(); }
+      }
+    }
+    ensure(false,'PREVIEW_UNAVAILABLE','此产物可通过下载或原始链接访问',409);
   }
   return {row,body:await artifactBody(row)};
 }

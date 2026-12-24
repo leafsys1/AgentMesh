@@ -25,3 +25,18 @@
 .agent-state.ready{color:#286848}
 .agent-state.waiting{color:#815719}
 .agent-state.failed{color:#9b3e29}
+
+.agent-pill-standalone{background:#f1ecff;color:#4f37b8;border-color:#d8cdf9}
+.agent-pill-direct{background:#e8f6ee;color:#1f6a43;border-color:#bfe3cd}
+.agent-check-row{display:flex;align-items:flex-start;gap:9px;padding:10px 12px;border:1px solid #e4def4;border-radius:10px;background:#faf9fe;cursor:pointer}
+.agent-check-row.disabled{opacity:.68;cursor:not-allowed}
+.agent-check-row input[type="checkbox"]{margin-top:3px;flex:none;width:15px;height:15px;accent-color:#5b45d6}
+.agent-check-row span{display:grid;gap:3px;min-width:0}
+.agent-check-row strong{font-size:.86rem;color:#241d40}
+.agent-check-row small{font-size:.78rem;line-height:1.45;color:var(--muted)}
+.agent-managed-url-box{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 12px;padding:10px 12px;border:1px solid #e3dcf4;border-radius:10px;background:#f7f5fc}
+.agent-managed-url-meta{display:grid;gap:3px;min-width:0}
+.agent-managed-label{font-size:.76rem;font-weight:600;color:var(--muted)}
+.agent-managed-url-meta code{font-size:.8rem;color:#2c2252;word-break:break-all}
+.agent-managed-url-btns{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap}
+.agent-receipt-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:6px}

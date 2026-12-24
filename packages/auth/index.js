@@ -181,7 +181,7 @@ export async function resetMemberPassword(actor,target,next) {
 
 export const adminMailConfigured=()=>Boolean(process.env.HUB_ADMIN_SMTP_URL&&process.env.HUB_ADMIN_SMTP_FROM);
 
-async function emailPassword(target,email,password) {
+export async function sendAdminMail({to,subject,text,errorCode='ADMIN_MAIL_FAILED',errorMessage='发件失败，请检查收件邮箱和发件服务。'}) {
   let transport;
   try {
     const endpoint=new URL(process.env.HUB_ADMIN_SMTP_URL);
@@ -190,17 +190,25 @@ async function emailPassword(target,email,password) {
       auth:endpoint.username?{user:decodeURIComponent(endpoint.username),pass:decodeURIComponent(endpoint.password)}:undefined,
       connectionTimeout:8000,greetingTimeout:8000,socketTimeout:12000,
     });
-    const loginUrl=new URL('/',process.env.HUB_MCP_URL||'https://mcp.leafs.dpdns.org:8899/mcp');
-    const sent=await transport.sendMail({from:process.env.HUB_ADMIN_SMTP_FROM,to:email,
-      subject:'AgentMesh 组织密码已重置',
-      text:`账号 ${target}\n新密码 ${password}\n\n请登录 ${loginUrl.href} 并修改组织密码。`,
-    });
-    ensure(sent.accepted.length===1,'PASSWORD_EMAIL_FAILED','邮件未被接受，密码未修改',502);
-  } catch {
-    throw new HubError('PASSWORD_EMAIL_FAILED','发件失败，账号设置未保存。请检查成员邮箱和发件服务。',502);
+    const sent=await transport.sendMail({from:process.env.HUB_ADMIN_SMTP_FROM,to,subject,text});
+    ensure(sent.accepted.length===1,errorCode,errorMessage,502);
+  } catch(error) {
+    if(error instanceof HubError) throw error;
+    throw new HubError(errorCode,errorMessage,502);
   } finally {
     transport?.close();
   }
+}
+
+async function emailPassword(target,email,password) {
+  const loginUrl=new URL('/',process.env.HUB_MCP_URL||'https://mcp.leafs.dpdns.org:8899/mcp');
+  await sendAdminMail({
+    to:email,
+    subject:'AgentMesh 组织密码已重置',
+    text:`账号 ${target}\n新密码 ${password}\n\n请登录 ${loginUrl.href} 并修改组织密码。`,
+    errorCode:'PASSWORD_EMAIL_FAILED',
+    errorMessage:'发件失败，账号设置未保存。请检查成员邮箱和发件服务。',
+  });
 }
 
 export async function updateMemberSettings(actor,target,update) {
