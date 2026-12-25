@@ -414,7 +414,7 @@ export const tools = {
     }),
   },
   tuning_terminate_branch: {
-    desc: '【主控终止/剪枝子任务】当某子任务或分裂分支达成可验证终止条件（converged）、已被其他分支解决（pruned_redundant）、无收益（pruned_no_progress）或需中止（aborted）时安全终止。严禁省略 outcome 默许为 converged；终止唯一剩余主干前必须已有可接手执行分支、可验证成果或人工显式授权。',
+    desc: '【主控终止/剪枝动态分裂子分片】仅允许主控自由剪枝自己通过 tuning_split_branch 动态分裂出的临时子分片（parent_branch_key != null）。严禁主控以 pruned_redundant / pruned_no_progress / aborted 擅自剪枝或取消负责人明确配置的一级主干子任务（parent_branch_key == null）；一级主干分支仅在自身目标全部真机实测通过并附带非诊断性证据后才可标记 outcome="converged"，后端对此实施硬拦截。',
     schema: object({
       ...req,
       workflow_id: id,

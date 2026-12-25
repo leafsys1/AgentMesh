@@ -867,8 +867,10 @@ export function buildDefaultOrchestrationRules({ taskNumber = null, title = '', 
     '     (c) **主动修复与多路径绕行**：改配置、调容器参数、打源码补丁、建隔离依赖、换镜像/工具链、拆不占卡/少卡子任务先推进离线分析与编译打包，绝不把整条协作链堵死在单点；',
     '     (d) **强制换假设（禁止机械复读）**：同一假设或同一套命令失败 ≥ 2 次后，**严禁**原样换机器或换参数复读——必须推翻当前假设、切换**本质不同**的维度排查，或由主控派洁净上下文分片独立破局。',
     '   - **人工确认仅作最后底线（严禁把运维/选机/内部权限甩给人类）**：工程、环境、容器、依赖、代码、选空机、换机避让、从私有仓库 `docker pull` 拉镜像、纯 CPU 核验、重启与脚本内部权限校验一律由主控与子任务自主解决！**严禁**以「找机位/协调时间窗/无现成预装镜像/缺少官方控制面写入审批接口/请确认能否跑一次」为由升级问人类！仅当穷尽 ≥ 2 种本质不同方案后，确属**必须改动最终业务目标或验收阈值、花费额外外部预算/新增池外资源、或全部可行路径物理穷尽**时，才允许调用 `tuning_ask(from_branch="lead", to_branch="human", kind="escalation", ...)`，且**必须用负责人 5 秒能看懂的三段大白话格式**（严禁堆砌脚本名/文件代号/SHA/事件号黑话）：`【卡在哪】`（1–2 句白话）+ `【可选方案】`（方案 A / 方案 B 及影响）+ `【主控建议】`（推荐项及未回复时的默认推进策略）。',
-    '2. 【算力池自主择优调度与定时等卡唤醒（严禁画地为牢、严禁自设红线）】',
-    '   - 候选算力池全部机器（除任务目标明确点名排除的节点外）均已整池授权自由切机、择优调度，实机可用性以现场 `npu-smi` / 实时空卡探针为准。**严禁画地为牢与自设苛刻红线**：不得要求“本机必须已预装好现成镜像+现成权重+零历史标记的完美机器”才肯开工；遇到单机避让、被占或缺少某镜像时，主控和子任务拥有完全自主权直接切换到池内其他空闲机，自行从私有 DockerHub `docker pull` 镜像并在机上核查复用权重。',
+    '2. 【算力池自主择优调度、空白机开箱即用与定时等卡唤醒（严禁画地为牢、严禁有卡派无卡）】',
+    '   - 候选算力池全部机器（除任务目标明确点名排除的节点外）均已整池授权自由切机、择优调度，实机可用性以 `tuning_status.live_candidate_pool` 及现场 `npu-smi` 为准。',
+    '   - **空白空闲机开箱即用铁律（严禁因缺少目录/脚本/镜像拒用空闲机！）**：候选池内任何 16/16 空闲（或仅 0-Die 无计算占位）机器都是**立即可用的合法算力机**！**绝不允许**以「该机上还没有建立本任务目录、缺少启动或测试脚本、未预装某版本镜像、缺少缓存」为由将其判为不可用或宣称「没有可用单机/双机」！拿到空闲机后，子任务必须在 5 分钟内自主初始化：(a) `mkdir -p` 建本任务隔离目录；(b) `scp`/`rsync` 从本地工作区或同池节点同步脚本与补丁；(c) 若本机缺镜像，立刻从私有仓库 `dockerhub.leafs.dpdns.org:8899` 拉取或直接从同池已有该镜像的节点通过 `docker save | ssh ... docker load` 内网高速搬运；(d) 核实模型权重路径后立刻启动实测。',
+    '   - **有卡必上卡铁律（禁止满池空卡时连续派发纯无卡离线活）**：只要候选池存在 ≥ 1 台空闲整机（单机任务）或 ≥ 2 台空闲整机（PD 双机任务），且对应分支存在待真机验证的缺陷、补丁、融合优化或双机联调，主控**必须优先分配空闲机并派发真机实测任务**，严禁连续多轮只派静态代码核对、离线清单盘点或零卡空转！',
     '   - **严禁自造软件门禁阻塞任务**：不得在工作流内部自行发明“无官方控制面审批接口即自动阻断写入/执行”之类的防御门禁并向人工请示操作授权；在工作流和候选池既定授权内直接推进真机实验与整改。',
     '   - **没卡不问人，有卡立刻派**：当候选池确实全满无空卡时，**不要向人类发确认请求**，平台后台会自动每 5 分钟定时确认候选池空卡状态，一旦有空闲机器/卡位释放会第一时间自动唤醒主控继续派卡；只要候选池存在空闲机器，主控必须立即择优派发子任务开跑，绝不干等。',
     '   - 区分真实计算 vs 恶意占卡/空占：仅他人正在运行真实高算力推理/训练的卡位严格避让；若某节点仅有 0 号 Die（或极个别 Die）被无计算空转/`warm`/`sleep` 进程占位、其余卡空闲，可直接投入使用。',
@@ -879,7 +881,7 @@ export function buildDefaultOrchestrationRules({ taskNumber = null, title = '', 
     '4. 【主控积极破局编排 + 少卡/零卡优先动态分裂 + 防互踩及时剪枝】',
     '   - 主控 `lead` 是**积极的技术总监与破局统筹者**（不亲自抢子任务实机编码/跑卡活，也**绝不做被动传话筒**）：当子任务报错或连续无进展时，主控必须**主动质疑其前提假设**、要求对照一手日志与正常样本、指令切换到本质不同的修复方向，必要时通过 `tuning_split_branch` 派发全新洁净上下文分片独立攻关破局。',
     '   - 择优开跑与优先分裂少卡/零卡任务：需要并行提速或整机暂忙时，优先把不占卡任务（源码分析、离线审计、编译打包、日志复算、方案与补丁设计）或仅需 4-Die / 8-Die 的轻量任务（算子单测、子图验证、micro-bench）分裂并发推进，把稀缺完整整机留给整模服务压测。',
-    '   - 每个分裂子任务必须定义正交独占范围（`scope_contract`）与明确终止条件（`termination_criteria`），禁止重复干活与互抢同卡；达成条件、被替代或无收益时主控调用 `tuning_terminate_branch` 及时剪枝省 Token。**严禁剪枝终止最后一个主干执行分支**。',
+    '   - 每个分裂子任务必须定义正交独占范围（`scope_contract`）与明确终止条件（`termination_criteria`），禁止重复干活与互抢同卡；**仅主控通过 `tuning_split_branch` 动态分裂出的临时子分片（`parent_branch_key != null`）**才允许主控自主调用 `tuning_terminate_branch` 剪枝省 Token。**铁律：严禁主控擅自剪枝或取消负责人明确配置的一级主干子任务（如 A/B/C/D 等 `parent_branch_key == null`）**，在一级主干目标未取得完整真机实测与合入验证前必须保持其活跃推进，平台后端对此实施硬拦截！',
     '   - 子任务容器若受网络/私有仓/镜像拉取限制，立即调用 `tuning_ask(kind="resource_fetch"|"network_blocked", to_branch="lead")` 请主控代取回传，绝不空转卡死。',
     '5. 【规范 7 段 Markdown 汇报格式、主控必报检查点与全自主收尾】',
     '   - 严禁编造或跨口径混比指标。主控 `lead` 每完成阶段调度汇总/关键裁决、以及各子任务每完成一轮诊断/实测/优化，**必须调用 `tuning_report_milestone` 上报进展**（自动同步至「整体进展汇报」与原生 `团队任务 > TASK-N > 进展`）。',
@@ -3346,6 +3348,59 @@ async function assertCanTerminateOrCancelBranchTx(cx, workflow, b, { outcome = '
     return true;
   });
   const isSoleExecutableTrunk = !b.parent_branch_key && realExecutableSuccessors.length === 0;
+  const isUserPrimaryBranch = !b.parent_branch_key && b.role !== 'master' && b.track !== 'lead';
+  const isAutonomousMcpCall = actor?.source !== 'web' && !forceManual;
+
+  // Hard Guard (1.3.163): Lead via MCP MUST NEVER unilaterally prune/cancel ANY user-configured top-level primary branch (parent_branch_key IS NULL)!
+  // Only lead-spawned child shards (parent_branch_key != null) may be freely pruned; user primary branches require either genuine verified convergence or explicit human action on Web UI.
+  if (isUserPrimaryBranch && isAutonomousMcpCall) {
+    if (outcome !== 'converged') {
+      ensure(
+        false,
+        'PRIMARY_BRANCH_PRUNE_FORBIDDEN',
+        `【已拦截 · 严禁主控擅自剪枝/终止用户配置的一级主干子任务】分支「${b.branch_key}」（${b.title || b.branch_key}）是负责人明确配置的一级主干分支（非主控通过 tuning_split_branch 动态分裂出的临时子分片），禁止以「${outcome}」单方面剪枝或取消！若当前缺机位或需调整执行顺序，请改派其他空闲机继续推进或暂缓新单；仅当该分支目标已取得完整真机实测达标后才可标记 outcome="converged"，或由负责人本人在工作台手动操作。`,
+        409,
+        { branch_key: b.branch_key, is_primary_branch: true, outcome },
+      );
+    }
+    const incompleteDisclaimerRe = /(?:未获合入|未合入|未获服务挂接|不表示\s*NPU\s*通过|未实测|尚未验证|尚未证实|离线候选|仅剪枝|未完成|无实机|未通过|报错|失败|卡死|阻塞|not verified|unmerged|aborted)/i;
+    const reasonDisclaimsCompletion = incompleteDisclaimerRe.test(String(reason || ''));
+    const hasPrimaryVerifiedExp = Boolean(await one(
+      `SELECT id FROM tuning_experiments
+       WHERE workflow_id=$1 AND branch_key=$2 AND objective_version=$3
+         AND stale_for_objective=false AND accuracy_ok=true
+       LIMIT 1`,
+      [workflow.id, b.branch_key, Number(workflow.objective_version || 1)],
+      cx,
+    ));
+    const primaryMsRows = await many(
+      `SELECT detail_json
+       FROM tuning_events
+       WHERE workflow_id=$1 AND branch_key=$2 AND kind='milestone'
+         AND COALESCE((detail_json->>'objective_version')::int, $3) = $3
+         AND COALESCE((detail_json->>'has_real_progress')::boolean, false) = true
+         AND COALESCE((detail_json->>'diagnostic_only')::boolean, false) = false
+         AND COALESCE(detail_json->>'evidence_ref', '') <> ''
+       ORDER BY id DESC LIMIT 12`,
+      [workflow.id, b.branch_key, Number(workflow.objective_version || 1)],
+      cx,
+    );
+    const hasPrimaryNonDiagPass = primaryMsRows.some(r => {
+      const dj = r.detail_json || {};
+      if (dj.metric?.accuracy_ok === false || dj.evidence_exit_nonzero === true || dj.contradiction_reason) return false;
+      const sum = String(dj.summary || '');
+      if (/(?:尚未改动代码|尚未修复|未完成修复|未通过|回归失败|测试失败|校验失败|报错退出)/i.test(sum)) return false;
+      return dj.metric?.accuracy_ok === true || dj.evidence_exit_zero === true || /(?:实测通过|真机通过|已合入|回归通过|验证通过|全部通过|验收通过|verified|passed)/i.test(sum);
+    });
+    ensure(
+      !reasonDisclaimsCompletion && (hasPrimaryVerifiedExp || hasPrimaryNonDiagPass),
+      'PRIMARY_BRANCH_CONVERGENCE_INCOMPLETE',
+      `【已拦截 · 一级主干子任务尚未完成真机验证，禁止标记收束】分支「${b.branch_key}」（${b.title || b.branch_key}）为用户配置的一级主干分支，但当前缺少本目标版本（v${workflow.objective_version}）的非诊断性真机通过证据（或终止说明中包含“未合入/未通过/离线候选”等未完成声明）。请继续安排空闲真机完成验证与合入，切勿草率结束一级主干任务！`,
+      409,
+      { branch_key: b.branch_key, is_primary_branch: true, outcome, reason_disclaims_completion: reasonDisclaimsCompletion },
+    );
+  }
+
   if (!isSoleExecutableTrunk || forceManual) return { isSoleExecutableTrunk, realExecutableSuccessors };
 
   if (outcome === 'converged') {
@@ -4730,7 +4785,7 @@ function buildOverlayBrief(workflow, taskNumber, branch, extra = {}, allBranches
       '=== 【主控零代码纯编排与并行分裂铁律（最高优先级，覆盖一切执行型 Skill 步骤）】 ===',
       `1. 本工作流已配备 ${workerBranches.length} 个独立子任务执行器（见下方清单）。你作为主控（lead）严禁亲自 SSH 登录算力机、占卡、拉起推理容器、运行压测或编写/修改框架与算子源码！（仅当子任务因网络/私有仓受限通过 resource_fetch 求助时，主控可做只读代取中转并回复 tuning_answer，绝不借机接管实机实验。）`,
       '2. 自主合理分裂并行任务：对于允许分裂（allow_split=true）的父子任务，可按正交维度（如不同档位/不同瓶颈模块/框架 vs 算子）调用 `tuning_split_branch(workflow_id, parent_branch_key, shards=[{title, scope_contract, termination_criteria, preferred_servers, prompt}])` 动态拆分为并行子任务（严禁超 max_splits，严禁两个子任务干重复活或抢同一台卡），系统会自动在「主负责人 + 所有已接受备选委派人」之间均分派发！',
-      '3. 日常派活与及时终止：通过 `tuning_dispatch_branch` 下发指令、`tuning_status` 跟踪进度；一旦某分裂子任务达成 `termination_criteria`、被其他分支从根因解决（冗余）、或连续无进展，立即调用 `tuning_terminate_branch` 剪枝释放卡位与省 Token！',
+      '3. 日常派活与仅剪枝动态子分片：通过 `tuning_dispatch_branch` 下发指令、`tuning_status` 跟踪进度（务必查看 `live_candidate_pool` 实时空闲整机清单，有空机立刻上卡实测，空白机直接建目录+传脚本+拉/传镜像开跑）；仅对你自己通过 `tuning_split_branch` 分裂出的临时子分片（`parent_branch_key != null`）可调用 `tuning_terminate_branch` 剪枝省 Token，严禁擅自剪枝或取消用户配置的一级主干分支！',
       '4. 主控必须立刻仲裁的 4 类条件：(a) 子任务间文件/卡位/结论冲突；(b) 子任务发出 `resource_fetch` / `network_blocked` 求助需代取中转；(c) 独立监管开出 `blocker` 或未闭环 `warning`；(d) 某分支连续 K 轮无收益或命中终止条件。',
       '5. 若目标子任务仍处于「待同事接收」，请先完成方案拆解并等待同事接收（同事接收后系统自动唤醒主控），严禁主控自己下场抢活！',
       `6. 【主控必报阶段检查点】：每完成一轮多分支汇总、关键指标对比、重大裁决或方案收敛，主控必须调用 \`tuning_report_milestone(workflow_id="${workflow.id}", branch_key="lead", run_label="<阶段名>", summary="<按 7 段规范 Markdown 汇总：最新测量数据表格/相比上一轮提升/距离目标差距/各分支算力机位与落盘路径/根因与发现/证据与复现清单/下一步计划>")\`，系统将自动同步至「整体进展汇报」与原生 \`团队任务 > TASK-${taskNumber} > 进展\`！`,
@@ -6981,75 +7036,145 @@ export async function listWorkflows(actor) {
 
 export async function getDynamicResourcePool(cx = db, actor = null) {
   await ensureTuningSchema();
-  const resRows = await many(
-    `SELECT id, label, node, cards, tags, verification, checked_at
-     FROM resources
-     ORDER BY label ASC`,
-    [],
-    cx,
-  );
-  const live = await many(
-    `SELECT l.*, w.title AS workflow_title, t.number AS task_number
-     FROM tuning_leases l
-     JOIN tuning_workflows w ON w.id = l.workflow_id
-     JOIN tasks t ON t.id = w.task_id
-     WHERE l.state IN ('active','stopping','quarantined') AND w.status NOT IN ('completed','aborted')
-     ORDER BY l.server_id, l.die_id`,
-    [],
-    cx,
-  );
-  const history = await many(
-    `SELECT l.id, l.workflow_id, t.number AS task_number, w.title AS workflow_title,
-            l.branch_key, l.server_id, l.die_id, l.state, l.updated_at
-     FROM tuning_leases l
-     JOIN tuning_workflows w ON w.id = l.workflow_id
-     JOIN tasks t ON t.id = w.task_id
-     WHERE l.state IN ('released','preempted')
-     ORDER BY l.updated_at DESC LIMIT 40`,
-    [],
-    cx,
-  );
+  const [resRows, probedCardRows, live, history] = await Promise.all([
+    many(
+      `SELECT id, label, node, ip_address, cards, tags, verification, checked_at, health_state, health_checked_at
+       FROM resources
+       ORDER BY label ASC`,
+      [],
+      cx,
+    ),
+    many(
+      `SELECT resource_id, card, state, aicore, hbm_used_mb, hbm_total_mb, sampled_at
+       FROM resource_cards
+       ORDER BY resource_id, card`,
+      [],
+      cx,
+    ).catch(() => []),
+    many(
+      `SELECT l.*, w.title AS workflow_title, t.number AS task_number
+       FROM tuning_leases l
+       JOIN tuning_workflows w ON w.id = l.workflow_id
+       JOIN tasks t ON t.id = w.task_id
+       WHERE l.state IN ('active','stopping','quarantined') AND w.status NOT IN ('completed','aborted')
+       ORDER BY l.server_id, l.die_id`,
+      [],
+      cx,
+    ),
+    many(
+      `SELECT l.id, l.workflow_id, t.number AS task_number, w.title AS workflow_title,
+              l.branch_key, l.server_id, l.die_id, l.state, l.updated_at
+       FROM tuning_leases l
+       JOIN tuning_workflows w ON w.id = l.workflow_id
+       JOIN tasks t ON t.id = w.task_id
+       WHERE l.state IN ('released','preempted')
+       ORDER BY l.updated_at DESC LIMIT 40`,
+      [],
+      cx,
+    ),
+  ]);
+  const cardsByResId = new Map();
+  for (const row of probedCardRows) {
+    if (!cardsByResId.has(row.resource_id)) cardsByResId.set(row.resource_id, []);
+    cardsByResId.get(row.resource_id).push(row);
+  }
   const leaseMap = new Map(live.map(l => [`${l.server_id}:${l.die_id}`, l]));
   const die_pool = [];
   const resources = [];
   for (const r of resRows) {
     const chip = chipFromTags(r.tags, r.node, r.label);
-    // J07: Respect explicitly empty accelerator card list (e.g., CPU-only hosts) — never invent 8 fake NPU cards!
-    const cards = Array.isArray(r.cards) ? r.cards : ['0', '1', '2', '3', '4', '5', '6', '7'];
-    let busyCount = 0;
-    const slotList = cards.map((c, idx) => {
-      const die = parseCardDie(c, idx);
-      const lease = leaseMap.get(`${r.node}:${die}`);
-      if (lease) busyCount++;
-      const slot = {
-        resource_id: r.id,
-        resource_label: r.label,
-        server: r.node,
-        chip,
-        die,
-        state: lease ? lease.state : 'idle',
-        workflow_id: lease?.workflow_id || null,
-        task_number: lease?.task_number || null,
-        workflow_title: lease?.workflow_title || null,
-        branch_key: lease?.branch_key || null,
-        generation: lease?.generation || 0,
-        expires_at: lease?.expires_at || null,
-      };
-      die_pool.push(slot);
-      return slot;
-    });
+    const serverKey = String(r.label || r.ip_address || r.node || r.id).trim();
+    const probed = cardsByResId.get(r.id) || [];
+    let slotList = [];
+    let computingCount = 0;
+    let allocatedCount = 0;
+    let idleCount = 0;
+    let nonIdleDies = [];
+    if (probed.length > 0) {
+      const sortedProbed = [...probed].sort((a, b) => parseCardDie(a.card, 0) - parseCardDie(b.card, 0));
+      slotList = sortedProbed.map((pc, idx) => {
+        const die = parseCardDie(pc.card, idx);
+        const lease = leaseMap.get(`${serverKey}:${die}`) || leaseMap.get(`${r.node}:${die}`) || (r.ip_address ? leaseMap.get(`${r.ip_address}:${die}`) : null) || null;
+        const hwState = String(pc.state || 'unknown').toLowerCase();
+        const isHwIdle = hwState === 'idle' || hwState === 'available' || hwState === 'free';
+        if (hwState === 'computing') computingCount++;
+        else if (hwState === 'allocated') allocatedCount++;
+        const effectiveState = lease
+          ? lease.state
+          : isHwIdle
+            ? 'idle'
+            : (hwState === 'computing' ? 'external_computing' : hwState === 'allocated' ? 'external_allocated' : 'external_busy');
+        if (effectiveState === 'idle') idleCount++;
+        else nonIdleDies.push(die);
+        const slot = {
+          resource_id: r.id,
+          resource_label: r.label,
+          server: serverKey,
+          server_node: r.node,
+          chip,
+          die,
+          hardware_state: hwState,
+          state: effectiveState,
+          workflow_id: lease?.workflow_id || null,
+          task_number: lease?.task_number || null,
+          workflow_title: lease?.workflow_title || null,
+          branch_key: lease?.branch_key || null,
+          generation: lease?.generation || 0,
+          expires_at: lease?.expires_at || null,
+        };
+        die_pool.push(slot);
+        return slot;
+      });
+    } else {
+      // J07: Respect explicitly empty accelerator card list (e.g., CPU-only hosts) — never invent 8 fake NPU cards!
+      const cards = Array.isArray(r.cards) ? r.cards : ['0', '1', '2', '3', '4', '5', '6', '7'];
+      slotList = cards.map((c, idx) => {
+        const die = parseCardDie(c, idx);
+        const lease = leaseMap.get(`${serverKey}:${die}`) || leaseMap.get(`${r.node}:${die}`) || null;
+        const effectiveState = lease ? lease.state : 'idle';
+        if (effectiveState === 'idle') idleCount++;
+        else nonIdleDies.push(die);
+        const slot = {
+          resource_id: r.id,
+          resource_label: r.label,
+          server: serverKey,
+          server_node: r.node,
+          chip,
+          die,
+          hardware_state: effectiveState === 'idle' ? 'idle' : 'allocated',
+          state: effectiveState,
+          workflow_id: lease?.workflow_id || null,
+          task_number: lease?.task_number || null,
+          workflow_title: lease?.workflow_title || null,
+          branch_key: lease?.branch_key || null,
+          generation: lease?.generation || 0,
+          expires_at: lease?.expires_at || null,
+        };
+        die_pool.push(slot);
+        return slot;
+      });
+    }
+    const totalDies = slotList.length;
+    const busyCount = totalDies - idleCount;
+    const die0OnlyIdleSquat = Boolean(totalDies >= 8 && idleCount === totalDies - 1 && computingCount === 0 && allocatedCount === 1 && nonIdleDies.length === 1 && nonIdleDies[0] === 0);
     resources.push({
       id: r.id,
       label: r.label,
       node: r.node,
+      ip_address: r.ip_address || null,
       chip,
-      cards,
+      cards: probed.length > 0 ? slotList.map(s => String(s.die)) : (Array.isArray(r.cards) ? r.cards : []),
       tags: r.tags || [],
       verification: r.verification,
-      checked_at: r.checked_at,
-      total_dies: slotList.length,
+      checked_at: r.health_checked_at || r.checked_at,
+      health_state: r.health_state || null,
+      total_dies: totalDies,
       busy_dies: busyCount,
-      idle_dies: slotList.length - busyCount,
+      idle_dies: idleCount,
+      computing_dies: computingCount,
+      allocated_dies: allocatedCount,
+      die0_only_idle_squat: die0OnlyIdleSquat,
+      usable_full_node: (totalDies > 0 && idleCount === totalDies) || die0OnlyIdleSquat,
     });
   }
   const out = { die_pool, resources, lease_history: history };
@@ -7527,12 +7652,19 @@ export async function getWorkflowDetail(actor, workflowId) {
         && ['open', 'acknowledged'].includes(f.status),
     );
     const progressReport = buildWorkflowProgressReport(workflowWithLedger, hydratedBranches, sanitizedEvents, experiments, goalEval);
+    const liveCandidatePool = await inspectWorkflowCandidatePoolAvailability(cx, workflow).catch(() => null);
 
     return {
       workflow: workflowWithLedger,
       permissions: workflow._permissions,
       token_ledger: tokenLedger,
       progress_report: progressReport,
+      live_candidate_pool: liveCandidatePool ? {
+        ...liveCandidatePool,
+        bootstrap_reminder: liveCandidatePool.full_idle_nodes.length > 0
+          ? `当前候选池有 ${liveCandidatePool.full_idle_nodes.length} 台整机空闲可直接投入单机/PD双机实测（${liveCandidatePool.full_idle_nodes.map(n => n.label).join('、')}）。空白空闲机直接 mkdir 建隔离目录 + scp 同步脚本 + 私库 docker pull 或同池 docker save|ssh docker load 传镜像即可立即开跑，严禁以缺目录/缺脚本/缺镜像为由拒用空机或连续派发无卡任务！`
+          : '当前候选池暂无整机空闲节点，可优先推进轻量/部分空闲节点任务，平台每 5 分钟自动巡检空卡并在释放后唤醒主控。',
+      } : null,
       branches: hydratedBranches,
       leases,
       events: sanitizedEvents,
@@ -8654,7 +8786,8 @@ export async function dispatchBranchFromMcp(actor, workflowId, rawInput) {
     const wf = await requireWorkflowAccess(cx, actor, workflowId, { write: true });
     await assertControlActionPermissionTx(cx, actor, wf, 'dispatch_dsh', { branch_key: branchKey });
     return one(
-      `SELECT w.objective_version, b.epoch, b.delegation_status, b.delegation_json, b.status
+      `SELECT w.objective_version, b.epoch, b.delegation_status, b.delegation_json, b.status,
+              b.harness, b.session_id, b.target_agent_id, b.runtime_context_json
        FROM tuning_workflows w
        JOIN tuning_branches b ON b.workflow_id = w.id
        WHERE w.id=$1 AND b.branch_key=$2`,
@@ -8668,6 +8801,20 @@ export async function dispatchBranchFromMcp(actor, workflowId, rawInput) {
     'DELEGATION_PENDING',
     `子任务 ${branchKey} 已委派给同事 @${meta.delegation_json?.to_member_id || '同事'} 待接收，请等待对方接收（接收后系统将自动通知主控）再派活，禁止主控抢活`,
     409,
+  );
+  const ul = meta.runtime_context_json?.usage_limit_alert;
+  const isUsageLimitedNow = Boolean(
+    ul?.active === true
+    && (!ul.session_id || String(ul.session_id) === String(meta.session_id || ''))
+    && (!ul.harness || String(ul.harness) === String(meta.harness || ''))
+    && (!ul.target_agent_id || String(ul.target_agent_id) === String(meta.target_agent_id || '')),
+  );
+  ensure(
+    !isUsageLimitedNow,
+    'BRANCH_USAGE_LIMITED',
+    `分支「${branchKey}」当前绑定的 ${String(meta.harness || 'codex').toUpperCase()} 账号已触发额度耗尽（${ul?.reset_hint ? `预计 ${ul.reset_hint} 恢复` : String(ul?.error || 'usage_limited').slice(0, 140)}），继续向该会话派单会立即秒败！平台已向负责人发送告警提醒切换执行器/换实例，请勿重复向该分支空发派单；请先把相关工作调度给其他有额度的分支，或待负责人切流/换实例后再派发。`,
+    409,
+    { branch_key: branchKey, usage_limit_alert: ul },
   );
   return executeControlAction(actor, workflowId, {
     action: 'dispatch_dsh',
@@ -20240,6 +20387,89 @@ export async function enqueuePolicyRecoveryDispatchTx(cx, workflowId, branchId, 
     },
   );
   return { rotated: true, dispatch_id: disp.id, rotation_index: nextRotIdx };
+}
+
+export async function recordBranchUsageLimitTx(cx, workflowId, branchId, {
+  sessionId = '',
+  turnEndId = '',
+  error = '',
+  resetHint = '',
+} = {}) {
+  const workflow = await one(
+    `SELECT w.*, t.number AS task_number FROM tuning_workflows w JOIN tasks t ON t.id=w.task_id WHERE w.id=$1 FOR UPDATE`,
+    [workflowId],
+    cx,
+  );
+  if (!workflow || workflow.status !== 'running') return { recorded: false, reason: 'workflow_not_running' };
+  const branch = await one(
+    `SELECT * FROM tuning_branches WHERE id=$1 AND workflow_id=$2 FOR UPDATE`,
+    [branchId, workflowId],
+    cx,
+  );
+  if (!branch || !['running', 'idle', 'waiting_answer'].includes(branch.status)) return { recorded: false, reason: 'branch_not_active' };
+  if (sessionId && String(branch.session_id || '') !== String(sessionId)) {
+    return { recorded: false, reason: 'session_already_changed' };
+  }
+  const rt = (branch.runtime_context_json && typeof branch.runtime_context_json === 'object')
+    ? { ...branch.runtime_context_json }
+    : {};
+  const prevAlert = rt.usage_limit_alert && typeof rt.usage_limit_alert === 'object' ? rt.usage_limit_alert : null;
+  if (prevAlert?.active && turnEndId && String(prevAlert.turn_end_id || '') === String(turnEndId)) {
+    return { recorded: false, reason: 'already_recorded' };
+  }
+  const nowIso = new Date().toISOString();
+  const cleanErr = String(error || 'usage_limited').trim().slice(0, 340);
+  const cleanReset = String(resetHint || '').trim().slice(0, 120);
+  const alertObj = {
+    active: true,
+    session_id: String(sessionId || branch.session_id || ''),
+    harness: String(branch.harness || ''),
+    target_agent_id: String(branch.target_agent_id || ''),
+    turn_end_id: String(turnEndId || `ul-${Date.now()}`),
+    error: cleanErr,
+    reset_hint: cleanReset,
+    detected_at: nowIso,
+  };
+  rt.usage_limit_alert = alertObj;
+  const nextStatus = branch.status === 'running' ? 'idle' : branch.status;
+  const ownerNote = branch.assignee_member_id ? `同事 @${branch.assignee_member_id} 的 ` : '';
+  const summaryBanner = `[💳 账号额度耗尽] ${ownerNote}${String(branch.harness || 'codex').toUpperCase()} 会话已达用量上限${cleanReset ? `（预计 ${cleanReset} 恢复）` : ''}，请点击「修改 / 切流」切换有额度的执行实例或 Harness 接管。`;
+  await cx.query(
+    `UPDATE tuning_branches
+     SET status=$2,
+         last_summary=$3,
+         runtime_context_json=$4,
+         updated_at=now()
+     WHERE id=$1`,
+    [branch.id, nextStatus, summaryBanner, JSON.stringify(rt)],
+  );
+  const evTitle = `⚠️ 分支 ${branch.branch_key}（${ownerNote}${String(branch.harness || 'codex').toUpperCase()}）账号额度耗尽${cleanReset ? `，预计 ${cleanReset} 恢复` : ''}，已拦截主控继续空发派单，请切换执行器/换实例`;
+  await emitTuningEvent(cx, workflow, workflow.created_by || 'system', branch.branch_key, 'branch_usage_limited', evTitle, {
+    session_id: alertObj.session_id,
+    harness: alertObj.harness,
+    target_agent_id: alertObj.target_agent_id || null,
+    assignee_member_id: branch.assignee_member_id || null,
+    turn_end_id: alertObj.turn_end_id,
+    reset_hint: cleanReset || null,
+    error: cleanErr,
+  });
+  const recipients = new Set([String(workflow.created_by || '').trim()]);
+  if (branch.assignee_member_id) recipients.add(String(branch.assignee_member_id).trim());
+  for (const recipient of recipients) {
+    if (!recipient) continue;
+    const dedupeKey = `tuning:usage_limit:${workflow.id}:${branch.branch_key}:${alertObj.session_id}:${alertObj.turn_end_id}:${recipient}`;
+    await notify(cx, workflow.task_id, recipient, 'tuning_usage_limited', dedupeKey, {
+      workflow_id: workflow.id,
+      task_number: workflow.task_number,
+      branch_key: branch.branch_key,
+      harness: alertObj.harness,
+      reset_hint: cleanReset || null,
+      summary: `TASK-${workflow.task_number} 分支 ${branch.branch_key} 账号额度耗尽`,
+      message: `${evTitle}。原报错：${cleanErr.slice(0, 200)}`,
+      url: `/tuning/${workflow.id}`,
+    });
+  }
+  return { recorded: true, alert: alertObj };
 }
 
 /**

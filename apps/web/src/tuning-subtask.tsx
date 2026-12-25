@@ -739,6 +739,31 @@ export function SubtaskProgressModal({
                     )}
                   </div>
                 )}
+                {(() => {
+                  const ul = branch.runtime_context_json?.usage_limit_alert;
+                  const activeUl = Boolean(
+                    ul?.active === true
+                    && (!ul.session_id || String(ul.session_id) === String(branch.session_id || ''))
+                    && (!ul.harness || String(ul.harness) === String(branch.harness || ''))
+                    && (!ul.target_agent_id || String(ul.target_agent_id) === String(branch.target_agent_id || '')),
+                  );
+                  if (!activeUl) return null;
+                  return (
+                    <div className="subtask-usage-limit-alert" data-testid={`subtask-usage-limit-alert-${branch.branch_key}`}>
+                      <div style={{ display: 'grid', gap: 3 }}>
+                        <strong>💳 当前账号额度耗尽（{String(branch.harness || 'codex').toUpperCase()}{ul.reset_hint ? ` · 预计 ${ul.reset_hint} 恢复` : ''}）</strong>
+                        <span style={{ fontSize: '.78rem' }}>{String(ul.error || 'usage_limited')}</span>
+                        <span className="muted" style={{ fontSize: '.75rem' }}>平台已拦截主控继续向此无额度会话空发派单；请点击下方「切流 / 换模型」切换 Harness 或「修改子任务」更换执行实例/撤回委派。</span>
+                      </div>
+                      {canEditBranch && (
+                        <div className="row-actions" style={{ gap: 6 }}>
+                          <button type="button" className="dag-mini-btn" data-testid={`subtask-usage-limit-switch-${branch.branch_key}`} onClick={() => onSwitchHarness(branch.harness === 'agy' ? 'codex' : 'agy')}>切流 / 换模型</button>
+                          <button type="button" className="dag-mini-btn" data-testid={`subtask-usage-limit-edit-${branch.branch_key}`} onClick={onEdit}>修改子任务</button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
                 {openBranchWaits.length > 0 && (
                   <div className="subtask-open-wait-alert">
                     <strong>⏳ 当前存在 {openBranchWaits.length} 条未决 A2A 阻塞/求助：</strong>

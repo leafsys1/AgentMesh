@@ -235,26 +235,38 @@ function DynamicResourcePoolPanel({
   const stoppingDies = pool.filter(d => d.state === 'stopping').length;
 
   const chipSummary = new Map<string, { chip: string; total: number; idle: number; servers: number }>();
-  const labelByNode = new Map<string, string>();
-  const chipByNode = new Map<string, string>();
+  const labelByServer = new Map<string, string>();
+  const chipByServer = new Map<string, string>();
+  const slotsByResId = new Map<string, Row[]>();
+  for (const slot of pool) {
+    const rid = String(slot.resource_id || '');
+    if (rid) {
+      const arr = slotsByResId.get(rid) || [];
+      arr.push(slot);
+      slotsByResId.set(rid, arr);
+    }
+  }
   for (const r of resources) {
-    labelByNode.set(String(r.node), String(r.label || r.node));
-    chipByNode.set(String(r.node), String(r.chip || r.label || '型号未知'));
-    const slots = pool.filter(item => item.server === r.node);
-    const idles = slots.filter(item => item.state === 'idle').length;
+    const serverKey = String(r.label || r.node || r.id);
+    labelByServer.set(serverKey, String(r.label || r.node));
+    labelByServer.set(String(r.node), String(r.label || r.node));
+    chipByServer.set(serverKey, String(r.chip || r.label || '型号未知'));
+    const slots = slotsByResId.get(String(r.id)) || pool.filter(item => item.server === serverKey);
+    const total = Number.isFinite(Number(r.total_dies)) && Number(r.total_dies) > 0 ? Number(r.total_dies) : slots.length;
+    const idles = Number.isFinite(Number(r.idle_dies)) ? Number(r.idle_dies) : slots.filter(item => item.state === 'idle').length;
     const ch = String(r.chip || r.label || '型号未知');
     const prev = chipSummary.get(ch) || { chip: ch, total: 0, idle: 0, servers: 0 };
-    prev.total += slots.length;
+    prev.total += total;
     prev.idle += idles;
     prev.servers += 1;
     chipSummary.set(ch, prev);
   }
 
-  // Group ONLY active/stopping/quarantined allocations compactly by (workflow, branch, server, state)
+  // Group ONLY active/stopping/quarantined workflow leases compactly by (workflow, branch, server, state)
   type AllocGroup = { key: string; wfId: string; taskNum: number; branchKey: string; server: string; label: string; state: string; dies: number[] };
   const allocMap = new Map<string, AllocGroup>();
   for (const slot of pool) {
-    if (slot.state === 'idle') continue;
+    if (!['active', 'stopping', 'quarantined'].includes(String(slot.state || ''))) continue;
     const k = `${slot.workflow_id || ''}:${slot.branch_key || ''}:${slot.server}:${slot.state}`;
     const g = allocMap.get(k) || {
       key: k,
@@ -262,7 +274,7 @@ function DynamicResourcePoolPanel({
       taskNum: Number(slot.task_number || 0),
       branchKey: String(slot.branch_key || '未知分支'),
       server: String(slot.server),
-      label: labelByNode.get(String(slot.server)) || String(slot.server),
+      label: String(slot.resource_label || labelByServer.get(String(slot.server)) || slot.server),
       state: String(slot.state),
       dies: [],
     };
@@ -275,32 +287,41 @@ function DynamicResourcePoolPanel({
     ? allAllocs.filter(a => a.wfId !== workflowId).reduce((acc, a) => acc + a.dies.length, 0)
     : 0;
 
-  // Separate candidate standby servers (for Layer 2) vs general standby pool, normalizing host:port
+  // Separate candidate standby servers (for Layer 2) vs general standby pool, matching resource_id / label / host:port
   const normHost = (v: string) => v.trim().split(':')[0];
   const candOrder = new Map<string, number>();
   (candidateResources || []).forEach((c, idx) => {
-    const raw = String(c.node || '').trim();
-    if (!raw) return;
-    if (!candOrder.has(raw)) candOrder.set(raw, idx);
-    const h = normHost(raw);
-    if (h && !candOrder.has(h)) candOrder.set(h, idx);
+    const keys = [String(c.resource_id || '').trim(), String(c.label || '').trim(), String(c.node || '').trim()];
+    for (const raw of keys) {
+      if (!raw) continue;
+      if (!candOrder.has(raw)) candOrder.set(raw, idx);
+      const h = normHost(raw);
+      if (h && !candOrder.has(h)) candOrder.set(h, idx);
+    }
   });
   const serverSummaries = resources.map(r => {
+    const ridStr = String(r.id || '').trim();
+    const labelStr = String(r.label || r.node || '').trim();
     const nodeStr = String(r.node || '').trim();
-    const slots = pool.filter(item => item.server === r.node);
-    const idles = slots.filter(item => item.state === 'idle').length;
-    const busy = slots.length - idles;
-    const candIdx = candOrder.has(nodeStr)
-      ? candOrder.get(nodeStr)!
-      : candOrder.has(normHost(nodeStr))
-        ? candOrder.get(normHost(nodeStr))!
-        : -1;
+    const slots = slotsByResId.get(ridStr) || pool.filter(item => item.server === labelStr);
+    const total = Number.isFinite(Number(r.total_dies)) && Number(r.total_dies) > 0 ? Number(r.total_dies) : slots.length;
+    const idles = Number.isFinite(Number(r.idle_dies)) ? Number(r.idle_dies) : slots.filter(item => item.state === 'idle').length;
+    const busy = Math.max(0, total - idles);
+    const candIdx = candOrder.has(ridStr)
+      ? candOrder.get(ridStr)!
+      : candOrder.has(labelStr)
+        ? candOrder.get(labelStr)!
+        : candOrder.has(nodeStr)
+          ? candOrder.get(nodeStr)!
+          : candOrder.has(normHost(nodeStr))
+            ? candOrder.get(normHost(nodeStr))!
+            : -1;
     return {
       id: r.id,
       node: nodeStr,
-      label: String(r.label || r.node),
+      label: labelStr,
       chip: String(r.chip || r.label || '型号未知'),
-      total: slots.length,
+      total,
       idle: idles,
       busy,
       isCandidate: candIdx >= 0,
@@ -308,8 +329,9 @@ function DynamicResourcePoolPanel({
     };
   }).sort((a, b) => {
     if (a.isCandidate !== b.isCandidate) return Number(b.isCandidate) - Number(a.isCandidate);
+    if (b.idle !== a.idle) return b.idle - a.idle;
     if (a.isCandidate && b.isCandidate && a.candIdx !== b.candIdx) return a.candIdx - b.candIdx;
-    return b.idle - a.idle;
+    return a.label.localeCompare(b.label);
   });
 
   const visibleServers = showAllStandby ? serverSummaries : serverSummaries.slice(0, 6);
@@ -563,13 +585,21 @@ function WorkflowLogicGraph({
     const branchEditable = canManageWorkflow || editableSet.has(String(b.branch_key));
     const hasPendingInviteForMe = pendingSet.has(String(b.branch_key));
     const showDelegateBtn = !isMaster && Boolean(onDelegateBranch) && (canManageWorkflow || hasPendingInviteForMe);
+    const ulRaw = b.runtime_context_json?.usage_limit_alert;
+    const isUsageLimited = Boolean(
+      ulRaw?.active === true
+      && (!ulRaw.session_id || String(ulRaw.session_id) === String(b.session_id || ''))
+      && (!ulRaw.harness || String(ulRaw.harness) === String(b.harness || ''))
+      && (!ulRaw.target_agent_id || String(ulRaw.target_agent_id) === String(b.target_agent_id || '')),
+    );
+    const usageResetHint = isUsageLimited ? String(ulRaw?.reset_hint || '').trim() : '';
 
     return (
       <div
         key={b.id}
         role="button"
         tabIndex={0}
-        className={`dag-node-card status-${hasQuarantine ? 'quarantined' : b.status}${isShardChild ? ' dag-shard-child' : ''}`}
+        className={`dag-node-card status-${hasQuarantine ? 'quarantined' : b.status}${isShardChild ? ' dag-shard-child' : ''}${isUsageLimited ? ' is-usage-limited' : ''}`}
         onClick={() => onInspectBranch(b)}
         onKeyDown={e => { if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); onInspectBranch(b); } }}
         data-testid={`dag-node-${wf.task_number}-${b.branch_key}`}
@@ -647,6 +677,15 @@ function WorkflowLogicGraph({
           <span className={`tuning-pill ${hasQuarantine ? 'danger' : b.track === 'track_fast' ? 'fast' : b.track === 'track_formal' ? 'formal' : ''}`}>
             {branchStatus(b)}
           </span>
+          {isUsageLimited && (
+            <span
+              className="tuning-pill danger"
+              data-testid={`node-usage-limited-${b.branch_key}`}
+              title={`账号额度耗尽：${String(ulRaw?.error || 'usage_limited')}（请点击「修改」切换执行实例或切 Harness）`}
+            >
+              💳 额度耗尽{usageResetHint ? ` · ${usageResetHint}` : ''}
+            </span>
+          )}
           {formatModelEffortBadge(b) && (
             <span className="tuning-pill mono" data-testid={`node-model-${b.branch_key}`} title={`执行模型: ${b.llm_model || '默认'} | 思考强度: ${b.reasoning_effort || '默认'}`}>
               🧠 {formatModelEffortBadge(b)}
@@ -4343,6 +4382,16 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
         const reopenableAuto = !goalEval.met
           ? branches.filter(b => b.status === 'cancelled' && b.runtime_context_json?.cancel_reason === 'goal_achieved')
           : [];
+        const usageLimitedBranches = branches.filter(b => {
+          if (['cancelled', 'completed'].includes(String(b.status || ''))) return false;
+          const ul = b.runtime_context_json?.usage_limit_alert;
+          return Boolean(
+            ul?.active === true
+            && (!ul.session_id || String(ul.session_id) === String(b.session_id || ''))
+            && (!ul.harness || String(ul.harness) === String(b.harness || ''))
+            && (!ul.target_agent_id || String(ul.target_agent_id) === String(b.target_agent_id || '')),
+          );
+        });
         const dr = wf.delivery_review_json || null;
         const ttftGap = best.ttft_ms != null && obj.ttft_ms != null ? Number(best.ttft_ms) - Number(obj.ttft_ms) : null;
         const tpotGap = best.tpot_ms != null && obj.tpot_ms != null ? Number(best.tpot_ms) - Number(obj.tpot_ms) : null;
@@ -4531,6 +4580,50 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
                 )}
               </div>
             </div>
+            {usageLimitedBranches.length > 0 && wf.status === 'running' && (
+              <div className="wf-status-banner tone-danger" data-testid="usage-limit-banner" role="alert" style={{ marginBottom: 8 }}>
+                <div className="wf-status-banner-main">
+                  <div className="wf-status-banner-head">
+                    <strong>💳 检测到 {usageLimitedBranches.length} 个分支账号额度耗尽（已暂停主控盲目空发，请切换执行器或换实例）</strong>
+                  </div>
+                  <div className="wf-status-banner-body">
+                    {usageLimitedBranches.map(b => {
+                      const ul = b.runtime_context_json?.usage_limit_alert || {};
+                      const ownerStr = b.assignee_member_id ? `@${b.assignee_member_id}` : '本人';
+                      return (
+                        <div key={b.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', marginTop: 4 }}>
+                          <span>
+                            <b>{b.branch_key}</b>（{ownerStr} · {String(b.harness || '').toUpperCase()}{b.target_agent_name ? ` · ${b.target_agent_name}` : ''}）
+                            {ul.reset_hint ? ` · 预计恢复：${ul.reset_hint}` : ''}
+                            {ul.error ? ` — ${String(ul.error).slice(0, 140)}` : ''}
+                          </span>
+                          {(canManageWorkflow || editableSet.has(String(b.branch_key))) && (
+                            <span className="row-actions" style={{ gap: 6 }}>
+                              <button
+                                type="button"
+                                className="dag-mini-btn"
+                                data-testid={`usage-limit-switch-${b.branch_key}`}
+                                onClick={() => setHandoffReq({ branchKey: String(b.branch_key), targetHarness: b.harness === 'agy' ? 'codex' : 'agy' })}
+                              >
+                                切流 / 换模型
+                              </button>
+                              <button
+                                type="button"
+                                className="dag-mini-btn"
+                                data-testid={`usage-limit-edit-${b.branch_key}`}
+                                onClick={() => setEditBranchKey(String(b.branch_key))}
+                              >
+                                换实例 / 撤回委派
+                              </button>
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            )}
             {canManageWorkflow && reopenableAuto.length > 0 && wf.status === 'running' && (
               <div className="wb-kpi-ribbon" style={{ background: '#fffcf4', borderColor: '#eccd8d', padding: '7px 12px' }}>
                 <span style={{ fontSize: '.79rem', color: '#7a5214' }}>

@@ -170,6 +170,8 @@
 .dag-node-card.status-completed,.dag-node-card.status-signed{border-color:#b8dec8;background:#f7fcf9}
 .dag-node-card.status-paused,.dag-node-card.status-paused_guardrail,.dag-node-card.status-waiting_answer{border-color:#eccd8d;background:#fffcf4}
 .dag-node-card.status-quarantined{border-color:#ea9fb0;background:#fff6f8}
+.dag-node-card.is-usage-limited{border-color:#e05263;background:linear-gradient(180deg,#fff5f6 0%,#fff 100%);box-shadow:0 0 0 1.5px rgba(224,82,99,.18)}
+.subtask-usage-limit-alert{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:9px 11px;border-radius:9px;background:#fff3f4;border:1px solid #f0b6bf;color:#8f1d2e}
 .dag-node-card.status-queued,.dag-node-card.status-cancelled{border-color:#e2deec;background:#faf9fc;opacity:.9}
 .dag-node-controls{display:inline-flex;align-items:center;gap:4px;flex:none}
 .dag-harness-select,.dag-harness-static{height:24px;padding:0 6px;border-radius:999px;font-size:.71rem;font-weight:700;border:1px solid #c9bdf2;background:#fff;color:#3d2f85;cursor:pointer;width:auto}

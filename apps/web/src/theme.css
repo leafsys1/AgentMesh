@@ -523,7 +523,9 @@
 :root[data-theme='dark'] .dag-node-card.status-paused_guardrail,
 :root[data-theme='dark'] .dag-node-card.status-waiting_answer{background:#231e14;border-color:#695023}
 :root[data-theme='dark'] .dag-node.status-quarantined,
-:root[data-theme='dark'] .dag-node-card.status-quarantined{background:#27161b;border-color:#7a3140}
+:root[data-theme='dark'] .dag-node-card.status-quarantined,
+:root[data-theme='dark'] .dag-node-card.is-usage-limited{background:#27161b;border-color:#8a3344}
+:root[data-theme='dark'] .subtask-usage-limit-alert{background:#29161b;border-color:#6d2b38;color:#ff9aa3}
 :root[data-theme='dark'] .dag-node.status-queued,
 :root[data-theme='dark'] .dag-node.status-cancelled,
 :root[data-theme='dark'] .dag-node-card.status-queued,

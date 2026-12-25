@@ -30,6 +30,7 @@ import {
   finalizeAsyncRectificationFromWorker,
   inspectExternalJobState,
   inspectWorkflowCandidatePoolAvailability,
+  recordBranchUsageLimitTx,
   reconcileSupersededRunningBranchesTx,
   resolveCostGuard,
   runDualAuditTickForWorkflow,
@@ -44,6 +45,80 @@ export function isSessionContentPolicyPoisonError(errorText) {
   const s = String(errorText || '').trim();
   if (!s) return false;
   return /flagged for possible cybersecurity risk|cyber permissive safeguards|apply for Daybreak access|content_policy_violation|content management policy|violates our usage polic|flagged as potentially violating|PROHIBITED_CONTENT|SAFETY_FILTER|blocked by safety filter/i.test(s);
+}
+
+export function isSessionUsageLimitError(status, errorText) {
+  const st = String(status || '').trim().toLowerCase();
+  if (st === 'usage_limited' || st === 'quota_exceeded' || st === 'insufficient_quota') return true;
+  const s = String(errorText || '').trim();
+  if (!s) return false;
+  return /hit your usage limit|usage limit.*(?:credits|try again|upgrade|plan|reset|quota)|insufficient_quota|exceeded your current quota|out of credits|credit balance is too low|billing hard limit|quota exhausted|RESOURCE_EXHAUSTED.*(?:quota|limit|credit|reset|daily|monthly)/i.test(s);
+}
+
+export function extractUsageLimitResetHint(errorText) {
+  const s = String(errorText || '').trim();
+  if (!s) return '';
+  const m = s.match(/(?:try again|resets?|available again|renew(?:s|ed)?)\s+(?:at|after|on)\s+([A-Za-z0-9,:.\-\/ ]{4,48}?)(?:[.。\n]|$)/i);
+  if (m && m[1]) return m[1].trim();
+  const mZh = s.match(/(?:预计|将于|恢复时间[：:]?)\s*([^\n。；;]{3,36})/);
+  if (mZh && mZh[1]) return mZh[1].trim();
+  return '';
+}
+
+export function inspectCodexHistoryForUsageLimit(entries) {
+  if (!Array.isArray(entries) || !entries.length) return null;
+  let lastTurnEnd = null;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (String(entries[i]?.kind || '').toLowerCase() === 'turnend') {
+      lastTurnEnd = entries[i];
+      break;
+    }
+  }
+  if (!lastTurnEnd) return null;
+  const d = lastTurnEnd.data && typeof lastTurnEnd.data === 'object' ? lastTurnEnd.data : {};
+  const st = String(d.status || '').toLowerCase();
+  const errText = String(d.error || d.message || '').trim();
+  if (st === 'completed') return null;
+  if (!isSessionUsageLimitError(st, errText)) return null;
+  const turnEndId = String(lastTurnEnd.id || d.completedAt || lastTurnEnd.ts || '').trim();
+  return {
+    limited: true,
+    status: st || 'usage_limited',
+    turnEndId: turnEndId || `codex-ul-${Date.now()}`,
+    error: errText || 'usage_limited',
+    resetHint: extractUsageLimitResetHint(errText),
+  };
+}
+
+export function inspectAgyViewForUsageLimit(snap) {
+  if (!snap || typeof snap !== 'object') return null;
+  if (snap.busy || snap.running) return null;
+  const errCandidates = [
+    snap.lastError,
+    snap.error,
+    snap.turn?.error,
+    snap.status?.error,
+  ].map(v => (typeof v === 'string' ? v : (v && typeof v === 'object' ? (v.message || v.error || '') : ''))).filter(Boolean);
+  const msgs = Array.isArray(snap.messages) ? snap.messages : [];
+  let lastUserIdx = -1;
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    if (msgs[i]?.role === 'user') { lastUserIdx = i; break; }
+  }
+  for (let i = msgs.length - 1; i > lastUserIdx; i--) {
+    const m = msgs[i];
+    if (m?.error) errCandidates.push(String(m.error));
+    if ((m?.role === 'error' || m?.role === 'system') && typeof m.text === 'string') errCandidates.push(m.text);
+  }
+  const matched = errCandidates.find(txt => isSessionUsageLimitError('', txt));
+  if (!matched) return null;
+  const turnEndId = String(snap.updatedAt || snap.lastTurnId || `agy-ul-${msgs.length}-${createHash('sha256').update(matched).digest('hex').slice(0, 10)}`);
+  return {
+    limited: true,
+    status: 'usage_limited',
+    turnEndId,
+    error: String(matched).trim(),
+    resetHint: extractUsageLimitResetHint(matched),
+  };
 }
 
 export function stripDispatchTransportPrefix(rawText) {
@@ -1946,6 +2021,7 @@ export async function syncLiveAsyncSessionsCycle() {
       let tokensDelta = 0;
       let stateObserved = false;
       let policyPoison = null;
+      let usageLimit = null;
 
       if (b.harness === 'agy') {
         const view = await client.req(`/integrations/agy/api/sessions/${encodeURIComponent(b.session_id)}?slim=1`, {
@@ -1958,6 +2034,7 @@ export async function syncLiveAsyncSessionsCycle() {
         isRunning = Boolean(snap.busy || snap.running);
         if (!isRunning) {
           policyPoison = inspectAgyViewForPolicyPoison(snap);
+          usageLimit = inspectAgyViewForUsageLimit(snap);
         }
         const msgs = Array.isArray(snap.messages) ? snap.messages : [];
         const isDualMode = b.workflow_mode === 'dual_audit';
@@ -2072,6 +2149,7 @@ export async function syncLiveAsyncSessionsCycle() {
           const entries = Array.isArray(hist.json?.entries) ? hist.json.entries : [];
           if (!isRunning) {
             policyPoison = inspectCodexHistoryForPolicyPoison(entries);
+            usageLimit = inspectCodexHistoryForUsageLimit(entries);
           }
           if (!turnText || b.workflow_mode === 'dual_audit') {
             if (b.workflow_mode === 'dual_audit') {
@@ -2153,6 +2231,35 @@ export async function syncLiveAsyncSessionsCycle() {
       }
 
       if (!stateObserved) continue;
+      // Detect account quota/usage limit exhaustion (e.g., Codex status='usage_limited') so UI shows prominent alert, notifies owner/lead, and stops lead from blindly dispatching doomed turns!
+      let usageLimitClearedNow = false;
+      if (usageLimit?.limited && !isRunning && b.session_id) {
+        const prevUl = rt.usage_limit_alert && typeof rt.usage_limit_alert === 'object' ? rt.usage_limit_alert : null;
+        if (!prevUl?.active || String(prevUl.turn_end_id || '') !== String(usageLimit.turnEndId || '')) {
+          try {
+            const ulRes = await transaction(cx => recordBranchUsageLimitTx(cx, b.workflow_id, b.id, {
+              sessionId: b.session_id,
+              turnEndId: usageLimit.turnEndId,
+              error: usageLimit.error,
+              resetHint: usageLimit.resetHint,
+            }));
+            if (ulRes?.recorded) {
+              console.warn(`[tuning-worker] Usage-limited ${b.harness} session ${b.session_id} (${b.branch_key}): ${usageLimit.resetHint || usageLimit.error.slice(0, 120)}`);
+              synced += 1;
+              continue;
+            }
+          } catch (ulErr) {
+            console.error(`[tuning-worker] recordBranchUsageLimitTx failed for ${b.branch_key}:`, ulErr instanceof Error ? ulErr.message : String(ulErr));
+          }
+        }
+      } else if (rt.usage_limit_alert?.active) {
+        const alertMatchesCurrent = (!rt.usage_limit_alert.session_id || String(rt.usage_limit_alert.session_id) === String(b.session_id || ''))
+          && (!rt.usage_limit_alert.harness || String(rt.usage_limit_alert.harness) === String(b.harness || ''));
+        if (isRunning || !alertMatchesCurrent || !usageLimit) {
+          delete rt.usage_limit_alert;
+          usageLimitClearedNow = true;
+        }
+      }
       // Auto-recover from upstream content/cybersecurity policy blocks that permanently poison the session history!
       const policyPoisonUnseen = Boolean(
         policyPoison?.poisoned
@@ -2276,7 +2383,7 @@ export async function syncLiveAsyncSessionsCycle() {
       const updatedMs = b.updated_at ? Date.parse(String(b.updated_at)) : nowMs;
       const breakdownAdded = Boolean(rt.token_breakdown && !b.runtime_context_json?.token_breakdown?.source);
       const stalledRunning = b.status === 'running' && nextStatus === 'running' && !summaryChanged && !fullChanged && tokensDelta <= 0 && (nowMs - updatedMs > 20 * 60 * 1000);
-      if (!statusChanged && !summaryChanged && !fullChanged && tokensDelta <= 0 && !breakdownAdded && !stalledRunning && !contextCompactedNow && !hasPendingRectToFinalize) {
+      if (!statusChanged && !summaryChanged && !fullChanged && tokensDelta <= 0 && !breakdownAdded && !stalledRunning && !contextCompactedNow && !hasPendingRectToFinalize && !usageLimitClearedNow) {
         // AR11: Always stamp last_polled_at (without bumping updated_at) so fair round-robin LRU rotates across >16 sessions!
         await one(
           `UPDATE tuning_branches SET runtime_context_json = jsonb_set(COALESCE(runtime_context_json, '{}'::jsonb), '{last_polled_at}', to_jsonb($2::text), true) WHERE id=$1 RETURNING id`,
@@ -2409,7 +2516,7 @@ export async function syncLiveAsyncSessionsCycle() {
             `最新回复摘要：${nextSummary || b.last_summary || '（无文字摘要，请用 tuning_status 复核）'}`,
             `累计用量：${Number(b.tokens_used || 0) + tokensDelta} tok${b.termination_criteria ? `｜预设终止条件：${b.termination_criteria}` : ''}`,
             `请主控发挥积极的技术总监角色评估进展并落地明确动作（严禁主控自己抢活，也严禁被动接受「不行」或静默回 idle）：`,
-            `1) 若本轮产出有效进展：立即通过 \`tuning_dispatch_branch\` / \`tuning_split_branch\` 推进下一轮优化或并行拆解；若分片已达标/无收益调 \`tuning_terminate_branch\` 剪枝释卡；全目标达成则推进交付收尾；`,
+            `1) 若本轮产出有效进展：立即通过 \`tuning_dispatch_branch\` / \`tuning_split_branch\` 推进下一轮优化或并行拆解（务必核对 \`live_candidate_pool\` 空闲机，有空机立刻上卡实测，空白机直接建目录+传脚本+拉/传镜像开跑）；仅对动态分裂的子分片调 \`tuning_terminate_branch\` 剪枝释卡（严禁剪枝用户配置的一级主干分支）；全目标达成则推进交付收尾；`,
             `2) 若子任务遇到任何环境/容器/依赖/编译/代码/性能阻塞：**不要死板按旧套路复读，也不要轻易放弃**——主动质疑其前提假设，要求提供一手日志与同机正常样本 Diff，指派**本质不同**的修复/绕行方案，或先分裂不占卡/少卡子任务推进离线开发与洁净视角破局；`,
             `3) 仅在穷尽 ≥ 2 种本质不同自主修复与绕行方案后仍确属物理/外部权限/需求拍板边界时，才调用 \`tuning_ask(workflow_id="${b.workflow_id}", from_branch="lead", to_branch="human", kind="escalation", attempted_fixes=[...], question="...")\` 升级请求负责人确认！`,
           ].join('\n');
@@ -2453,7 +2560,7 @@ export async function syncLiveAsyncSessionsCycle() {
             const stallPrompt = [
               `[AM·TASK-${b.task_number} · 子任务长时间静默/疑似停摆预警]`,
               `子任务 ${b.branch_key}（${b.title}${b.assignee_member_id ? ` · @${b.assignee_member_id}` : ''}）已超过 20 分钟无新回复摘要与 Token 变化（可能因容器网络受阻、等待命令或陷入低效循环）。`,
-              `请主控调用 \`tuning_status(workflow_id="${b.workflow_id}")\` 核查，并可向 ${b.branch_key} 追问状态、协助代取受限资源、改派其他备选执行器或调用 \`tuning_terminate_branch\` 止损。`,
+              `请主控调用 \`tuning_status(workflow_id="${b.workflow_id}")\` 核查，并可向 ${b.branch_key} 追问状态、协助代取受限资源、分配池内空闲机器或改派其他备选执行器推进（严禁擅自剪枝用户配置的一级主干分支）。`,
             ].join('\n');
             await dispatchBranchFromMcp({ ...leadActor, source: 'worker' }, b.workflow_id, {
               branch_key: 'lead',
