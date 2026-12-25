@@ -22,6 +22,7 @@ import {
   resolveCodexWebTarget,
 } from './codexweb-adapter.js';
 import {
+  autoFailoverBranchOnUsageLimitTx,
   computeWorkflowProgressCountTx,
   dispatchBranchFromMcp,
   enqueuePolicyRecoveryDispatchTx,
@@ -49,10 +50,12 @@ export function isSessionContentPolicyPoisonError(errorText) {
 
 export function isSessionUsageLimitError(status, errorText) {
   const st = String(status || '').trim().toLowerCase();
-  if (st === 'usage_limited' || st === 'quota_exceeded' || st === 'insufficient_quota') return true;
   const s = String(errorText || '').trim();
-  if (!s) return false;
-  return /hit your usage limit|usage limit.*(?:credits|try again|upgrade|plan|reset|quota)|insufficient_quota|exceeded your current quota|out of credits|credit balance is too low|billing hard limit|quota exhausted|RESOURCE_EXHAUSTED.*(?:quota|limit|credit|reset|daily|monthly)/i.test(s);
+  const isShortBurstThrottle = /\b(?:retry\s+in\s+\d+\s*(?:s|sec|seconds|ms)|requests?\s+per\s+minute|tokens?\s+per\s+minute|rpm|tpm)\b/i.test(s);
+  if (st === 'usage_limited' || st === 'quota_exceeded' || st === 'insufficient_quota' || st === 'billing_hard_limit_reached') return true;
+  if (st === 'rate_limit_exceeded' && !isShortBurstThrottle) return true;
+  if (!s || isShortBurstThrottle) return false;
+  return /(?:hit|reached|exceeded)\s+(?:your|the)?\s*usage\s+limit|usage\s+limit.*(?:credits|try again|upgrade|plan|reset|quota)|insufficient_quota|exceeded your current quota|out of credits|credit balance is too low|billing hard limit|quota exhausted|rate_limit_exceeded|RESOURCE_EXHAUSTED.*(?:quota|limit|credit|reset|daily|monthly)/i.test(s);
 }
 
 export function extractUsageLimitResetHint(errorText) {
@@ -68,9 +71,11 @@ export function extractUsageLimitResetHint(errorText) {
 export function inspectCodexHistoryForUsageLimit(entries) {
   if (!Array.isArray(entries) || !entries.length) return null;
   let lastTurnEnd = null;
+  let lastTurnEndIdx = -1;
   for (let i = entries.length - 1; i >= 0; i--) {
     if (String(entries[i]?.kind || '').toLowerCase() === 'turnend') {
       lastTurnEnd = entries[i];
+      lastTurnEndIdx = i;
       break;
     }
   }
@@ -80,6 +85,20 @@ export function inspectCodexHistoryForUsageLimit(entries) {
   const errText = String(d.error || d.message || '').trim();
   if (st === 'completed') return null;
   if (!isSessionUsageLimitError(st, errText)) return null;
+  let lastFailedPrompt = '';
+  for (let i = lastTurnEndIdx - 1; i >= 0; i--) {
+    const e = entries[i];
+    const k = String(e?.kind || '').toLowerCase();
+    if (k === 'turnend') break;
+    if (k === 'usermessage') {
+      const inner = e?.data?.item && typeof e.data.item === 'object' ? e.data.item : e?.data;
+      const txt = typeof inner?.text === 'string'
+        ? inner.text
+        : (Array.isArray(inner?.content) ? inner.content.map(c => c?.text || '').filter(Boolean).join('\n') : '');
+      const clean = stripDispatchTransportPrefix(txt);
+      if (clean) { lastFailedPrompt = clean; break; }
+    }
+  }
   const turnEndId = String(lastTurnEnd.id || d.completedAt || lastTurnEnd.ts || '').trim();
   return {
     limited: true,
@@ -87,6 +106,7 @@ export function inspectCodexHistoryForUsageLimit(entries) {
     turnEndId: turnEndId || `codex-ul-${Date.now()}`,
     error: errText || 'usage_limited',
     resetHint: extractUsageLimitResetHint(errText),
+    lastFailedPrompt,
   };
 }
 
@@ -101,8 +121,13 @@ export function inspectAgyViewForUsageLimit(snap) {
   ].map(v => (typeof v === 'string' ? v : (v && typeof v === 'object' ? (v.message || v.error || '') : ''))).filter(Boolean);
   const msgs = Array.isArray(snap.messages) ? snap.messages : [];
   let lastUserIdx = -1;
+  let lastFailedPrompt = '';
   for (let i = msgs.length - 1; i >= 0; i--) {
-    if (msgs[i]?.role === 'user') { lastUserIdx = i; break; }
+    if (msgs[i]?.role === 'user') {
+      lastUserIdx = i;
+      lastFailedPrompt = stripDispatchTransportPrefix(String(msgs[i]?.text || ''));
+      break;
+    }
   }
   for (let i = msgs.length - 1; i > lastUserIdx; i--) {
     const m = msgs[i];
@@ -118,7 +143,166 @@ export function inspectAgyViewForUsageLimit(snap) {
     turnEndId,
     error: String(matched).trim(),
     resetHint: extractUsageLimitResetHint(matched),
+    lastFailedPrompt,
   };
+}
+
+const SUBSCRIPTION_QUOTA_TTL_MS = 90 * 1000;
+const SUBSCRIPTION_QUOTA_MISS_TTL_MS = 5 * 60 * 1000;
+const subscriptionQuotaCache = new Map();
+
+function formatCodexWindowLabel(mins) {
+  const m = Number(mins || 0);
+  if (!Number.isFinite(m) || m <= 0) return '';
+  if (m <= 360) return `${Math.max(1, Math.round(m / 60))}h`;
+  if (m >= 1200 && m <= 1600) return '日';
+  if (m >= 9500) return '周';
+  if (m >= 1440) return `${Math.round(m / 1440)}天`;
+  return `${Math.round(m / 60)}h`;
+}
+
+function normalizeResetIso(raw) {
+  if (raw == null || raw === '') return null;
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    const ms = raw < 1e12 ? raw * 1000 : raw;
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  }
+  const s = String(raw).trim();
+  if (!s) return null;
+  const num = Number(s);
+  if (Number.isFinite(num) && num > 0 && /^\d+(\.\d+)?$/.test(s)) {
+    const ms = num < 1e12 ? num * 1000 : num;
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  }
+  const parsed = Date.parse(s);
+  return Number.isNaN(parsed) ? null : new Date(parsed).toISOString();
+}
+
+export function parseCodexSubscriptionQuota(statusJson, { targetAgentId = '' } = {}) {
+  if (!statusJson || typeof statusJson !== 'object' || statusJson.signedIn === false) return null;
+  const rl = statusJson.rateLimits && typeof statusJson.rateLimits === 'object' ? statusJson.rateLimits : null;
+  if (!rl) return null;
+  const windows = [];
+  const pushWin = (id, w) => {
+    if (!w || typeof w !== 'object' || !Number.isFinite(Number(w.usedPercent))) return;
+    const used = Math.max(0, Math.min(100, Math.round(Number(w.usedPercent))));
+    const rem = Math.max(0, Math.min(100, 100 - used));
+    windows.push({
+      id,
+      label: formatCodexWindowLabel(w.windowDurationMins) || (id === 'primary' ? '主窗口' : '次窗口'),
+      remaining_percent: rem,
+      used_percent: used,
+      window_mins: Number.isFinite(Number(w.windowDurationMins)) ? Number(w.windowDurationMins) : null,
+      reset_at: normalizeResetIso(w.resetsAt),
+    });
+  };
+  pushWin('primary', rl.primary);
+  pushWin('secondary', rl.secondary);
+  // Show shorter window (e.g. 5h) before weekly if both exist
+  windows.sort((a, b) => (a.window_mins || 1e9) - (b.window_mins || 1e9));
+  const unlimited = Boolean(rl.credits?.unlimited);
+  if (!windows.length && !unlimited) return null;
+  const minRemaining = windows.length ? Math.min(...windows.map(w => w.remaining_percent)) : 100;
+  const severity = minRemaining <= 10 ? 'danger' : minRemaining <= 25 ? 'warn' : 'ok';
+  return {
+    harness: 'codex',
+    target_agent_id: String(targetAgentId || ''),
+    plan_type: String(rl.planType || statusJson.account?.planType || '').trim() || null,
+    unlimited,
+    credits_balance: rl.credits?.balance != null ? String(rl.credits.balance) : null,
+    remaining_percent: minRemaining,
+    severity,
+    windows,
+    updated_at: new Date().toISOString(),
+  };
+}
+
+export function parseAgySubscriptionQuota(accountJson, { targetAgentId = '', llmModel = '' } = {}) {
+  if (!accountJson || typeof accountJson !== 'object') return null;
+  const groups = Array.isArray(accountJson.usage?.groups) ? accountJson.usage.groups : [];
+  if (!groups.length) return null;
+  const want3p = /claude|opus|sonnet|gpt|openai/i.test(String(llmModel || ''));
+  let chosen = null;
+  if (want3p) {
+    chosen = groups.find(g => /claude|gpt/i.test(String(g?.name || ''))) || null;
+  } else {
+    chosen = groups.find(g => /gemini/i.test(String(g?.name || ''))) || null;
+  }
+  if (!chosen) chosen = groups.find(g => Array.isArray(g?.buckets) && g.buckets.length > 0) || groups[0];
+  const rawBuckets = Array.isArray(chosen?.buckets) ? chosen.buckets : [];
+  const windows = [];
+  for (const bk of rawBuckets) {
+    if (!bk || typeof bk !== 'object' || !Number.isFinite(Number(bk.remainingPercent))) continue;
+    const rem = Math.max(0, Math.min(100, Math.round(Number(bk.remainingPercent))));
+    const used = Number.isFinite(Number(bk.usedPercent)) ? Math.max(0, Math.min(100, Math.round(Number(bk.usedPercent)))) : (100 - rem);
+    const winKey = String(bk.window || '').toLowerCase();
+    const label = winKey === '5h' ? '5h' : winKey === 'weekly' ? '周' : String(bk.name || bk.id || '').slice(0, 12);
+    const sortRank = winKey === '5h' ? 1 : winKey === 'weekly' ? 2 : 3;
+    windows.push({
+      id: String(bk.id || winKey || windows.length),
+      label,
+      remaining_percent: rem,
+      used_percent: used,
+      reset_at: normalizeResetIso(bk.resetTime),
+      _rank: sortRank,
+    });
+  }
+  if (!windows.length) return null;
+  windows.sort((a, b) => a._rank - b._rank);
+  const cleanWindows = windows.map(({ _rank, ...rest }) => rest);
+  const minRemaining = Math.min(...cleanWindows.map(w => w.remaining_percent));
+  const severity = minRemaining <= 10 ? 'danger' : minRemaining <= 25 ? 'warn' : 'ok';
+  return {
+    harness: 'agy',
+    target_agent_id: String(targetAgentId || ''),
+    group_name: String(chosen?.name || '').trim() || null,
+    credits_remaining: typeof accountJson.credits?.remaining === 'number' && Number.isFinite(accountJson.credits.remaining) ? accountJson.credits.remaining : null,
+    remaining_percent: minRemaining,
+    severity,
+    windows: cleanWindows,
+    updated_at: new Date().toISOString(),
+  };
+}
+
+async function fetchBranchSubscriptionQuota(client, harness, { targetAgentId = '', llmModel = '' } = {}) {
+  const h = String(harness || '').toLowerCase();
+  if (h !== 'codex' && h !== 'agy') return null;
+  const cacheKey = `${String(targetAgentId || 'default')}:${h}`;
+  const now = Date.now();
+  const cached = subscriptionQuotaCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    if (!cached.raw) return null;
+    return h === 'codex'
+      ? parseCodexSubscriptionQuota(cached.raw, { targetAgentId })
+      : parseAgySubscriptionQuota(cached.raw, { targetAgentId, llmModel });
+  }
+  const endpoint = h === 'codex' ? '/api/codex/status' : '/integrations/agy/api/account';
+  const res = await client.req(endpoint, { method: 'GET', timeoutMs: 4500 }).catch(() => ({ ok: false, json: null }));
+  if (subscriptionQuotaCache.size > 128) subscriptionQuotaCache.clear();
+  if (!res.ok || !res.json || typeof res.json !== 'object') {
+    subscriptionQuotaCache.set(cacheKey, { raw: null, expiresAt: now + SUBSCRIPTION_QUOTA_MISS_TTL_MS });
+    return null;
+  }
+  subscriptionQuotaCache.set(cacheKey, { raw: res.json, expiresAt: now + SUBSCRIPTION_QUOTA_TTL_MS });
+  return h === 'codex'
+    ? parseCodexSubscriptionQuota(res.json, { targetAgentId })
+    : parseAgySubscriptionQuota(res.json, { targetAgentId, llmModel });
+}
+
+function subscriptionQuotaSemanticallySame(a, b) {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  if (a.harness !== b.harness || a.target_agent_id !== b.target_agent_id) return false;
+  if (a.remaining_percent !== b.remaining_percent || a.severity !== b.severity || a.unlimited !== b.unlimited) return false;
+  const wa = Array.isArray(a.windows) ? a.windows : [];
+  const wb = Array.isArray(b.windows) ? b.windows : [];
+  if (wa.length !== wb.length) return false;
+  for (let i = 0; i < wa.length; i++) {
+    if (wa[i].label !== wb[i].label || wa[i].remaining_percent !== wb[i].remaining_percent || wa[i].reset_at !== wb[i].reset_at) return false;
+  }
+  return true;
 }
 
 export function buildSyncObjectiveFallbackPrompt(payload) {
@@ -1204,6 +1388,14 @@ async function executeCodexDispatch(dispatch, payload, target, client, siblingSi
     } else {
       turnWarn = String(turnRes.json?.error?.message || turnRes.json?.error?.code || turnRes.error || `HTTP ${turnRes.status}`);
       console.warn(`[tuning-worker] Codex /turns failed for ${sid}: ${turnWarn}`);
+      if (isSessionUsageLimitError(turnRes.json?.error?.code || '', turnWarn)) {
+        const qErr = new Error(`Codex usage limit reached: ${turnWarn}`);
+        qErr.quotaExhausted = true;
+        qErr.sessionId = sid;
+        qErr.resetHint = extractUsageLimitResetHint(turnWarn);
+        qErr.interruptedPrompt = rawPrompt.trim();
+        throw qErr;
+      }
       if (!turnRes.status || turnRes.status >= 500 || turnRes.status === 429) {
         const gErr = new Error(`Codex ${queuedDuringRun ? '/queue' : '/turns'} gateway error (${turnRes.status || 'network'}): ${turnWarn}`);
         gErr.transientGateway = true;
@@ -1599,6 +1791,14 @@ async function executeAgyDispatch(dispatch, payload, target, client, siblingSids
     } else {
       const agyErrTxt = String(promptRes.json?.error?.message || promptRes.json?.error || promptRes.error || `HTTP ${promptRes.status}`);
       console.warn(`[tuning-worker] AGY /prompt failed for ${sid}: ${agyErrTxt}`);
+      if (isSessionUsageLimitError(promptRes.json?.error?.code || '', agyErrTxt)) {
+        const qErr = new Error(`AGY usage limit reached: ${agyErrTxt}`);
+        qErr.quotaExhausted = true;
+        qErr.sessionId = sid;
+        qErr.resetHint = extractUsageLimitResetHint(agyErrTxt);
+        qErr.interruptedPrompt = rawPrompt.trim();
+        throw qErr;
+      }
       if (!promptRes.status || promptRes.status >= 500 || promptRes.status === 429) {
         const gErr = new Error(`AGY /prompt gateway error (${promptRes.status || 'network'}): ${agyErrTxt}`);
         gErr.transientGateway = true;
@@ -1878,9 +2078,47 @@ export async function runTuningDispatchCycle(signal) {
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    const isStopAct = ['pause_branch', 'cancel_trial', 'stop_workflow'].includes(dispatch.action);
+    if (err?.quotaExhausted && !isStopAct && !payload.extra?.oversight_mode) {
+      const brRow = await one(`SELECT id FROM tuning_branches WHERE workflow_id=$1 AND branch_key=$2`, [dispatch.workflow_id, dispatch.branch_key]).catch(() => null);
+      if (brRow) {
+        const foRes = await transaction(cx => autoFailoverBranchOnUsageLimitTx(cx, dispatch.workflow_id, brRow.id, {
+          sessionId: String(err.sessionId || payload.session_id || ''),
+          error: msg,
+          resetHint: String(err.resetHint || ''),
+          interruptedPrompts: err.interruptedPrompt ? [String(err.interruptedPrompt)] : [],
+          triggerReason: 'dispatch_usage_limited',
+          expectedEpoch: Number(dispatch.epoch || 1),
+          expectedHarness: String(dispatch.harness || payload.harness || ''),
+          expectedTargetAgentId: String(dispatch.target_agent_id || payload.target_agent_id || ''),
+        })).catch(foErr => {
+          console.error(`[tuning-worker] autoFailoverBranchOnUsageLimitTx (dispatch) failed for ${dispatch.branch_key}:`, foErr instanceof Error ? foErr.message : String(foErr));
+          return { switched: false };
+        });
+        if (foRes?.stale) {
+          await transaction(cx => cx.query(
+            `UPDATE tuning_dispatches SET status='superseded', result_json=COALESCE(result_json, '{}'::jsonb) || $2::jsonb, updated_at=now() WHERE id=$1 AND status='claimed'`,
+            [dispatch.id, JSON.stringify({ superseded_stale_quota_error: true, reason: 'branch_already_switched' })],
+          )).catch(() => {});
+          return true;
+        }
+        if (foRes?.switched) {
+          await transaction(cx => cx.query(
+            `UPDATE tuning_dispatches SET status='superseded', result_json=COALESCE(result_json, '{}'::jsonb) || $2::jsonb, updated_at=now() WHERE id=$1 AND status='claimed'`,
+            [dispatch.id, JSON.stringify({ superseded_by_quota_failover: true, handoff_id: foRes.handoffId, to: foRes.toDesc })],
+          )).catch(() => {});
+          console.warn(`[tuning-worker] Dispatch-time quota failover succeeded for ${dispatch.branch_key}: ${foRes.fromDesc} -> ${foRes.toDesc}`);
+          return true;
+        }
+        await transaction(cx => recordBranchUsageLimitTx(cx, dispatch.workflow_id, brRow.id, {
+          sessionId: String(err.sessionId || payload.session_id || ''),
+          error: msg,
+          resetHint: String(err.resetHint || ''),
+        })).catch(() => {});
+      }
+    }
     const isTransient = Boolean(err?.transientGateway) || isTransientGatewayError(msg);
     const attempts = Number(dispatch.result_json?.worker_attempts || 1);
-    const isStopAct = ['pause_branch', 'cancel_trial', 'stop_workflow'].includes(dispatch.action);
     console.error(`[tuning-worker] dispatch ${dispatch.id} (${dispatch.branch_key}/${dispatch.action}) failed (attempt ${attempts}, transient=${isTransient}):`, msg);
     if (isTransient && !isStopAct && attempts < 3) {
       const retryAfter = new Date(Date.now() + attempts * 8000).toISOString();
@@ -1996,7 +2234,7 @@ async function stampBranchSyncBackoff(branchId, prevRt = {}, reason = 'unreachab
 export async function syncLiveAsyncSessionsCycle() {
   await ensureTuningSchema();
   const rows = await many(
-    `SELECT b.id, b.workflow_id, b.branch_key, b.title, b.role, b.harness, b.status, b.epoch,
+    `SELECT b.id, b.workflow_id, b.branch_key, b.title, b.role, b.harness, b.llm_model, b.status, b.epoch,
             b.session_id, b.session_url, b.last_summary, b.tokens_used, b.updated_at,
             b.runtime_context_json, b.codexweb_grant_id, b.target_agent_id AS br_agent_id,
             b.target_agent_owner_id AS br_agent_owner_id,
@@ -2257,25 +2495,102 @@ export async function syncLiveAsyncSessionsCycle() {
       }
 
       if (!stateObserved) continue;
-      // Detect account quota/usage limit exhaustion (e.g., Codex status='usage_limited') so UI shows prominent alert, notifies owner/lead, and stops lead from blindly dispatching doomed turns!
+      // Fetch & persist subscription remaining quota (5h / weekly) for main cards (master + top-level primary subtasks, NOT split sub-shards)
+      let quotaChanged = false;
+      let freshQuota = null;
+      if (!b.parent_branch_key) {
+        const effAgentId = String(b.br_agent_id || b.wf_agent_id || target?.id || '');
+        freshQuota = await fetchBranchSubscriptionQuota(client, b.harness, {
+          targetAgentId: effAgentId,
+          llmModel: b.llm_model || '',
+        }).catch(() => null);
+        if (freshQuota) {
+          const prevQ = rt.subscription_quota && typeof rt.subscription_quota === 'object' ? rt.subscription_quota : null;
+          const prevAgeMs = prevQ?.updated_at ? (Date.now() - Date.parse(String(prevQ.updated_at))) : Infinity;
+          if (!subscriptionQuotaSemanticallySame(prevQ, freshQuota) || !Number.isFinite(prevAgeMs) || prevAgeMs > 5 * 60 * 1000) {
+            rt.subscription_quota = freshQuota;
+            quotaChanged = true;
+          }
+        }
+      }
+      // Detect account quota/usage limit exhaustion (reactive usage_limited OR proactive 0% remaining when ready fallbacks exist)
+      const proactiveZeroQuota = Boolean(
+        !isRunning
+        && !usageLimit?.limited
+        && freshQuota
+        && freshQuota.remaining_percent === 0
+        && !freshQuota.unlimited
+        && Array.isArray(rt.quota_fallbacks)
+        && rt.quota_fallbacks.some(f => f?.status === 'ready')
+        && (Array.isArray(freshQuota.windows) && freshQuota.windows.some(w =>
+          w.remaining_percent === 0 && (!w.reset_at || Date.parse(String(w.reset_at)) > Date.now()),
+        )),
+      );
       let usageLimitClearedNow = false;
-      if (usageLimit?.limited && !isRunning && b.session_id) {
-        const prevUl = rt.usage_limit_alert && typeof rt.usage_limit_alert === 'object' ? rt.usage_limit_alert : null;
-        if (!prevUl?.active || String(prevUl.turn_end_id || '') !== String(usageLimit.turnEndId || '')) {
+      if ((usageLimit?.limited || proactiveZeroQuota) && !isRunning && b.session_id) {
+        const zeroWin = proactiveZeroQuota
+          ? (freshQuota.windows || []).find(w => w.remaining_percent === 0)
+          : null;
+        const effErr = usageLimit?.limited
+          ? usageLimit.error
+          : `订阅${zeroWin?.label ? ` (${zeroWin.label})` : ''}剩余额度已归零 (0%)`;
+        const effResetHint = usageLimit?.limited
+          ? usageLimit.resetHint
+          : (zeroWin?.reset_at ? new Date(zeroWin.reset_at).toLocaleString('zh-CN', { hour12: false }) : '');
+        const effTurnEndId = usageLimit?.limited
+          ? usageLimit.turnEndId
+          : `quota-zero-${zeroWin?.id || 'main'}-${zeroWin?.reset_at || Date.now()}`;
+        const hasConfiguredFallbacks = Array.isArray(rt.quota_fallbacks) && rt.quota_fallbacks.some(f => f?.status === 'ready');
+        if (hasConfiguredFallbacks) {
           try {
-            const ulRes = await transaction(cx => recordBranchUsageLimitTx(cx, b.workflow_id, b.id, {
+            const drainedQ = b.harness === 'codex'
+              ? await drainCodexQueuedPrompts(client, b.session_id)
+              : { texts: [], ids: [] };
+            const carried = [
+              ...(usageLimit?.lastFailedPrompt ? [usageLimit.lastFailedPrompt] : []),
+              ...drainedQ.texts,
+            ];
+            const foRes = await transaction(cx => autoFailoverBranchOnUsageLimitTx(cx, b.workflow_id, b.id, {
               sessionId: b.session_id,
-              turnEndId: usageLimit.turnEndId,
-              error: usageLimit.error,
-              resetHint: usageLimit.resetHint,
+              turnEndId: effTurnEndId,
+              error: effErr,
+              resetHint: effResetHint,
+              interruptedPrompts: carried,
+              triggerReason: usageLimit?.limited ? 'usage_limited' : 'quota_zero_remaining',
+              expectedEpoch: Number(b.epoch || 1),
+              expectedHarness: String(b.harness || ''),
+              expectedTargetAgentId: String(b.br_agent_id || b.wf_agent_id || ''),
             }));
-            if (ulRes?.recorded) {
-              console.warn(`[tuning-worker] Usage-limited ${b.harness} session ${b.session_id} (${b.branch_key}): ${usageLimit.resetHint || usageLimit.error.slice(0, 120)}`);
+            if (foRes?.switched) {
+              if (b.harness === 'codex' && drainedQ.ids.length) {
+                await clearCodexQueueItems(client, b.session_id, drainedQ.ids).catch(() => {});
+              }
+              console.warn(`[tuning-worker] Auto-failed-over ${b.branch_key} on ${usageLimit?.limited ? 'usage_limited' : '0% quota'}: ${foRes.fromDesc} -> ${foRes.toDesc}`);
               synced += 1;
               continue;
             }
-          } catch (ulErr) {
-            console.error(`[tuning-worker] recordBranchUsageLimitTx failed for ${b.branch_key}:`, ulErr instanceof Error ? ulErr.message : String(ulErr));
+          } catch (foErr) {
+            console.error(`[tuning-worker] autoFailoverBranchOnUsageLimitTx failed for ${b.branch_key}:`, foErr instanceof Error ? foErr.message : String(foErr));
+          }
+        }
+        if (usageLimit?.limited) {
+          const prevUl = rt.usage_limit_alert && typeof rt.usage_limit_alert === 'object' ? rt.usage_limit_alert : null;
+          if (!prevUl?.active || String(prevUl.turn_end_id || '') !== String(usageLimit.turnEndId || '')) {
+            try {
+              const ulRes = await transaction(cx => recordBranchUsageLimitTx(cx, b.workflow_id, b.id, {
+                sessionId: b.session_id,
+                turnEndId: usageLimit.turnEndId,
+                error: usageLimit.error,
+                resetHint: usageLimit.resetHint,
+              }));
+              if (ulRes?.recorded) {
+                console.warn(`[tuning-worker] Usage-limited ${b.harness} session ${b.session_id} (${b.branch_key}): ${usageLimit.resetHint || usageLimit.error.slice(0, 120)}`);
+                synced += 1;
+                continue;
+              }
+            } catch (ulErr) {
+              console.error(`[tuning-worker] recordBranchUsageLimitTx failed for ${b.branch_key}:`, ulErr instanceof Error ? ulErr.message : String(ulErr));
+            }
           }
         }
       } else if (rt.usage_limit_alert?.active) {
@@ -2409,7 +2724,7 @@ export async function syncLiveAsyncSessionsCycle() {
       const updatedMs = b.updated_at ? Date.parse(String(b.updated_at)) : nowMs;
       const breakdownAdded = Boolean(rt.token_breakdown && !b.runtime_context_json?.token_breakdown?.source);
       const stalledRunning = b.status === 'running' && nextStatus === 'running' && !summaryChanged && !fullChanged && tokensDelta <= 0 && (nowMs - updatedMs > 20 * 60 * 1000);
-      if (!statusChanged && !summaryChanged && !fullChanged && tokensDelta <= 0 && !breakdownAdded && !stalledRunning && !contextCompactedNow && !hasPendingRectToFinalize && !usageLimitClearedNow) {
+      if (!statusChanged && !summaryChanged && !fullChanged && tokensDelta <= 0 && !breakdownAdded && !stalledRunning && !contextCompactedNow && !hasPendingRectToFinalize && !usageLimitClearedNow && !quotaChanged) {
         // AR11: Always stamp last_polled_at (without bumping updated_at) so fair round-robin LRU rotates across >16 sessions!
         await one(
           `UPDATE tuning_branches SET runtime_context_json = jsonb_set(COALESCE(runtime_context_json, '{}'::jsonb), '{last_polled_at}', to_jsonb($2::text), true) WHERE id=$1 RETURNING id`,

@@ -7,6 +7,7 @@ import {
 import { JOB_LABELS, branchStatus, ExperimentStatus, EditSubtaskModal, QuickHandoffModal, SubtaskProgressModal, HarnessModelEffortPicker, formatModelEffortBadge, extractEventDetailLines, type ModelsByHarness } from './tuning-subtask';
 import { CloseoutModal } from './tuning-closeout';
 import { BackupDelegateInviteBanner, BackupDelegatePoolSection, OversightPanel, type BackupDelegateDraft } from './tuning-collab';
+import { QuotaFallbackInviteBanner } from './tuning-quota-fallback';
 import { AgentsCompactSection } from './agents';
 import { CreateCustomTemplateModal, type TaskTemplate } from './tuning-templates';
 import { BranchMarkdownWithFileLinks } from './tuning-file-preview';
@@ -590,7 +591,7 @@ function WorkflowLogicGraph({
       ulRaw?.active === true
       && (!ulRaw.session_id || String(ulRaw.session_id) === String(b.session_id || ''))
       && (!ulRaw.harness || String(ulRaw.harness) === String(b.harness || ''))
-      && (!ulRaw.target_agent_id || String(ulRaw.target_agent_id) === String(b.target_agent_id || '')),
+      && (!ulRaw.target_agent_id || String(ulRaw.target_agent_id) === String(b.target_agent_id || wf.target_agent_id || '')),
     );
     const usageResetHint = isUsageLimited ? String(ulRaw?.reset_hint || '').trim() : '';
 
@@ -771,6 +772,79 @@ function WorkflowLogicGraph({
                 )}
                 {rotCnt > 0 && (
                   <span className="tuning-pill overlay" title={`已完成 ${rotCnt} 次原会话原生 /compact 压缩（不新增临时会话）`}>压缩 ×{rotCnt}</span>
+                )}
+              </>
+            );
+          })()}
+          {!isShardChild && !b.parent_branch_key && (() => {
+            const sq = b.runtime_context_json?.subscription_quota;
+            if (!sq || typeof sq !== 'object') return null;
+            if (String(sq.harness || '').toLowerCase() !== String(b.harness || '').toLowerCase()) return null;
+            const effAgentId = String(b.target_agent_id || wf.target_agent_id || '');
+            if (sq.target_agent_id && effAgentId && String(sq.target_agent_id) !== effAgentId) return null;
+            const wins: Array<{ label?: string; remaining_percent?: number; used_percent?: number; reset_at?: string | null }> = Array.isArray(sq.windows) ? sq.windows : [];
+            if (!wins.length && !sq.unlimited) return null;
+            const sev = sq.severity === 'danger' ? 'danger' : sq.severity === 'warn' ? 'warn' : 'quota-ok';
+            const icon = sev === 'quota-ok' ? '🔋' : '🪫';
+            let pillText = '';
+            if (sq.unlimited && !wins.length) {
+              pillText = `${icon} 订阅 无限`;
+            } else if (wins.length >= 2) {
+              pillText = `${icon} 订阅余 ${wins.slice(0, 2).map(w => `${w.label || ''} ${Math.round(Number(w.remaining_percent ?? 0))}%`.trim()).join(' · ')}`;
+            } else {
+              const w0 = wins[0];
+              pillText = `${icon} 订阅余 ${Math.round(Number(w0.remaining_percent ?? sq.remaining_percent ?? 0))}%${w0.label ? ` (${w0.label})` : ''}`;
+            }
+            const tipLines = [
+              `${String(sq.harness || '').toUpperCase()} 订阅剩余用量${sq.plan_type ? `（${sq.plan_type}）` : sq.group_name ? `（${sq.group_name}）` : ''}`,
+              ...wins.map(w => {
+                const resetStr = w.reset_at ? ` · 重置 ${chineseDate(w.reset_at)}` : '';
+                return `- ${w.label || '窗口'}：剩余 ${Math.round(Number(w.remaining_percent ?? 0))}%（已用 ${Math.round(Number(w.used_percent ?? 0))}%）${resetStr}`;
+              }),
+              ...(sq.credits_remaining != null ? [`- 额外积分余额：${sq.credits_remaining}`] : []),
+              ...(sq.updated_at ? [`最近同步：${chineseDate(sq.updated_at)}`] : []),
+              '额度偏低时可点击「修改」或执行器下拉框提前切流/换实例',
+            ];
+            return (
+              <span
+                className={`tuning-pill mono ${sev}`}
+                data-testid={`node-sub-quota-${b.branch_key}`}
+                title={tipLines.join('\n')}
+              >
+                {pillText}
+              </span>
+            );
+          })()}
+          {!isShardChild && !b.parent_branch_key && (() => {
+            const qfs: Row[] = Array.isArray(b.runtime_context_json?.quota_fallbacks) ? b.runtime_context_json.quota_fallbacks : [];
+            const readyQfs = qfs.filter(q => q?.status === 'ready');
+            const pendingQfs = qfs.filter(q => q?.status === 'pending_acceptance');
+            const foHist: Row[] = Array.isArray(b.runtime_context_json?.quota_failover_history) ? b.runtime_context_json.quota_failover_history : [];
+            if (!qfs.length && !foHist.length) return null;
+            const tip = [
+              `额度耗尽自动备选（已就绪 ${readyQfs.length}/${qfs.length}）`,
+              ...qfs.map((q, i) => `#${i + 1} [${q.status === 'ready' ? '就绪' : q.status === 'pending_acceptance' ? '待同事确认' : '已谢绝'}] ${q.source === 'colleague' ? `@${q.member_id}·` : ''}${q.agent_name || '待选实例'} · ${String(q.harness || '').toUpperCase()}${q.llm_model ? ` · ${q.llm_model}` : ''}${q.reasoning_effort ? ` (${q.reasoning_effort})` : ''}`),
+              ...(foHist.length ? [`已自动容灾切换 ${foHist.length} 次（最近：${chineseDate(foHist[foHist.length - 1]?.at)}）`] : []),
+            ].join('\n');
+            return (
+              <>
+                {qfs.length > 0 && (
+                  <span
+                    className={`tuning-pill ${readyQfs.length > 0 ? 'formal' : 'warn'}`}
+                    data-testid={`node-quota-fallbacks-${b.branch_key}`}
+                    title={tip}
+                  >
+                    🛡️ 备选 {readyQfs.length}{pendingQfs.length > 0 ? `(+${pendingQfs.length}待确认)` : ''}
+                  </span>
+                )}
+                {foHist.length > 0 && (
+                  <span
+                    className="tuning-pill overlay"
+                    data-testid={`node-quota-failover-count-${b.branch_key}`}
+                    title={tip}
+                  >
+                    🔄 容灾 ×{foHist.length}
+                  </span>
                 )}
               </>
             );
@@ -4389,7 +4463,7 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
             ul?.active === true
             && (!ul.session_id || String(ul.session_id) === String(b.session_id || ''))
             && (!ul.harness || String(ul.harness) === String(b.harness || ''))
-            && (!ul.target_agent_id || String(ul.target_agent_id) === String(b.target_agent_id || '')),
+            && (!ul.target_agent_id || String(ul.target_agent_id) === String(b.target_agent_id || wf.target_agent_id || '')),
           );
         });
         const dr = wf.delivery_review_json || null;
@@ -4597,7 +4671,7 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
                             {ul.reset_hint ? ` · 预计恢复：${ul.reset_hint}` : ''}
                             {ul.error ? ` — ${String(ul.error).slice(0, 140)}` : ''}
                           </span>
-                          {(canManageWorkflow || editableSet.has(String(b.branch_key))) && (
+                          {(canManageWorkflow || editableBranchSet.has(String(b.branch_key))) && (
                             <span className="row-actions" style={{ gap: 6 }}>
                               <button
                                 type="button"
@@ -4950,6 +5024,15 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
           </div>
         );
       })()}
+
+      {/* Prominent inline accept banner if the current logged-in colleague is invited as a quota failover backup */}
+      <QuotaFallbackInviteBanner
+        wf={wf}
+        branches={branches}
+        me={me}
+        busy={busy}
+        onRunControl={async (b, m) => { await runControl(b, m); }}
+      />
 
       {/* Prominent inline accept banner if the current logged-in colleague is invited to any backup parallel delegate pool */}
       <BackupDelegateInviteBanner
@@ -6094,7 +6177,7 @@ export function TuningDetailPage({ me, id }: { me: Identity; id: string }) {
         <TuningModal
           title={`🔐 任务成员权限配置（TASK-${wf.task_number}）`}
           ariaLabel="任务成员权限配置"
-          className="modal-wide"
+          wide
           onClose={() => openModal(null)}
         >
           <WorkflowMemberPermissionsForm

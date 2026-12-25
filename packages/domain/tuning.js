@@ -6172,23 +6172,67 @@ function isWorkflowAdminOrSystem(actor) {
   return actor.role === 'owner' || actor.role === 'admin';
 }
 
-export function resolveWorkflowPermission(actor, workflow, branches = [], overseers = []) {
+export function resolveWorkflowPermission(actor, workflow, branches = [], overseers = [], activeGrants = null) {
   const actorId = String(actor?.id || '');
   const isAdmin = isWorkflowAdminOrSystem(actor);
   const isCreator = Boolean(actorId && workflow?.created_by && String(workflow.created_by) === actorId);
   const isViewer = actor?.role === 'viewer';
   const canManage = !isViewer && (isAdmin || isCreator);
+  const wfIdStr = String(workflow?.id || '');
+
+  // Q01: Real-time active grant verification map (FAIL-CLOSED when activeGrants is absent or grant is revoked!)
+  const verifiedGrantById = new Map();
+  if (Array.isArray(activeGrants)) {
+    for (const g of activeGrants) {
+      if (!g || !g.id) continue;
+      if (String(g.status || '') !== 'active' || g.revoked_at) continue;
+      if (wfIdStr && g.workflow_id && String(g.workflow_id) !== wfIdStr) continue;
+      verifiedGrantById.set(String(g.id), g);
+    }
+  }
 
   const ownedBranchKeys = [];
   const pendingDelegateBranchKeys = [];
   const backupPoolBranchKeys = [];
+  const quotaFallbackBranchKeys = [];
+  let isActiveLeadQuotaFailover = false;
   for (const b of branches || []) {
     if (!b || !b.branch_key) continue;
     const isMaster = b.role === 'master' || b.branch_key === 'lead';
-    if (!isMaster) {
+    const qfs = Array.isArray(b.runtime_context_json?.quota_fallbacks) ? b.runtime_context_json.quota_fallbacks : [];
+    if (actorId && qfs.some(x => {
+      if (x?.source !== 'colleague' || String(x?.member_id || '') !== actorId) return false;
+      const st = String(x?.status || '');
+      if (st === 'pending_acceptance') return true;
+      if (st === 'ready') {
+        if (!Array.isArray(activeGrants)) return false;
+        const g = x.codexweb_grant_id ? verifiedGrantById.get(String(x.codexweb_grant_id)) : null;
+        return Boolean(g && String(g.grantor_member_id || '') === actorId);
+      }
+      return false;
+    })) {
+      quotaFallbackBranchKeys.push(b.branch_key);
+    }
+    const activeQf = b.runtime_context_json?.active_quota_failover;
+    const liveGrant = b.codexweb_grant_id ? verifiedGrantById.get(String(b.codexweb_grant_id)) : null;
+    const isActorActiveFailoverHost = Boolean(
+      actorId
+      && b.codexweb_grant_id
+      && liveGrant
+      && String(liveGrant.grantor_member_id || '') === actorId
+      && String(b.target_agent_owner_id || '') === actorId
+      && activeQf
+      && String(activeQf.grant_id || '') === String(b.codexweb_grant_id)
+      && (!liveGrant.scope_ref || String(liveGrant.scope_ref).startsWith(`qfb:${b.branch_key}:`) || String(liveGrant.scope_ref) === String(b.branch_key)),
+    );
+    if (isMaster) {
+      if (isActorActiveFailoverHost) {
+        isActiveLeadQuotaFailover = true;
+      }
+    } else {
       if (b.delegation_status === 'pending_acceptance' && String(b.delegation_json?.to_member_id || '') === actorId) {
         pendingDelegateBranchKeys.push(b.branch_key);
-      } else if (actorId && String(b.assignee_member_id || '') === actorId && b.delegation_status !== 'pending_acceptance') {
+      } else if (actorId && ((String(b.assignee_member_id || '') === actorId && b.delegation_status !== 'pending_acceptance') || isActorActiveFailoverHost)) {
         ownedBranchKeys.push(b.branch_key);
       }
       const backups = Array.isArray(b.backup_delegates_json) ? b.backup_delegates_json : [];
@@ -6208,7 +6252,7 @@ export function resolveWorkflowPermission(actor, workflow, branches = [], overse
     }
   }
   const overseerIds = [...activeOverseerIds, ...pendingOverseerIds];
-  const isAssignee = ownedBranchKeys.length > 0 || pendingDelegateBranchKeys.length > 0 || backupPoolBranchKeys.length > 0;
+  const isAssignee = ownedBranchKeys.length > 0 || pendingDelegateBranchKeys.length > 0 || backupPoolBranchKeys.length > 0 || quotaFallbackBranchKeys.length > 0;
   const isOverseer = overseerIds.length > 0;
   const memberPerms = normalizeMemberPermissions(workflow?.objective_json?.member_permissions);
   const customGrant = actorId ? (memberPerms.find(p => p.member_id === actorId) || null) : null;
@@ -6249,6 +6293,8 @@ export function resolveWorkflowPermission(actor, workflow, branches = [], overse
     owned_branch_keys: isViewer ? [] : ownedBranchKeys,
     pending_delegate_branch_keys: isViewer ? [] : pendingDelegateBranchKeys,
     backup_pool_branch_keys: isViewer ? [] : backupPoolBranchKeys,
+    quota_fallback_branch_keys: isViewer ? [] : quotaFallbackBranchKeys,
+    is_active_lead_quota_failover: !isViewer && isActiveLeadQuotaFailover,
     overseer_ids: overseerIds,
     active_overseer_ids: isViewer ? [] : activeOverseerIds,
     pending_overseer_ids: isViewer ? [] : pendingOverseerIds,
@@ -6273,6 +6319,21 @@ async function listVisibleWorkflowIdsForActor(cx, actor) {
                 WHERE elem->>'member_id' = $1 AND elem->>'status' IN ('pending_acceptance','accepted')
               )
             ))
+        OR EXISTS (
+          SELECT 1 FROM jsonb_array_elements(COALESCE(b.runtime_context_json->'quota_fallbacks', '[]'::jsonb)) qf
+          WHERE qf->>'source' = 'colleague' AND qf->>'member_id' = $1
+            AND (
+              qf->>'status' = 'pending_acceptance'
+              OR (
+                qf->>'status' = 'ready'
+                AND EXISTS (
+                  SELECT 1 FROM tuning_codexweb_grants g
+                  WHERE g.id = qf->>'codexweb_grant_id' AND g.workflow_id = w.id
+                    AND g.grantor_member_id = $1 AND g.status = 'active' AND g.revoked_at IS NULL
+                )
+              )
+            )
+        )
         OR o.overseer_member_id = $1
         OR EXISTS (
           SELECT 1 FROM jsonb_array_elements(COALESCE(w.objective_json->'member_permissions', '[]'::jsonb)) mp
@@ -6315,9 +6376,29 @@ async function assertControlActionPermissionTx(cx, actor, workflow, action, rawI
   const ownsBranch = (bk) => Boolean(bk) && perms.editable_branch_keys.includes(bk);
   const hasPendingDelegate = (bk) => Boolean(bk) && perms.pending_delegate_branch_keys.includes(bk);
   const inBackupPool = (bk) => Boolean(bk) && perms.backup_pool_branch_keys.includes(bk);
+  const inQuotaFallback = (bk) => Boolean(bk) && (perms.quota_fallback_branch_keys || []).includes(bk);
+  const isLeadFailoverHost = Boolean(perms.is_active_lead_quota_failover);
   const ownsActiveOverseer = (oid) => Boolean(oid) && perms.active_overseer_ids.includes(oid);
   const ownsPendingOverseer = (oid) => Boolean(oid) && perms.pending_overseer_ids.includes(oid);
   const ownsAnyOverseer = (oid) => Boolean(oid) && perms.overseer_ids.includes(oid);
+
+  // When lead has automatically failed over onto a pre-authorized colleague's CodexWeb instance,
+  // allow that colleague's MCP session to perform routine lead orchestration actions (dispatch, answer, split, milestone, overall report)
+  // while STILL keeping human admin/destructive actions (change_objective, delete, waive, delivery_review, permissions) locked to creator/admin!
+  const LEAD_FAILOVER_ALLOWED_ACTIONS = new Set([
+    'dispatch_dsh',
+    'answer_branch',
+    'ask_branch',
+    'split_branch',
+    'request_overall_report',
+    'guardrail_ack',
+    'update_branch_step',
+    'report_external_job',
+    'sync_compute_env',
+  ]);
+  if (isLeadFailoverHost && LEAD_FAILOVER_ALLOWED_ACTIONS.has(action)) {
+    return;
+  }
 
   // Global-only admin/lead actions — strictly forbidden for assignees and overseers
   const LEAD_ONLY_ACTIONS = new Set([
@@ -6501,6 +6582,27 @@ async function assertControlActionPermissionTx(cx, actor, workflow, action, rawI
     return;
   }
 
+  if (action === 'accept_quota_fallback' || action === 'decline_quota_fallback') {
+    ensure(
+      inQuotaFallback(branchKey),
+      'FORBIDDEN',
+      `仅受邀作为分支 ${branchKey || '(未指定)'} 额度备选接管人的同事本人可接受或拒绝预授权邀请`,
+      403,
+    );
+    return;
+  }
+
+  if (action === 'revoke_quota_fallback') {
+    const targetMemberId = String(rawInput?.member_id || actor.id || '').trim();
+    ensure(
+      inQuotaFallback(branchKey) && targetMemberId === String(actor.id),
+      'FORBIDDEN',
+      '仅管理员、任务创建人或备选接管同事本人可撤销额度备选预授权',
+      403,
+    );
+    return;
+  }
+
   // Independent Oversight module actions (strictly scoped to own overseer record)
   if (action === 'accept_overseer' || action === 'decline_overseer') {
     ensure(ownsPendingOverseer(overseerId), 'FORBIDDEN', '仅受邀监管同事本人可接受或拒绝该独立监管邀请', 403);
@@ -6589,9 +6691,10 @@ async function requireWorkflowAccess(cx, actor, workflowId, { write = false, loc
     cx,
   );
   if (!row) throw hidden();
-  const [brs, ovs] = await Promise.all([
+  const [brs, ovs, activeGrants] = await Promise.all([
     many(
-      `SELECT branch_key, role, assignee_member_id, delegation_status, delegation_json, backup_delegates_json
+      `SELECT branch_key, role, assignee_member_id, delegation_status, delegation_json, backup_delegates_json,
+              codexweb_grant_id, target_agent_owner_id, runtime_context_json
        FROM tuning_branches WHERE workflow_id=$1`,
       [workflowId],
       cx,
@@ -6602,8 +6705,14 @@ async function requireWorkflowAccess(cx, actor, workflowId, { write = false, loc
       [workflowId],
       cx,
     ),
+    many(
+      `SELECT id, workflow_id, scope_kind, scope_ref, grantor_member_id, agent_id, status, revoked_at
+       FROM tuning_codexweb_grants WHERE workflow_id=$1 AND status='active' AND revoked_at IS NULL`,
+      [workflowId],
+      cx,
+    ),
   ]);
-  const perms = resolveWorkflowPermission(actor, row, brs, ovs);
+  const perms = resolveWorkflowPermission(actor, row, brs, ovs, activeGrants);
   ensure(perms.can_view, 'FORBIDDEN', '您未被邀请参与该 A2A 协作任务，无权查看或操作', 403);
   if (write) ensure(actor.role !== 'viewer' && row.rank >= 2, 'FORBIDDEN', '当前成员对该 A2A 协作任务无写权限', 403);
   row._permissions = perms;
@@ -6934,6 +7043,18 @@ export async function listWorkflows(actor) {
     if (!findingsByWf.has(f.workflow_id)) findingsByWf.set(f.workflow_id, []);
     findingsByWf.get(f.workflow_id).push(f);
   }
+  const activeGrantRowsList = rows.length
+    ? await many(
+        `SELECT id, workflow_id, scope_kind, scope_ref, grantor_member_id, agent_id, status, revoked_at
+         FROM tuning_codexweb_grants WHERE workflow_id = ANY($1::uuid[]) AND status='active' AND revoked_at IS NULL`,
+        [rows.map(r => r.id)],
+      )
+    : [];
+  const activeGrantsByWf = new Map();
+  for (const g of activeGrantRowsList) {
+    if (!activeGrantsByWf.has(g.workflow_id)) activeGrantsByWf.set(g.workflow_id, []);
+    activeGrantsByWf.get(g.workflow_id).push(g);
+  }
   const poolInfo = redactPoolForVisibleWorkflows(await getDynamicResourcePool(), visibleWfIds);
   const orgMembers = await many(`SELECT id, name, role FROM members WHERE active=true ORDER BY id`);
   return {
@@ -6945,7 +7066,8 @@ export async function listWorkflows(actor) {
       const coStateRaw = evaluateCloseoutState(w, gEval, liveCand, { useFrozenSnapshot: ['waiting_review', 'completed'].includes(w.status) });
       const wfBranches = byWf.get(w.id) || [];
       const wfOverseers = overseersByWf.get(w.id) || [];
-      const perms = resolveWorkflowPermission(actor, w, wfBranches, wfOverseers);
+      const wfActiveGrants = activeGrantsByWf.get(w.id) || [];
+      const perms = resolveWorkflowPermission(actor, w, wfBranches, wfOverseers, wfActiveGrants);
       if (!perms.can_view) return null;
       const wfOpenFindings = (findingsByWf.get(w.id) || []).filter(f => Number(f.objective_version) === Number(w.objective_version));
       const pendingDelegationsForMe = wfBranches.filter(b => b.delegation_status === 'pending_acceptance' && b.delegation_json?.to_member_id === actor.id);
@@ -13173,8 +13295,15 @@ export async function executeControlAction(actor, workflowId, rawInput) {
       ensure(workflow.status !== 'completed', 'WORKFLOW_COMPLETED', '工作流已结项，不可修改运行态上下文', 409);
       const b = await getBranch(String(rawInput.branch_key || ''));
       const rawPatch = rawInput.runtime_context && typeof rawInput.runtime_context === 'object' ? { ...rawInput.runtime_context } : {};
-      // L03 & L15: Protected control-plane fields CANNOT be overwritten via raw update_runtime_context!
-      for (const protectedKey of ['external_job', 'stop_wait', 'stop_pending', 'stop_unverified', 'first_started_epoch', 'never_started', 'operator_attribution', 'summary_meta', 'structured_summary_meta']) {
+      // L03 & L15 & Q02: Protected control-plane fields CANNOT be overwritten via raw update_runtime_context!
+      for (const protectedKey of [
+        'external_job', 'stop_wait', 'stop_pending', 'stop_unverified',
+        'first_started_epoch', 'never_started', 'operator_attribution',
+        'summary_meta', 'structured_summary_meta',
+        'quota_fallbacks', 'active_quota_failover', 'quota_exhausted_targets', 'quota_failover_history',
+        'usage_limit_alert', 'subscription_quota',
+        'pending_context_rotation', 'context_rotations_count', 'rules_version_applied',
+      ]) {
         delete rawPatch[protectedKey];
       }
       const nextRt = {
@@ -13222,6 +13351,17 @@ export async function executeControlAction(actor, workflowId, rawInput) {
         termination_criteria: z.string().trim().max(600).optional(),
         backup_delegates: z.array(backupDelegateSpecSchema).max(6).optional(),
         target_agent_id: z.string().trim().max(80).nullable().optional(),
+        quota_fallbacks: z.array(z.object({
+          id: z.string().trim().max(80).optional(),
+          source: z.enum(['self', 'colleague']),
+          member_id: z.string().trim().max(80).optional().default(''),
+          agent_id: z.string().trim().max(80).nullable().optional().default(''),
+          harness: z.enum(['dsh', 'codex', 'agy']),
+          llm_provider: z.string().trim().max(80).optional().default(''),
+          llm_model: z.string().trim().max(120).optional().default(''),
+          reasoning_effort: z.string().trim().max(40).optional().default(''),
+          note: z.string().trim().max(240).optional().default(''),
+        })).max(8).optional(),
       }).parse(rawInput);
 
       const fromHarness = b.harness || 'dsh';
@@ -13425,15 +13565,36 @@ export async function executeControlAction(actor, workflowId, rawInput) {
         nextBackupEntries = normBk.entries;
         newlyAddedBackups = normBk.newlyAdded;
       }
+      let newlyInvitedQuotaFallbacks = [];
+      let revokedActiveQuotaGrant = false;
+      if (cfg.quota_fallbacks !== undefined) {
+        const normQf = await normalizeQuotaFallbacksTx(cx, actor, workflow, b, cfg.quota_fallbacks);
+        nextRt = { ...nextRt, quota_fallbacks: normQf.entries };
+        newlyInvitedQuotaFallbacks = normQf.newlyInvited;
+        if (
+          normQf.revokedGrantIds?.length
+          && b.codexweb_grant_id
+          && normQf.revokedGrantIds.includes(String(b.codexweb_grant_id))
+        ) {
+          revokedActiveQuotaGrant = true;
+          delete nextRt.active_quota_failover;
+          delete nextRt.subscription_quota;
+        }
+      }
       await syncWorkflowMasterAgentTx(b, agCfg);
       const b2 = await one(
         `UPDATE tuning_branches
          SET title=$2, harness=$3, llm_provider=$17, llm_model=$18, reasoning_effort=$19,
-             target_agent_id=$25, target_agent_name=$26, target_agent_kind=$27, target_agent_owner_id=$28,
+             target_agent_id=CASE WHEN $29 THEN NULL ELSE $25 END,
+             target_agent_name=CASE WHEN $29 THEN NULL ELSE $26 END,
+             target_agent_kind=CASE WHEN $29 THEN NULL ELSE $27 END,
+             target_agent_owner_id=CASE WHEN $29 THEN NULL ELSE $28 END,
+             codexweb_grant_id=CASE WHEN $29 THEN NULL ELSE codexweb_grant_id END,
+             assignee_member_id=CASE WHEN $29 AND role <> 'master' THEN NULL ELSE assignee_member_id END,
              project_path=$4, skill_ref=$5, skills_json=$6,
-             agents_preset_mode=$7, agents_preset_text=$8, status=$9,
-             session_id=CASE WHEN $10 THEN $15 ELSE session_id END,
-             session_url=CASE WHEN $10 THEN $16 ELSE session_url END,
+             agents_preset_mode=$7, agents_preset_text=$8, status=CASE WHEN $29 AND status='running' THEN 'idle' ELSE $9 END,
+             session_id=CASE WHEN $10 OR $29 THEN $15 ELSE session_id END,
+             session_url=CASE WHEN $10 OR $29 THEN $16 ELSE session_url END,
              runtime_context_json=$11, handoff_history_json=$12, step_flow_json=$13,
              allow_split=$20, max_splits=$21, scope_contract=$22, termination_criteria=$23, backup_delegates_json=$24,
              epoch=epoch+1, last_summary=$14, updated_at=now()
@@ -13443,8 +13604,8 @@ export async function executeControlAction(actor, workflowId, rawInput) {
           nextMode, nextPreset, nextStatus, sessionResetNeeded,
           JSON.stringify(nextRt), JSON.stringify(nextHistory), JSON.stringify(nextSteps),
           cfgSummary,
-          syncCfgSid,
-          syncCfgUrl,
+          revokedActiveQuotaGrant ? null : syncCfgSid,
+          revokedActiveQuotaGrant ? null : syncCfgUrl,
           nextLlmProvider,
           nextLlmModel,
           nextReasoningEffort,
@@ -13457,6 +13618,7 @@ export async function executeControlAction(actor, workflowId, rawInput) {
           agCfg.dbAgentName,
           agCfg.dbAgentKind,
           agCfg.dbAgentOwnerId,
+          revokedActiveQuotaGrant,
         ],
         cx,
       );
@@ -13470,6 +13632,20 @@ export async function executeControlAction(actor, workflowId, rawInput) {
           branch_key: b2.branch_key,
           from_member_id: actor.id,
           message: `同事 @${actor.id} 邀请您加入 TASK-${workflow.task_number} 子任务「${b2.branch_key}」的备选并行委派池${bk.note ? `：${bk.note}` : ''}`,
+          url: `/tuning/${workflowId}?focus=${encodeURIComponent(b2.branch_key)}`,
+        });
+      }
+      for (const qf of newlyInvitedQuotaFallbacks) {
+        await emitTuningEvent(cx, workflow, actor.id, b2.branch_key, 'quota_fallback_invited',
+          `已邀请同事 ${qf.member_name || qf.member_id} (@${qf.member_id}) 作为分支 ${b2.branch_key}${isMasterBr ? '（主控）' : ''} 的额度耗尽自动备选实例（期望 ${String(qf.harness || 'codex').toUpperCase()}）`,
+          { fallback_id: qf.id, invite_id: qf.invite_id, member_id: qf.member_id, harness: qf.harness, note: qf.note });
+        await notify(cx, workflow.task_id, qf.member_id, 'tuning_quota_fallback_invite', `tuning:qf_inv:${workflowId}:${b2.branch_key}:${qf.invite_id}`, {
+          workflow_id: workflowId,
+          task_number: workflow.task_number,
+          branch_key: b2.branch_key,
+          fallback_id: qf.id,
+          from_member_id: actor.id,
+          message: `🔋 同事 @${actor.id} 邀请您作为 TASK-${workflow.task_number} 分支「${b2.branch_key}${isMasterBr ? '（主控）' : ''}」的额度耗尽备选实例（期望 ${String(qf.harness || 'codex').toUpperCase()}${qf.llm_model ? ` · ${qf.llm_model}` : ''}），点此确认预授权后即可在主账号耗尽时全自动无缝接管`,
           url: `/tuning/${workflowId}?focus=${encodeURIComponent(b2.branch_key)}`,
         });
       }
@@ -16085,6 +16261,167 @@ export async function executeControlAction(actor, workflowId, rawInput) {
           ? `同事 @${targetMemberId} 已谢绝加入 ${b.branch_key} 备选并行执行池`
           : `已将 @${targetMemberId} 移出 ${b.branch_key} 备选并行执行池并撤销备选授权`,
         { member_id: targetMemberId });
+      return { workflow, branch: b2 };
+    }
+
+    // ==================== QUOTA FALLBACK COLLEAGUE PRE-AUTHORIZATION (ACCEPT / DECLINE / REVOKE) ====================
+    if (action === 'accept_quota_fallback') {
+      const b = await getBranch(String(rawInput.branch_key || ''));
+      const fallbackId = String(rawInput.fallback_id || '').trim();
+      const rtCur = (b.runtime_context_json && typeof b.runtime_context_json === 'object') ? { ...b.runtime_context_json } : {};
+      const qfs = Array.isArray(rtCur.quota_fallbacks) ? rtCur.quota_fallbacks.map(x => ({ ...x })) : [];
+      const idx = qfs.findIndex(x =>
+        x?.source === 'colleague'
+        && String(x?.member_id || '') === actor.id
+        && x?.status === 'pending_acceptance'
+        && (!fallbackId || String(x?.id || '') === fallbackId),
+      );
+      ensure(idx >= 0, 'NOT_INVITED', '当前没有待您确认的额度耗尽备选预授权邀请', 403);
+      const chosenAgent = await resolveMemberAgentForGrant(actor.id, rawInput.agent_id);
+      const prevEntry = qfs[idx];
+      const nextHarness = ['dsh', 'codex', 'agy'].includes(String(rawInput.harness || '')) ? String(rawInput.harness) : (prevEntry.harness || b.harness || 'codex');
+      const nextModel = rawInput.llm_model !== undefined ? String(rawInput.llm_model || '').trim().slice(0, 120) : String(prevEntry.llm_model || '');
+      const nextProvider = rawInput.llm_provider !== undefined ? String(rawInput.llm_provider || '').trim().slice(0, 80) : String(prevEntry.llm_provider || '');
+      const nextEffort = rawInput.reasoning_effort !== undefined ? String(rawInput.reasoning_effort || '').trim().slice(0, 40) : String(prevEntry.reasoning_effort || '');
+      const grantId = randomUUID();
+      const grantRow = await one(
+        `INSERT INTO tuning_codexweb_grants(id, workflow_id, scope_kind, scope_ref, grantor_member_id, agent_id, agent_name, agent_kind, auth_mode, status, meta_json)
+         VALUES($1,$2,'backup_pool',$3,$4,$5,$6,$7,$8,'active',$9) RETURNING *`,
+        [
+          grantId, workflowId, `qfb:${b.branch_key}:${prevEntry.id}`, actor.id,
+          chosenAgent.id, chosenAgent.name, chosenAgent.kind, chosenAgent.auth_mode,
+          JSON.stringify({ branch_key: b.branch_key, fallback_id: prevEntry.id, harness: nextHarness, llm_model: nextModel, reasoning_effort: nextEffort, quota_fallback: true }),
+        ],
+        cx,
+      );
+      qfs[idx] = {
+        ...prevEntry,
+        status: 'ready',
+        agent_id: chosenAgent.id,
+        agent_name: chosenAgent.name,
+        agent_kind: chosenAgent.kind,
+        harness: nextHarness,
+        llm_provider: nextProvider,
+        llm_model: nextModel,
+        reasoning_effort: nextEffort,
+        codexweb_grant_id: grantId,
+        accepted_at: new Date().toISOString(),
+      };
+      rtCur.quota_fallbacks = qfs;
+      const b2 = await one(
+        `UPDATE tuning_branches SET runtime_context_json=$2, updated_at=now() WHERE id=$1 RETURNING *`,
+        [b.id, JSON.stringify(rtCur)],
+        cx,
+      );
+      if (prevEntry.invite_id) {
+        await cx.query(`UPDATE notifications SET read_at=COALESCE(read_at, now()) WHERE dedupe=$1`, [`tuning:qf_inv:${workflowId}:${b.branch_key}:${prevEntry.invite_id}`]);
+      }
+      await emitTuningEvent(cx, workflow, actor.id, b.branch_key, 'quota_fallback_accepted',
+        `🔋 同事 @${actor.id} 已同意预授权「${chosenAgent.name}」（${nextHarness.toUpperCase()}${nextModel ? ` · ${nextModel}` : ''}）作为分支 ${b.branch_key} 的额度耗尽自动备选`,
+        { fallback_id: prevEntry.id, grant_id: grantId, agent_id: chosenAgent.id, agent_name: chosenAgent.name, harness: nextHarness, llm_model: nextModel });
+      if (workflow.created_by && workflow.created_by !== actor.id) {
+        await notify(cx, workflow.task_id, workflow.created_by, 'tuning_quota_fallback_accepted', `tuning:qf_acc:${grantId}`, {
+          workflow_id: workflowId,
+          task_number: workflow.task_number,
+          branch_key: b.branch_key,
+          by_member_id: actor.id,
+          message: `✅ 同事 @${actor.id} 已确认预授权「${chosenAgent.name}」（${nextHarness.toUpperCase()}）作为 TASK-${workflow.task_number} 分支「${b.branch_key}」的额度耗尽自动备选，主账号耗尽时将全自动切换接管`,
+          url: `/tuning/${workflowId}?focus=${encodeURIComponent(b.branch_key)}`,
+        });
+      }
+      return {
+        workflow,
+        branch: b2,
+        grant: grantRow,
+        __postGrantVerify: grantRow,
+      };
+    }
+
+    if (action === 'decline_quota_fallback' || action === 'revoke_quota_fallback') {
+      const b = await getBranch(String(rawInput.branch_key || ''));
+      const fallbackId = String(rawInput.fallback_id || '').trim();
+      const targetMemberId = action === 'decline_quota_fallback' ? actor.id : String(rawInput.member_id || actor.id).trim();
+      const rtCur = (b.runtime_context_json && typeof b.runtime_context_json === 'object') ? { ...b.runtime_context_json } : {};
+      const qfs = Array.isArray(rtCur.quota_fallbacks) ? rtCur.quota_fallbacks.map(x => ({ ...x })) : [];
+      const idx = qfs.findIndex(x =>
+        x?.source === 'colleague'
+        && String(x?.member_id || '') === targetMemberId
+        && (!fallbackId || String(x?.id || '') === fallbackId),
+      );
+      ensure(idx >= 0, 'NOT_FOUND', '未找到对应的同事额度备选配置', 404);
+      const removed = qfs[idx];
+      const revokedGrantId = removed.codexweb_grant_id ? String(removed.codexweb_grant_id) : '';
+      if (revokedGrantId) {
+        await cx.query(
+          `UPDATE tuning_codexweb_grants SET status='revoked', revoked_at=now(), revoked_by=$2
+           WHERE id=$1 AND COALESCE((meta_json->>'quota_fallback')::boolean, false) = true`,
+          [revokedGrantId, actor.id],
+        );
+      }
+      if (action === 'decline_quota_fallback') {
+        qfs[idx] = { ...removed, status: 'declined', codexweb_grant_id: null, declined_at: new Date().toISOString() };
+      } else {
+        qfs.splice(idx, 1);
+      }
+      rtCur.quota_fallbacks = qfs;
+      // Q01: If this revoked grant is CURRENTLY hosting an active quota failover on this branch, atomically tear down
+      // active failover state, clear grant/session/owner binding, bump epoch, and supersede stale dispatches!
+      const wasActiveFailoverGrant = Boolean(
+        revokedGrantId && (
+          String(b.codexweb_grant_id || '') === revokedGrantId
+          || String(rtCur.active_quota_failover?.grant_id || '') === revokedGrantId
+        ),
+      );
+      if (wasActiveFailoverGrant) {
+        delete rtCur.active_quota_failover;
+        delete rtCur.subscription_quota;
+      }
+      const b2 = wasActiveFailoverGrant
+        ? await one(
+            `UPDATE tuning_branches
+             SET runtime_context_json=$2,
+                 codexweb_grant_id=NULL,
+                 target_agent_id=NULL,
+                 target_agent_name=NULL,
+                 target_agent_kind=NULL,
+                 target_agent_owner_id=NULL,
+                 assignee_member_id=CASE WHEN role <> 'master' AND assignee_member_id=$3 THEN NULL ELSE assignee_member_id END,
+                 session_id=NULL,
+                 session_url=NULL,
+                 status=CASE WHEN status='running' THEN 'idle' ELSE status END,
+                 last_summary=$4,
+                 epoch=epoch+1,
+                 updated_at=now()
+             WHERE id=$1 RETURNING *`,
+            [
+              b.id,
+              JSON.stringify(rtCur),
+              targetMemberId,
+              `同事 @${targetMemberId} 已撤销额度备选预授权，当前分支已安全停止接管并回退待命`,
+            ],
+            cx,
+          )
+        : await one(
+            `UPDATE tuning_branches SET runtime_context_json=$2, updated_at=now() WHERE id=$1 RETURNING *`,
+            [b.id, JSON.stringify(rtCur)],
+            cx,
+          );
+      if (wasActiveFailoverGrant) {
+        await cx.query(
+          `UPDATE tuning_dispatches SET status='superseded', updated_at=now()
+           WHERE workflow_id=$1 AND branch_key=$2 AND status='pending' AND epoch < $3`,
+          [workflowId, b2.branch_key, b2.epoch],
+        );
+      }
+      if (removed.invite_id) {
+        await cx.query(`UPDATE notifications SET read_at=COALESCE(read_at, now()) WHERE dedupe=$1`, [`tuning:qf_inv:${workflowId}:${b.branch_key}:${removed.invite_id}`]);
+      }
+      await emitTuningEvent(cx, workflow, actor.id, b.branch_key,
+        action === 'decline_quota_fallback' ? 'quota_fallback_declined' : 'quota_fallback_revoked',
+        action === 'decline_quota_fallback'
+          ? `同事 @${targetMemberId} 已谢绝分支 ${b.branch_key} 的额度耗尽备选预授权邀请`
+          : `已移除同事 @${targetMemberId} 在分支 ${b.branch_key} 的额度耗尽备选配置并撤销授权`,
+        { fallback_id: removed.id, member_id: targetMemberId });
       return { workflow, branch: b2 };
     }
 
@@ -19666,11 +20003,23 @@ export async function getCodexWebProjection(actor, { harness = null, agentId = n
     if (!ovByWf.has(ov.workflow_id)) ovByWf.set(ov.workflow_id, []);
     ovByWf.get(ov.workflow_id).push(ov);
   }
+  const projGrantRows = rows.length
+    ? await many(
+        `SELECT id, workflow_id, scope_kind, scope_ref, grantor_member_id, agent_id, status, revoked_at
+         FROM tuning_codexweb_grants WHERE workflow_id = ANY($1::uuid[]) AND status='active' AND revoked_at IS NULL`,
+        [rows.map(r => r.id)],
+      )
+    : [];
+  const grantsByWfProj = new Map();
+  for (const g of projGrantRows) {
+    if (!grantsByWfProj.has(g.workflow_id)) grantsByWfProj.set(g.workflow_id, []);
+    grantsByWfProj.get(g.workflow_id).push(g);
+  }
   return {
     agentmesh_web_url: baseWeb,
     workflows: rows
       .filter(w => {
-        const p = resolveWorkflowPermission(actor, w, allBranchesByWf.get(w.id) || [], ovByWf.get(w.id) || []);
+        const p = resolveWorkflowPermission(actor, w, allBranchesByWf.get(w.id) || [], ovByWf.get(w.id) || [], grantsByWfProj.get(w.id) || []);
         if (!p.can_view) return false;
         return !harness || (byWf.get(w.id) || []).length > 0;
       })
@@ -20468,7 +20817,7 @@ export async function recordBranchUsageLimitTx(cx, workflowId, branchId, {
     cx,
   );
   if (!branch || !['running', 'idle', 'waiting_answer'].includes(branch.status)) return { recorded: false, reason: 'branch_not_active' };
-  if (sessionId && String(branch.session_id || '') !== String(sessionId)) {
+  if (sessionId && branch.session_id && String(branch.session_id) !== String(sessionId)) {
     return { recorded: false, reason: 'session_already_changed' };
   }
   const rt = (branch.runtime_context_json && typeof branch.runtime_context_json === 'object')
@@ -20724,4 +21073,592 @@ export async function finalizeAsyncRectificationFromWorker(workflowId, branchKey
     await drainA2ADispatchPushes(actorForPush, postA2APushes).catch(() => {});
   }
   return out;
+}
+
+
+// ==================== QUOTA EXHAUSTION AUTO-FAILOVER (SELF & COLLEAGUE BACKUP MODELS) ====================
+
+export function makeQuotaTargetKey(agentId, harness, llmModel = '') {
+  const aid = String(agentId || 'default').trim();
+  const h = String(harness || 'codex').trim().toLowerCase();
+  if (h === 'agy') {
+    const grp = /claude|opus|sonnet|gpt|openai/i.test(String(llmModel || '')) ? '3p' : 'gemini';
+    return `${aid}:agy:${grp}`;
+  }
+  return `${aid}:${h}`;
+}
+
+export function pickEligibleQuotaFallback({
+  fallbacks = [],
+  currentAgentId = '',
+  currentHarness = '',
+  currentModel = '',
+  exhaustedTargets = {},
+  activeGrantIds = new Set(),
+  nowMs = Date.now(),
+  cooldownMs = 30 * 60 * 1000,
+} = {}) {
+  const curKey = makeQuotaTargetKey(currentAgentId, currentHarness, currentModel);
+  const exhausted = exhaustedTargets && typeof exhaustedTargets === 'object' ? exhaustedTargets : {};
+  for (const cand of Array.isArray(fallbacks) ? fallbacks : []) {
+    if (!cand || typeof cand !== 'object') continue;
+    if (String(cand.status || '') !== 'ready') continue;
+    if (!cand.agent_id || !cand.harness) continue;
+    if (cand.source === 'colleague') {
+      if (!cand.codexweb_grant_id || !activeGrantIds.has(String(cand.codexweb_grant_id))) continue;
+    }
+    const candKey = makeQuotaTargetKey(cand.agent_id, cand.harness, cand.llm_model || '');
+    if (candKey === curKey) continue;
+    const prevEx = exhausted[candKey];
+    if (prevEx?.at) {
+      const exMs = Date.parse(String(prevEx.at));
+      if (Number.isFinite(exMs) && (nowMs - exMs) < cooldownMs) continue;
+    }
+    return cand;
+  }
+  return null;
+}
+
+export function buildQuotaFailoverHandoffPrompt({
+  workflow,
+  taskNumber,
+  branch,
+  fromDesc,
+  toDesc,
+  reason,
+  openWaits = [],
+  siblingBranches = [],
+  recentMilestones = [],
+  interruptedPrompts = [],
+} = {}) {
+  const isMaster = branch?.role === 'master' || branch?.branch_key === 'lead';
+  const obj = workflow?.objective_json && typeof workflow.objective_json === 'object' ? workflow.objective_json : {};
+  const goalPrompt = String(obj.goal_prompt || '').trim();
+  const storageRoot = String(obj.remote_storage_root || '').trim();
+  const lines = [
+    isMaster
+      ? `【主控自动故障转移接管 · 原主控账号额度耗尽 · TASK-${taskNumber ?? '?'}】`
+      : `【子任务自动故障转移接管 · 原账号额度耗尽 · TASK-${taskNumber ?? '?'} · ${branch?.branch_key || ''}】`,
+    `原执行环境（${fromDesc}）已触发额度耗尽（${String(reason || 'usage_limited').slice(0, 260)}），系统已自动无缝切换至当前备选执行环境（${toDesc}）接管续跑，无需人工干预。`,
+    '',
+    `- 任务与目标版本：TASK-${taskNumber ?? '?'} (${workflow?.id || ''}) · 目标 v${workflow?.objective_version ?? 1}`,
+    `- 当前分支：${branch?.branch_key || ''}${branch?.title && branch.title !== branch.branch_key ? `（${branch.title}）` : ''} · 角色：${isMaster ? '主控编排 (Lead)' : '并行执行子任务'}`,
+    ...(storageRoot ? [`- 远端规范落盘目录：${isMaster ? `${storageRoot}/` : `${storageRoot}/${branch?.branch_key || ''}/`}`] : []),
+  ];
+  if (goalPrompt) {
+    lines.push('', `【当前任务目标（v${workflow?.objective_version ?? 1}）】`, goalPrompt.slice(0, 4500));
+  }
+  if (isMaster && Array.isArray(siblingBranches) && siblingBranches.length) {
+    lines.push('', '【当前各并行子任务实时状态】');
+    for (const sb of siblingBranches) {
+      if (sb.role === 'master' || sb.branch_key === 'lead') continue;
+      lines.push(`- ${sb.branch_key}（${sb.title || sb.branch_key}）：${sb.status} · ${String(sb.harness || '').toUpperCase()}${sb.assignee_member_id ? ` · @${sb.assignee_member_id}` : ''}${sb.last_summary ? `｜${String(sb.last_summary).replace(/\s+/g, ' ').slice(0, 140)}` : ''}`);
+    }
+  }
+  if (Array.isArray(openWaits) && openWaits.length) {
+    lines.push('', `【⚠️ 待立即处理的未决跨分支提问/阻塞（共 ${openWaits.length} 条）】`);
+    for (const w of openWaits.slice(0, 8)) {
+      lines.push(`- wait_id=${w.id}｜${w.from_branch} → ${w.to_branch}：${String(w.question || '').replace(/\s+/g, ' ').slice(0, 240)}`);
+    }
+  }
+  if (branch?.last_summary) {
+    lines.push('', '【切换前上一任最新进展摘要】', String(branch.last_summary).slice(0, 900));
+  }
+  if (Array.isArray(recentMilestones) && recentMilestones.length) {
+    lines.push('', '【最近里程碑回执】');
+    for (const m of recentMilestones.slice(0, 5)) {
+      lines.push(`- [${m.branch_key || branch?.branch_key || ''}] ${String(m.title || '').slice(0, 160)}`);
+    }
+  }
+  const cleanPrompts = (Array.isArray(interruptedPrompts) ? interruptedPrompts : [])
+    .map(p => String(p || '').trim())
+    .filter(Boolean);
+  if (cleanPrompts.length) {
+    lines.push('', '【原会话因额度耗尽未能完成的待办指令（请立即接续执行）】');
+    cleanPrompts.slice(-3).forEach((p, i) => {
+      lines.push(cleanPrompts.length > 1 ? `--- 指令 ${i + 1} ---` : '--- 指令 ---', p.slice(0, 3200));
+    });
+  }
+  lines.push(
+    '',
+    '【接管后请立即执行】',
+    isMaster
+      ? '1. 立即调用 `tuning_status` 拉取最新全局状态、算力池与各子任务进展。\n2. 若上方存在未决跨分支提问/阻塞，立即调用 `tuning_answer` 裁决回应，确保子任务不卡死。\n3. 接续统筹所有子任务推进目标，不得停滞，完成后汇报里程碑并保持监控。'
+      : '1. 立即调用 `tuning_status` 并核对工作区与远端规范落盘目录的已有断点，不要重复已完成的工作。\n2. 优先完成上方因额度中断的指令，按原计划继续推进并及时通过 `tuning_report_milestone` 向主控汇报进展。',
+  );
+  return lines.join('\n');
+}
+
+async function normalizeQuotaFallbacksTx(cx, actor, workflow, branch, rawList) {
+  const prevRt = (branch.runtime_context_json && typeof branch.runtime_context_json === 'object') ? branch.runtime_context_json : {};
+  const prevList = Array.isArray(prevRt.quota_fallbacks) ? prevRt.quota_fallbacks : [];
+  const prevById = new Map(prevList.map(x => [String(x?.id || ''), x]).filter(([k]) => Boolean(k)));
+  const ownerId = workflow.created_by || actor.id;
+  const entries = [];
+  const newlyInvited = [];
+  const keptGrantIds = new Set();
+
+  for (const item of Array.isArray(rawList) ? rawList.slice(0, 8) : []) {
+    const id = String(item.id || '').trim() || `qfb_${randomUUID().slice(0, 10)}`;
+    const prev = prevById.get(id) || null;
+    const harness = ['dsh', 'codex', 'agy'].includes(String(item.harness || '')) ? String(item.harness) : 'codex';
+    const llmProvider = String(item.llm_provider || '').trim().slice(0, 80);
+    const llmModel = String(item.llm_model || '').trim().slice(0, 120);
+    const reasoningEffort = String(item.reasoning_effort || '').trim().slice(0, 40);
+    const note = String(item.note || '').trim().slice(0, 240);
+
+    if (item.source === 'self') {
+      const targetAid = String(item.agent_id || '').trim() || String(workflow.target_agent_id || '');
+      ensure(targetAid, 'INVALID_FALLBACK_AGENT', '请为本人备选模型选择一个有效的 CodexWeb 实例', 400);
+      let agentName = targetAid;
+      let agentKind = 'managed';
+      if (targetAid !== 'managed-default') {
+        const ag = await one(
+          `SELECT id, name, kind, owner_id FROM agents WHERE id=$1 AND owner_id=$2`,
+          [targetAid, actor.id],
+          cx,
+        );
+        ensure(ag, 'FALLBACK_AGENT_NOT_FOUND', `未找到归属您本人的 CodexWeb 实例 (${targetAid})`, 400);
+        agentName = String(ag.name || targetAid);
+        agentKind = String(ag.kind || 'external');
+      } else {
+        agentName = '内置托管 CodexWeb';
+      }
+      entries.push({
+        id,
+        source: 'self',
+        member_id: actor.id,
+        member_name: actor.name || actor.id,
+        agent_id: targetAid,
+        agent_name: agentName,
+        agent_kind: agentKind,
+        harness,
+        llm_provider: llmProvider,
+        llm_model: llmModel,
+        reasoning_effort: reasoningEffort,
+        status: 'ready',
+        codexweb_grant_id: null,
+        invite_id: null,
+        note,
+        created_at: prev?.created_at || new Date().toISOString(),
+        accepted_at: prev?.accepted_at || new Date().toISOString(),
+      });
+    } else {
+      const colleagueId = String(item.member_id || '').trim();
+      ensure(colleagueId && colleagueId !== actor.id, 'INVALID_FALLBACK_COLLEAGUE', '请选择除本人以外的同事作为备选执行人', 400);
+      const mem = await one(`SELECT id, name FROM members WHERE id=$1`, [colleagueId], cx);
+      ensure(mem, 'MEMBER_NOT_FOUND', `未找到同事账号 ${colleagueId}`, 404);
+
+      // Reuse already-accepted grant on this fallback item, OR active branch grant on this exact branch owned by this colleague
+      let activeGrant = null;
+      if (prev?.source === 'colleague' && String(prev.member_id || '') === colleagueId && prev.codexweb_grant_id) {
+        activeGrant = await one(
+          `SELECT * FROM tuning_codexweb_grants WHERE id=$1 AND workflow_id=$2 AND grantor_member_id=$3 AND status='active'`,
+          [prev.codexweb_grant_id, workflow.id, colleagueId],
+          cx,
+        );
+      }
+      if (!activeGrant && branch.codexweb_grant_id && String(branch.assignee_member_id || '') === colleagueId) {
+        activeGrant = await one(
+          `SELECT * FROM tuning_codexweb_grants WHERE id=$1 AND workflow_id=$2 AND grantor_member_id=$3 AND status='active'`,
+          [branch.codexweb_grant_id, workflow.id, colleagueId],
+          cx,
+        );
+      }
+      if (!activeGrant) {
+        activeGrant = await one(
+          `SELECT * FROM tuning_codexweb_grants
+           WHERE workflow_id=$1 AND COALESCE((meta_json->>'quota_fallback')::boolean, false) = true AND grantor_member_id=$2 AND status='active'
+             AND (scope_ref=$3 OR scope_ref LIKE $4)
+           ORDER BY granted_at DESC LIMIT 1`,
+          [workflow.id, colleagueId, `qfb:${branch.branch_key}:${id}`, `qfb:${branch.branch_key}:%`],
+          cx,
+        );
+      }
+
+      if (activeGrant) {
+        keptGrantIds.add(String(activeGrant.id));
+        entries.push({
+          id,
+          source: 'colleague',
+          member_id: colleagueId,
+          member_name: mem.name || colleagueId,
+          agent_id: String(activeGrant.agent_id || ''),
+          agent_name: String(activeGrant.agent_name || '同事 CodexWeb'),
+          agent_kind: String(activeGrant.agent_kind || 'managed'),
+          harness,
+          llm_provider: llmProvider,
+          llm_model: llmModel,
+          reasoning_effort: reasoningEffort,
+          status: 'ready',
+          codexweb_grant_id: String(activeGrant.id),
+          invite_id: prev?.invite_id || null,
+          note,
+          created_at: prev?.created_at || new Date().toISOString(),
+          accepted_at: prev?.accepted_at || new Date().toISOString(),
+        });
+      } else {
+        const isExistingPending = prev?.source === 'colleague' && String(prev.member_id || '') === colleagueId && prev.status === 'pending_acceptance';
+        const inviteId = isExistingPending && prev.invite_id ? String(prev.invite_id) : randomUUID().slice(0, 12);
+        const entry = {
+          id,
+          source: 'colleague',
+          member_id: colleagueId,
+          member_name: mem.name || colleagueId,
+          agent_id: '',
+          agent_name: '',
+          agent_kind: '',
+          harness,
+          llm_provider: llmProvider,
+          llm_model: llmModel,
+          reasoning_effort: reasoningEffort,
+          status: 'pending_acceptance',
+          codexweb_grant_id: null,
+          invite_id: inviteId,
+          note,
+          created_at: prev?.created_at || new Date().toISOString(),
+          accepted_at: null,
+        };
+        entries.push(entry);
+        if (!isExistingPending) newlyInvited.push(entry);
+      }
+    }
+  }
+
+  // Revoke any quota_fallback grants that belonged to removed entries (never revoke active branch delegation grants)
+  const revokedGrantIds = [];
+  for (const oldItem of prevList) {
+    if (oldItem?.source === 'colleague' && oldItem.codexweb_grant_id && !keptGrantIds.has(String(oldItem.codexweb_grant_id))) {
+      await cx.query(
+        `UPDATE tuning_codexweb_grants SET status='revoked', revoked_at=now(), revoked_by=$2
+         WHERE id=$1 AND COALESCE((meta_json->>'quota_fallback')::boolean, false) = true AND status='active'`,
+        [oldItem.codexweb_grant_id, ownerId],
+      );
+      revokedGrantIds.push(String(oldItem.codexweb_grant_id));
+    }
+  }
+
+  return { entries, newlyInvited, revokedGrantIds };
+}
+
+export async function autoFailoverBranchOnUsageLimitTx(cx, workflowId, branchId, {
+  sessionId = '',
+  turnEndId = '',
+  error = '',
+  resetHint = '',
+  interruptedPrompts = [],
+  triggerReason = 'usage_limited',
+  expectedEpoch = null,
+  expectedHarness = '',
+  expectedTargetAgentId = '',
+} = {}) {
+  const wf = await one(
+    `SELECT w.*, t.number AS task_number FROM tuning_workflows w JOIN tasks t ON t.id=w.task_id WHERE w.id=$1 FOR UPDATE`,
+    [workflowId],
+    cx,
+  );
+  if (!wf || wf.status !== 'running') return { switched: false, reason: 'workflow_not_running' };
+  const b = await one(`SELECT * FROM tuning_branches WHERE id=$1 AND workflow_id=$2 FOR UPDATE`, [branchId, workflowId], cx);
+  if (!b || !['running', 'idle', 'waiting_answer'].includes(b.status)) {
+    return { switched: false, reason: 'branch_not_active' };
+  }
+  // Q08: Strict concurrency / stale-dispatch guard — reject late quota errors from an older epoch, session, harness, or agent
+  // so concurrent failed dispatches NEVER trigger a double failover or pollute cooldown/history!
+  const curAgentId = String(b.target_agent_id || wf.target_agent_id || '');
+  const curHarness = String(b.harness || 'codex');
+  if (expectedEpoch != null && Number(expectedEpoch) !== Number(b.epoch)) {
+    return { switched: false, reason: 'stale_dispatch', stale: true };
+  }
+  if (expectedHarness && String(expectedHarness).toLowerCase() !== curHarness.toLowerCase()) {
+    return { switched: false, reason: 'stale_dispatch', stale: true };
+  }
+  if (expectedTargetAgentId && curAgentId && String(expectedTargetAgentId) !== curAgentId) {
+    return { switched: false, reason: 'stale_dispatch', stale: true };
+  }
+  if (sessionId && b.session_id && String(b.session_id) !== String(sessionId)) {
+    return { switched: false, reason: 'stale_dispatch', stale: true };
+  }
+  const rt = (b.runtime_context_json && typeof b.runtime_context_json === 'object') ? { ...b.runtime_context_json } : {};
+  const fallbacks = Array.isArray(rt.quota_fallbacks) ? rt.quota_fallbacks : [];
+  if (!fallbacks.length) return { switched: false, reason: 'no_fallbacks_configured' };
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const history = Array.isArray(rt.quota_failover_history) ? [...rt.quota_failover_history] : [];
+  const recentFailovers = history.filter(h => h?.at && (nowMs - Date.parse(String(h.at))) < 60 * 60 * 1000);
+  if (recentFailovers.length >= 5) {
+    return { switched: false, reason: 'failover_rate_limit_exceeded' };
+  }
+
+  const curModel = String(b.llm_model || '');
+  const curKey = makeQuotaTargetKey(curAgentId, curHarness, curModel);
+  const exhaustedTargets = (rt.quota_exhausted_targets && typeof rt.quota_exhausted_targets === 'object')
+    ? { ...rt.quota_exhausted_targets }
+    : {};
+  exhaustedTargets[curKey] = {
+    at: nowIso,
+    reset_hint: String(resetHint || '').slice(0, 100),
+    error: String(error || triggerReason).slice(0, 260),
+    turn_end_id: String(turnEndId || ''),
+  };
+  // Prune exhausted marks older than 6h
+  for (const [k, v] of Object.entries(exhaustedTargets)) {
+    const tMs = v?.at ? Date.parse(String(v.at)) : 0;
+    if (!Number.isFinite(tMs) || (nowMs - tMs) > 6 * 60 * 60 * 1000) delete exhaustedTargets[k];
+  }
+
+  const colleagueGrantIds = fallbacks
+    .filter(f => f?.source === 'colleague' && f.codexweb_grant_id)
+    .map(f => String(f.codexweb_grant_id));
+  const activeGrantRows = colleagueGrantIds.length
+    ? await many(
+        `SELECT id, grantor_member_id, agent_id, agent_name, agent_kind FROM tuning_codexweb_grants
+         WHERE id = ANY($1) AND workflow_id=$2 AND status='active'`,
+        [colleagueGrantIds, workflowId],
+        cx,
+      )
+    : [];
+  const activeGrantMap = new Map(activeGrantRows.map(g => [String(g.id), g]));
+  const activeGrantIds = new Set(activeGrantMap.keys());
+
+  const chosen = pickEligibleQuotaFallback({
+    fallbacks,
+    currentAgentId: curAgentId,
+    currentHarness: curHarness,
+    currentModel: curModel,
+    exhaustedTargets,
+    activeGrantIds,
+    nowMs,
+  });
+  if (!chosen) {
+    return { switched: false, reason: 'no_eligible_fallback' };
+  }
+
+  // Verify self agent still exists if source === 'self'
+  let nextAgentId = String(chosen.agent_id || '');
+  let nextAgentName = String(chosen.agent_name || chosen.agent_id || '');
+  let nextAgentKind = String(chosen.agent_kind || 'external');
+  let nextAgentOwnerId = wf.created_by;
+  let nextGrantId = null;
+  let nextAssigneeId = b.assignee_member_id || null;
+  const isMaster = b.role === 'master' || b.branch_key === 'lead';
+
+  if (chosen.source === 'colleague') {
+    const gRow = activeGrantMap.get(String(chosen.codexweb_grant_id));
+    if (!gRow) return { switched: false, reason: 'colleague_grant_inactive' };
+    nextAgentId = String(gRow.agent_id);
+    nextAgentName = String(gRow.agent_name || nextAgentName);
+    nextAgentKind = String(gRow.agent_kind || nextAgentKind);
+    nextAgentOwnerId = String(gRow.grantor_member_id);
+    nextGrantId = String(gRow.id);
+    // Keep lead owned by workflow creator; only mark subtask assignee if non-master
+    if (!isMaster) nextAssigneeId = String(gRow.grantor_member_id);
+  } else {
+    if (nextAgentId !== 'managed-default') {
+      const ag = await one(`SELECT id, name, kind, owner_id FROM agents WHERE id=$1`, [nextAgentId], cx);
+      if (!ag) return { switched: false, reason: 'self_agent_missing' };
+      nextAgentName = String(ag.name || nextAgentName);
+      nextAgentKind = String(ag.kind || nextAgentKind);
+      nextAgentOwnerId = String(ag.owner_id || wf.created_by);
+    }
+    nextGrantId = null;
+    if (!isMaster) nextAssigneeId = null;
+  }
+
+  const fromAgentLabel = b.target_agent_name || (curAgentId === wf.target_agent_id ? (wf.target_agent_name || '主控默认') : curAgentId);
+  const fromDesc = `${fromAgentLabel}/${curHarness.toUpperCase()}${curModel ? `/${curModel}` : ''}`;
+  const toDesc = `${chosen.source === 'colleague' ? `@${chosen.member_id}·` : ''}${nextAgentName}/${String(chosen.harness).toUpperCase()}${chosen.llm_model ? `/${chosen.llm_model}` : ''}${chosen.reasoning_effort ? ` (${chosen.reasoning_effort})` : ''}`;
+
+  const [openWaits, siblingBranches, recentMilestones] = await Promise.all([
+    many(
+      `SELECT id, from_branch, to_branch, question, created_at FROM tuning_waits
+       WHERE workflow_id=$1 AND status='open' ${isMaster ? '' : 'AND (from_branch=$2 OR to_branch=$2)'}
+       ORDER BY created_at ASC LIMIT 12`,
+      isMaster ? [workflowId] : [workflowId, b.branch_key],
+      cx,
+    ),
+    many(
+      `SELECT branch_key, title, role, status, harness, assignee_member_id, left(last_summary, 200) AS last_summary
+       FROM tuning_branches WHERE workflow_id=$1 ORDER BY branch_key`,
+      [workflowId],
+      cx,
+    ),
+    many(
+      `SELECT branch_key, title, created_at FROM tuning_events
+       WHERE workflow_id=$1 AND kind='milestone' ${isMaster ? '' : 'AND branch_key=$2'}
+       ORDER BY created_at DESC LIMIT 6`,
+      isMaster ? [workflowId] : [workflowId, b.branch_key],
+      cx,
+    ),
+  ]);
+
+  const handoffPrompt = buildQuotaFailoverHandoffPrompt({
+    workflow: wf,
+    taskNumber: wf.task_number,
+    branch: b,
+    fromDesc,
+    toDesc,
+    reason: error || triggerReason,
+    openWaits,
+    siblingBranches,
+    recentMilestones,
+    interruptedPrompts,
+  });
+
+  const handoffId = randomUUID();
+  const nextHistory = [
+    ...history.slice(-19),
+    {
+      at: nowIso,
+      handoff_id: handoffId,
+      trigger: triggerReason,
+      reason: String(error || triggerReason).slice(0, 260),
+      reset_hint: String(resetHint || '').slice(0, 100),
+      from: {
+        agent_id: curAgentId,
+        agent_name: fromAgentLabel,
+        harness: curHarness,
+        llm_model: curModel,
+        reasoning_effort: b.reasoning_effort || '',
+        session_id: sessionId || b.session_id || '',
+      },
+      to: {
+        fallback_id: chosen.id,
+        source: chosen.source,
+        member_id: chosen.member_id || wf.created_by,
+        agent_id: nextAgentId,
+        agent_name: nextAgentName,
+        harness: chosen.harness,
+        llm_model: chosen.llm_model || '',
+        reasoning_effort: chosen.reasoning_effort || '',
+        grant_id: nextGrantId,
+      },
+      carried_prompts_count: Array.isArray(interruptedPrompts) ? interruptedPrompts.filter(Boolean).length : 0,
+    },
+  ];
+
+  delete rt.usage_limit_alert;
+  delete rt.subscription_quota;
+  delete rt.pending_context_rotation;
+  rt.quota_exhausted_targets = exhaustedTargets;
+  rt.quota_failover_history = nextHistory;
+  if (chosen.source === 'colleague' && nextGrantId) {
+    rt.active_quota_failover = {
+      fallback_id: chosen.id,
+      grant_id: nextGrantId,
+      member_id: chosen.member_id,
+      agent_id: nextAgentId,
+      activated_at: nowIso,
+    };
+  } else {
+    delete rt.active_quota_failover;
+  }
+
+  const nextHandoffHist = [
+    ...(Array.isArray(b.handoff_history_json) ? b.handoff_history_json.slice(-24) : []),
+    {
+      handoff_id: handoffId,
+      at: nowIso,
+      by: 'system:quota_failover',
+      from_harness: curHarness,
+      to_harness: chosen.harness,
+      from_agent_name: fromAgentLabel,
+      to_agent_name: nextAgentName,
+      reason: `账号额度耗尽自动切换备选模型 (${fromDesc} → ${toDesc})`,
+      reason_code: 'quota_failover',
+    },
+  ];
+
+  const failoverSummary = `[🔄 额度耗尽自动切流] 已从 ${fromDesc} 自动切换至备选 ${toDesc} 接管续跑`;
+  const nextBranchStatus = b.status === 'waiting_answer' && !isMaster ? 'waiting_answer' : 'idle';
+  const nextDbAgentId = (isMaster && nextAgentId === wf.target_agent_id && !nextGrantId) ? null : nextAgentId;
+  const nextDbAgentName = nextDbAgentId ? nextAgentName : null;
+  const nextDbAgentKind = nextDbAgentId ? nextAgentKind : null;
+  const nextDbAgentOwnerId = nextDbAgentId ? nextAgentOwnerId : null;
+
+  const b2 = await one(
+    `UPDATE tuning_branches
+     SET harness=$2, llm_provider=$3, llm_model=$4, reasoning_effort=$5,
+         target_agent_id=$6, target_agent_name=$7, target_agent_kind=$8, target_agent_owner_id=$9,
+         codexweb_grant_id=$10, assignee_member_id=$11,
+         session_id=NULL, session_url=NULL, status=$12,
+         runtime_context_json=$13, handoff_history_json=$14,
+         last_summary=$15, epoch=epoch+1, updated_at=now()
+     WHERE id=$1 RETURNING *`,
+    [
+      b.id,
+      chosen.harness,
+      chosen.llm_provider || '',
+      chosen.llm_model || '',
+      chosen.reasoning_effort || '',
+      nextDbAgentId,
+      nextDbAgentName,
+      nextDbAgentKind,
+      nextDbAgentOwnerId,
+      nextGrantId,
+      nextAssigneeId,
+      nextBranchStatus,
+      JSON.stringify(rt),
+      JSON.stringify(nextHandoffHist),
+      failoverSummary,
+    ],
+    cx,
+  );
+
+  // Supersede older-epoch pending dispatches on this branch so they don't hit the exhausted session
+  await cx.query(
+    `UPDATE tuning_dispatches SET status='superseded', updated_at=now()
+     WHERE workflow_id=$1 AND branch_key=$2 AND status='pending' AND epoch < $3`,
+    [workflowId, b2.branch_key, b2.epoch],
+  );
+
+  const disp = await enqueueDispatch(cx, wf, wf.task_number, b2, 'handoff_resume', {
+    note: `额度耗尽自动切换备选：${fromDesc} → ${toDesc}`,
+    handoff_prompt: handoffPrompt,
+    auto_resume: true,
+    quota_failover: true,
+    handoff_id: handoffId,
+    dedupe_suffix: `qfo-${handoffId.slice(0, 8)}`,
+  });
+
+  await emitTuningEvent(
+    cx,
+    wf,
+    wf.created_by,
+    b2.branch_key,
+    'branch_quota_failover',
+    `🔄 额度耗尽自动切换：${b2.branch_key}${isMaster ? '（主控）' : ''} 已从 ${fromDesc} 无缝切至备选 ${toDesc} 继续执行${resetHint ? `（原账号预计 ${resetHint} 恢复）` : ''}`,
+    {
+      handoff_id: handoffId,
+      dispatch_id: disp?.id || null,
+      fallback_id: chosen.id,
+      from: { agent_id: curAgentId, agent_name: fromAgentLabel, harness: curHarness, llm_model: curModel },
+      to: { source: chosen.source, member_id: chosen.member_id, agent_id: nextAgentId, agent_name: nextAgentName, harness: chosen.harness, llm_model: chosen.llm_model, reasoning_effort: chosen.reasoning_effort },
+      error: String(error || triggerReason).slice(0, 300),
+      reset_hint: resetHint || '',
+      open_waits_carried: openWaits.length,
+    },
+  );
+
+  const notifyTargets = new Set([wf.created_by, chosen.source === 'colleague' ? chosen.member_id : null].filter(Boolean));
+  for (const uid of notifyTargets) {
+    await notify(cx, wf.task_id, uid, 'tuning_quota_failover', `tuning:qfo:${workflowId}:${b2.branch_key}:${handoffId}:${uid}`, {
+      workflow_id: workflowId,
+      task_number: wf.task_number,
+      branch_key: b2.branch_key,
+      summary: `TASK-${wf.task_number} 分支 ${b2.branch_key}${isMaster ? '（主控）' : ''} 额度耗尽已自动切换备选`,
+      message: `🔄 ${b2.branch_key}${isMaster ? '（主控）' : ''} 原实例（${fromDesc}）额度耗尽，平台已自动切换至备选「${toDesc}」无缝续跑，未发生停摆。`,
+      url: `/tuning/${workflowId}?focus=${encodeURIComponent(b2.branch_key)}`,
+    });
+  }
+
+  return {
+    switched: true,
+    branch: b2,
+    dispatch: disp,
+    fromDesc,
+    toDesc,
+    targetChanged: nextAgentId !== curAgentId,
+    handoffId,
+  };
 }

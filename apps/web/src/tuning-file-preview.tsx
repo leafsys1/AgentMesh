@@ -137,11 +137,11 @@ export function BranchFilePreviewModal({
     setErr(null);
     setFile(null);
     setCopied(false);
-    void api(
+    void api<FilePreviewPayload>(
       `/tuning/workflows/${workflowId}/branches/${encodeURIComponent(branchKey)}/file-preview?path=${encodeURIComponent(href)}`,
       'GET',
     )
-      .then((res: FilePreviewPayload) => {
+      .then(res => {
         if (!alive) return;
         setFile(res);
         setViewMode(res?.is_markdown || res?.is_csv ? 'rendered' : 'source');

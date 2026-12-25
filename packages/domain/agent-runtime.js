@@ -11,7 +11,7 @@ import { createToken } from '../auth/index.js';
 import { db, one, transaction } from '../database/index.js';
 import { agentOrigin, managedEnabled, seal, unseal } from './agents.js';
 
-const imageRepository=process.env.HUB_AGENT_IMAGE_REPO||'leafsys1/codexweb';
+const imageRepository=process.env.HUB_AGENT_IMAGE_REPO||'dockerhub.leafs.dpdns.org:8899/codexweb';
 const run=promisify(execFile);
 const uid=process.getuid();
 const gid=process.getgid();

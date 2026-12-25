@@ -1114,6 +1114,7 @@ app.get('/api/v1/tuning/codexweb/catalog',async r=>cwAdapter.fetchCodexWebCatalo
     workflowId:typeof r.query?.workflow_id==='string'?r.query.workflow_id:'',
     branchKey:typeof r.query?.branch_key==='string'?r.query.branch_key:'',
     overseerId:typeof r.query?.overseer_id==='string'?r.query.overseer_id:'',
+    grantId:typeof r.query?.grant_id==='string'?r.query.grant_id:'',
     modelsOnly:r.query?.models_only==='1'||r.query?.models_only==='true',
   },
 ));

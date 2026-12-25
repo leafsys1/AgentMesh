@@ -5,6 +5,7 @@ import {
 } from './core';
 import { SkillLogicGraph, type SkillGraphData, type SkillVersionMeta } from './SkillLogicGraph';
 import { BackupDelegatePoolSection, BranchDelegationDrawer, type BackupDelegateDraft } from './tuning-collab';
+import { QuotaFallbackEditor, normalizeQuotaFallbackDrafts, type QuotaFallbackDraft } from './tuning-quota-fallback';
 import { MarkdownDocument } from './markdown-document';
 import { BranchSideChatPane } from './tuning-sidechat';
 
@@ -745,7 +746,7 @@ export function SubtaskProgressModal({
                     ul?.active === true
                     && (!ul.session_id || String(ul.session_id) === String(branch.session_id || ''))
                     && (!ul.harness || String(ul.harness) === String(branch.harness || ''))
-                    && (!ul.target_agent_id || String(ul.target_agent_id) === String(branch.target_agent_id || '')),
+                    && (!ul.target_agent_id || String(ul.target_agent_id) === String(branch.target_agent_id || wf.target_agent_id || '')),
                   );
                   if (!activeUl) return null;
                   return (
@@ -1995,7 +1996,7 @@ export function EditSubtaskModal({
   const isDelegatedBranch = branch.delegation_status === 'accepted' && Boolean(branch.assignee_member_id);
   const isOwnDelegatedAssignee = Boolean(isDelegatedBranch && me && String(me.member.id) === String(branch.assignee_member_id));
   const canSelectOwnAgent = !isDelegatedBranch || isOwnDelegatedAssignee;
-  const myAgentsQ = useData('/tuning/codexweb/instances', canSelectOwnAgent, 5000);
+  const myAgentsQ = useData('/tuning/codexweb/instances', Boolean(canSelectOwnAgent || canManageWorkflow), 5000);
   const myAgents: Row[] = myAgentsQ.data?.instances || [];
 
   const [selectedAgentId, setSelectedAgentId] = useState<string>(() => {
@@ -2057,6 +2058,9 @@ export function EditSubtaskModal({
           harness: x.harness ? String(x.harness) : undefined,
         })).filter((x: BackupDelegateDraft) => x.member_id)
       : []
+  ));
+  const [quotaFallbacks, setQuotaFallbacks] = useState<QuotaFallbackDraft[]>(() => (
+    normalizeQuotaFallbackDrafts(branch.runtime_context_json?.quota_fallbacks)
   ));
   const [reopen, setReopen] = useState(false);
   const [withdrawReview, setWithdrawReview] = useState(false);
@@ -2151,6 +2155,21 @@ export function EditSubtaskModal({
           skills,
           agents_preset_mode: presetMode,
           agents_preset_text: presetText,
+          ...(canManageWorkflow && !branch.parent_branch_key ? {
+            quota_fallbacks: quotaFallbacks
+              .filter(q => (q.source === 'self' ? Boolean(q.agent_id) : Boolean(q.member_id)))
+              .map(q => ({
+                id: q.id,
+                source: q.source,
+                member_id: q.source === 'colleague' ? q.member_id : '',
+                agent_id: q.source === 'self' ? q.agent_id : (q.agent_id || ''),
+                harness: q.harness,
+                llm_provider: q.llm_provider,
+                llm_model: q.llm_model,
+                reasoning_effort: q.reasoning_effort,
+                note: q.note,
+              })),
+          } : {}),
           ...(branch.role !== 'master' ? {
             scope_contract: scopeContract.trim(),
             termination_criteria: terminationCriteria.trim(),
@@ -2370,6 +2389,20 @@ export function EditSubtaskModal({
                   />
                 </Field>
               </div>
+            )}
+            {canManageWorkflow && !branch.parent_branch_key && (
+              <QuotaFallbackEditor
+                workflowId={String(wf.id || '')}
+                branchKey={String(branch.branch_key || '')}
+                isMaster={branch.role === 'master' || branch.branch_key === 'lead'}
+                currentAgentId={effectiveTargetAgentId}
+                currentHarness={harness}
+                myInstances={myAgents}
+                colleagues={members.filter(m => String(m.id) !== String(me?.member?.id || ''))}
+                value={quotaFallbacks}
+                disabled={busy || hasQuarantine || wf.status === 'completed'}
+                onChange={setQuotaFallbacks}
+              />
             )}
             {canManageWorkflow && branch.role !== 'master' && !branch.parent_branch_key && (
               <BackupDelegatePoolSection

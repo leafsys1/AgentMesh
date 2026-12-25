@@ -568,7 +568,6 @@ export function BranchSideChatPane({
                       style={{ display: 'none' }}
                       data-testid="sidechat-file-input"
                       onClick={e => e.stopPropagation()}
-                      onCancel={e => e.stopPropagation()}
                       onChange={handleFileInputChange}
                     />
                     <button

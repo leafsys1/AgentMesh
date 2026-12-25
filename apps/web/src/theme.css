@@ -542,6 +542,8 @@
 :root[data-theme='dark'] .wb-expand-pane-btn{background:#1c1f29;border-color:#32384a;color:#c9ccef}
 :root[data-theme='dark'] .wb-expand-pane-btn:hover{background:#262b3a;border-color:#7d6cf0;color:#fff}
 :root[data-theme='dark'] .tuning-pill.fast{background:rgba(57,135,229,.18);border-color:rgba(57,135,229,.38);color:#7cc0ff}
+:root[data-theme='dark'] .tuning-pill.warn{background:rgba(240,162,11,.18);border-color:rgba(240,162,11,.4);color:#f7cb6a}
+:root[data-theme='dark'] .tuning-pill.quota-ok{background:rgba(36,192,126,.16);border-color:rgba(36,192,126,.36);color:#6de5b2}
 :root[data-theme='dark'] .tuning-pill.danger{background:rgba(229,72,77,.18);border-color:rgba(229,72,77,.4);color:#ff8f94}
 :root[data-theme='dark'] .tuning-pill.harness-dsh{background:rgba(57,135,229,.18);border-color:rgba(57,135,229,.38);color:#7cc0ff}
 :root[data-theme='dark'] .tuning-pill.harness-codex{background:rgba(139,124,246,.2);border-color:rgba(139,124,246,.42);color:#cfc5ff}
@@ -882,3 +884,6 @@
 :root[data-theme='paper'] .tuning-md .md-document{background:transparent;border:0}
 :root[data-theme='dark'] ::placeholder{color:#7c8296;opacity:1}
 
+
+:root[data-theme='dark'] .quota-fallback-section{background:#191c25 !important;border-color:#2c3244 !important}
+:root[data-theme='dark'] .quota-fallback-section [data-testid^="quota-fallback-row-"]{background:#12151d !important;border-color:#282e3f !important}

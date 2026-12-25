@@ -1170,6 +1170,7 @@ export async function fetchCodexWebCatalog(actor, agentId, opts = {}) {
   const workflowId = String(opts?.workflowId || '').trim();
   const branchKey = String(opts?.branchKey || '').trim();
   const overseerId = String(opts?.overseerId || '').trim();
+  const grantId = String(opts?.grantId || '').trim();
   let target;
   let delegatedCapabilityOnly = false;
   let fallbackToWorkflowInstance = false;
@@ -1178,8 +1179,39 @@ export async function fetchCodexWebCatalog(actor, agentId, opts = {}) {
   try {
     target = await resolveCodexWebTarget(actor, agentId);
   } catch (resolveErr) {
-    // Privacy-safe capability read for delegated colleague branches or independent overseers (models & efforts ONLY; zero private URLs/projects/skills!)
-    if (modelsOnly && workflowId && overseerId) {
+    // Privacy-safe capability read for delegated colleague branches, quota fallback grants, or independent overseers (models & efforts ONLY; zero private URLs/projects/skills!)
+    if (modelsOnly && workflowId && grantId) {
+      const gRow = await one(
+        `SELECT g.id AS g_id, g.status AS g_status, g.grantor_member_id, g.agent_id AS g_agent_id,
+                g.agent_name, g.agent_kind, g.auth_mode, w.created_by AS wf_created_by
+         FROM tuning_codexweb_grants g
+         JOIN tuning_workflows w ON w.id = g.workflow_id
+         WHERE g.workflow_id = $1 AND g.id = $2 AND g.status = 'active'`,
+        [workflowId, grantId],
+      ).catch(() => null);
+      const canReadGrantCaps = Boolean(
+        gRow && (
+          ['owner', 'admin'].includes(String(actor?.role || ''))
+          || String(gRow.wf_created_by || '') === String(actor?.id || '')
+          || String(gRow.grantor_member_id || '') === String(actor?.id || '')
+        ),
+      );
+      if (canReadGrantCaps && gRow.g_id && (!agentId || String(gRow.g_agent_id) === String(agentId))) {
+        target = await resolveAuthorizedCodexWebTarget({
+          id: gRow.g_id,
+          status: 'active',
+          grantor_member_id: gRow.grantor_member_id,
+          agent_id: gRow.g_agent_id,
+          agent_name: gRow.agent_name,
+          agent_kind: gRow.agent_kind,
+          auth_mode: gRow.auth_mode,
+        });
+        delegatedCapabilityOnly = true;
+        delegatedOwnerId = gRow.grantor_member_id || null;
+      } else {
+        throw resolveErr;
+      }
+    } else if (modelsOnly && workflowId && overseerId) {
       const ovRow = await one(
         `SELECT o.id, o.overseer_member_id, o.codexweb_grant_id, o.agent_id,
                 w.created_by AS wf_created_by,

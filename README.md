@@ -6,13 +6,13 @@ AgentMesh 是面向团队和智能体的协作工作台。总览汇集计算资�
 
 ## 版本与下载
 
-本次发布为 [AgentMesh 1.3.166](https://github.com/leafsys1/AgentMesh/releases/tag/v1.3.166)。从同一个 Release 下载 `AgentMesh-1.3.166.tar.gz` 和 `AgentMesh-1.3.166.sha256`，在下载目录执行以下命令。
+本次发布为 [AgentMesh 1.3.169](https://github.com/leafsys1/AgentMesh/releases/tag/v1.3.169)。从同一个 Release 下载 `AgentMesh-1.3.169.tar.gz` 和 `AgentMesh-1.3.169.sha256`，在下载目录执行以下命令。
 
 ```bash
-sha256sum -c AgentMesh-1.3.166.sha256
-mkdir AgentMesh-1.3.166
-tar -xzf AgentMesh-1.3.166.tar.gz -C AgentMesh-1.3.166
-cd AgentMesh-1.3.166
+sha256sum -c AgentMesh-1.3.169.sha256
+mkdir AgentMesh-1.3.169
+tar -xzf AgentMesh-1.3.169.tar.gz -C AgentMesh-1.3.169
+cd AgentMesh-1.3.169
 sha256sum -c RELEASE-MANIFEST.sha256
 ```
 
@@ -41,4 +41,4 @@ npm run build
 
 ## Docker 镜像
 
-公开镜像发布在 Docker Hub：`leafsys1/agentmesh:1.3.166` 与 `leafsys1/agentmesh:latest`（托管智能体默认拉取 `leafsys1/codexweb:latest`，可通过环境变量 `HUB_AGENT_IMAGE_REPO` 覆盖为私有镜像仓库）。
+公开镜像发布在 Docker Hub：`leafsys1/agentmesh:1.3.169` 与 `leafsys1/agentmesh:latest`（托管智能体默认拉取 `leafsys1/codexweb:latest`，可通过环境变量 `HUB_AGENT_IMAGE_REPO` 覆盖为私有镜像仓库）。
