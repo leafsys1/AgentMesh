@@ -121,6 +121,21 @@ export function inspectAgyViewForUsageLimit(snap) {
   };
 }
 
+export function buildSyncObjectiveFallbackPrompt(payload) {
+  const ver = Number(payload?.extra?.objective_version || payload?.objective_version || 1);
+  const reason = String(payload?.extra?.reason || payload?.extra?.note || '任务目标或配置已更新').trim();
+  const goalPrompt = String(payload?.objective?.goal_prompt || '').trim();
+  const lines = [
+    `【目标同步通知 · v${ver}】`,
+    `变更说明：${reason}`,
+  ];
+  if (goalPrompt) {
+    lines.push('', `最新目标（v${ver}）：`, goalPrompt.slice(0, 6000));
+  }
+  lines.push('', '请立即确认新版目标与当前进展，调整后续执行与子任务安排，并更新最新进展汇报。');
+  return lines.join('\n');
+}
+
 export function stripDispatchTransportPrefix(rawText) {
   let s = String(rawText || '').trim();
   if (!s) return '';
@@ -620,10 +635,16 @@ async function executeDshDispatch(actor, dispatch, payload, target, client, sign
   const cwd = await resolveWorkspaceCwd(client, effectiveSessionPath);
   const isHandoff = dispatch.action === 'handoff_resume';
   const isWakeup = dispatch.action === 'wakeup_branch';
+  const isSyncObj = dispatch.action === 'sync_objective';
   const rawPrompt = isHandoff
     ? String(payload.extra?.handoff_prompt || payload.brief || '')
-    : String(payload.extra?.dsh_prompt || payload.extra?.prompt || (isWakeup ? (payload.extra?.question || payload.extra?.answer || '') : ''));
-  const shouldRunTurn = ((dispatch.action === 'dsh_turn' || isWakeup) && Boolean(rawPrompt.trim()))
+    : String(
+        payload.extra?.dsh_prompt
+        || payload.extra?.prompt
+        || (isWakeup ? (payload.extra?.question || payload.extra?.answer || '') : '')
+        || (isSyncObj ? buildSyncObjectiveFallbackPrompt(payload) : ''),
+      );
+  const shouldRunTurn = ((dispatch.action === 'dsh_turn' || isWakeup || isSyncObj) && Boolean(rawPrompt.trim()))
     || (isHandoff && payload.extra?.auto_resume !== false && Boolean(rawPrompt.trim()));
 
   if (isHandoff) sessionId = null;
@@ -1058,6 +1079,7 @@ async function executeCodexDispatch(dispatch, payload, target, client, siblingSi
         payload.extra?.dsh_prompt
         || payload.extra?.prompt
         || (dispatch.action === 'wakeup_branch' ? (payload.extra?.question || payload.extra?.answer || '') : '')
+        || (dispatch.action === 'sync_objective' ? buildSyncObjectiveFallbackPrompt(payload) : '')
         || (dispatch.action === 'spawn_session' ? payload.brief || '' : ''),
       );
   const rawPrompt = autoPolicyRotatedFrom && baseRawPrompt.trim()
@@ -1358,6 +1380,9 @@ async function executeAgyDispatch(dispatch, payload, target, client, siblingSids
       alreadyRunning = false;
       preTurnUserCount = 0;
     } else {
+      if (viewRes.ok && (viewRes.json?.busy || viewRes.json?.running)) {
+        alreadyRunning = true;
+      }
       if (viewRes.ok && Array.isArray(viewRes.json?.configOptions)) {
         configOptions = viewRes.json.configOptions;
       }
@@ -1471,6 +1496,7 @@ async function executeAgyDispatch(dispatch, payload, target, client, siblingSids
         payload.extra?.dsh_prompt
         || payload.extra?.prompt
         || (dispatch.action === 'wakeup_branch' ? (payload.extra?.question || payload.extra?.answer || '') : '')
+        || (dispatch.action === 'sync_objective' ? buildSyncObjectiveFallbackPrompt(payload) : '')
         || (dispatch.action === 'spawn_session' ? payload.brief || '' : ''),
       );
   const skipDuplicateSpawn = dispatch.action === 'spawn_session' && alreadyRunning;

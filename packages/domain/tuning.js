@@ -9994,9 +9994,55 @@ export async function executeControlAction(actor, workflowId, rawInput) {
         cx,
       );
       if (nextWf.status === 'running') {
-        const activeBranches = await many(`SELECT * FROM tuning_branches WHERE workflow_id=$1 AND status IN ('running','idle')`, [workflowId], cx);
-        for (const b of activeBranches) {
-          await enqueueDispatch(cx, nextWf, workflow.task_number, b, 'sync_objective', { reason, objective_version: nextVersion, dedupe_suffix: `objv${nextVersion}` });
+        const isDualObj = nextObj.workflow_mode === 'dual_audit';
+        const allActiveBranches = await many(
+          `SELECT * FROM tuning_branches WHERE workflow_id=$1 AND status IN ('running','idle','waiting_answer') ORDER BY branch_key`,
+          [workflowId],
+          cx,
+        );
+        // Wake the authoritative orchestrator (lead, or dev in dual_audit) with the FULL updated objective prompt.
+        // Never blast empty sync_objective dispatches at busy child branches (which causes false idle flashes and
+        // interrupts active experiments); lead absorbs the new objective and re-schedules child branches cleanly.
+        const primaryTargets = allActiveBranches.filter(b => (
+          isDualObj
+            ? b.branch_key === 'dev'
+            : (b.role === 'master' || b.branch_key === 'lead')
+        ));
+        const wakeTargets = primaryTargets.length ? primaryTargets : allActiveBranches.slice(0, 1);
+        const objGoalText = String(nextObj.goal_prompt || '').trim();
+        const metricLines = [];
+        if (nextObj.metric_name && nextObj.target_value != null) {
+          metricLines.push(`- 主指标目标：${nextObj.metric_name} ${nextObj.direction === 'lower_is_better' ? '≤' : '≥'} ${nextObj.target_value}${nextObj.unit ? ` ${nextObj.unit}` : ''}`);
+        }
+        const branchRosterLines = allActiveBranches
+          .filter(b => b.role !== 'master' && b.branch_key !== 'lead')
+          .map(b => `- ${b.branch_key}（${b.title || b.branch_key}）：当前 ${b.status} · ${String(b.harness || '').toUpperCase()}${b.assignee_member_id ? ` · @${b.assignee_member_id}` : ''}`);
+        const objWakePrompt = [
+          `【任务目标已更新至 v${nextVersion} · 请立即按新版目标重新统筹安排】`,
+          `操作者 @${actor.id} 更新了 TASK-${workflow.task_number} 的任务目标（v${workflow.objective_version} → v${nextVersion}；变更说明：${reason}）。`,
+          ...(hasCandPatch ? [`- 候选算力池已同步更新（当前共 ${Array.isArray(nextCands) ? nextCands.length : 0} 台候选节点）。`] : []),
+          ...(committedGoalAtts.newlyCommitted.length > 0 ? [`- 新增交接附件（已同步至工作区）：${committedGoalAtts.newlyCommitted.map(a => a.filename).join('、')}`] : []),
+          '',
+          `【最新目标要求（v${nextVersion}）】`,
+          ...(objGoalText ? [objGoalText.slice(0, 8000)] : []),
+          ...metricLines,
+          ...(branchRosterLines.length ? ['', '【当前各并行子任务状态（未强行打断正在运行的实验）】', ...branchRosterLines] : []),
+          '',
+          '【请立即执行】',
+          isDualObj
+            ? `1. 请立即核对新版 v${nextVersion} 目标要求并据此调整当前实现与验证计划，完成后提交新一轮交付供独立审计。`
+            : `1. 请立即消化新版 v${nextVersion} 目标与优先级要求（旧目标 v${workflow.objective_version} 的成绩与旧待办已自动失效）。\n2. 核查当前各子任务负载与进展：对正在运行且仍符合新目标的子任务保持连贯推进，对空闲或受新目标影响的子任务立即通过 \`tuning_dispatch_branch\` 下发调整后的新任务安排，并更新一次最新整体进展汇报。`,
+        ].filter(x => x !== undefined).join('\n');
+
+        for (const b of wakeTargets) {
+          await enqueueDispatch(cx, nextWf, workflow.task_number, b, 'sync_objective', {
+            reason,
+            objective_version: nextVersion,
+            prompt: objWakePrompt,
+            dsh_prompt: objWakePrompt,
+            run_label: `同步新版目标 v${nextVersion}`,
+            dedupe_suffix: `objv${nextVersion}`,
+          });
         }
       }
       await reconcileOpenWaitsTx(cx, nextWf, actor.id, { objectiveChangedTo: nextVersion, reason });
@@ -13450,9 +13496,21 @@ export async function executeControlAction(actor, workflowId, rawInput) {
             auto_resume: Boolean(cfg.reopen) && nextStatus !== 'waiting_answer',
             dedupe_suffix: 'ho-' + handoffPack.capsule.handoff_id.slice(0, 8),
           });
-        } else if (cfg.reopen || nextStatus === 'running') {
+        } else if (cfg.reopen) {
+          const reopenNote = `子任务配置更新并重新激活 (Harness=${nextHarness.toUpperCase()}, Skills=${nextSkills.join(',')})`;
+          const reopenPrompt = [
+            `【子任务已重新激活 · ${b2.branch_key}】`,
+            `${reopenNote}。当前工作流目标版本为 v${workflow.objective_version}。`,
+            String(workflow.objective_json?.goal_prompt || '').trim()
+              ? `\n当前目标摘要：\n${String(workflow.objective_json.goal_prompt).trim().slice(0, 2400)}`
+              : '',
+            '\n请核对当前工作区断点与平台状态（tuning_status），立即接续执行本分支任务并回报进展。',
+          ].filter(Boolean).join('\n');
           await enqueueDispatch(cx, workflow, workflow.task_number, b2, 'sync_objective', {
-            note: `子任务配置更新 (Harness=${nextHarness.toUpperCase()}, Skills=${nextSkills.join(',')})`,
+            note: reopenNote,
+            prompt: reopenPrompt,
+            dsh_prompt: reopenPrompt,
+            objective_version: Number(workflow.objective_version || 1),
             dedupe_suffix: 'cfg-' + b2.epoch,
           });
         }
@@ -18934,19 +18992,22 @@ export async function runnerAckDispatch(actor, dispatchId, rawInput) {
     // Honest runtime status:
     // - If runner reports waiting_input, transition to waiting_answer
     // - If an active/idle branch started an async turn (AGY/Codex live_running===true) with no open waits, show 'running'
-    // - If a running branch confirms no active turn (live_running!==true), transition cleanly to 'waiting_answer' or 'idle'
+    // - A bind-only ack (delivery_state==='bound' && !model_turn_executed) NEVER demotes an already-running branch to idle
+    //   and NEVER clobbers its real live progress summary with a generic "已绑定（待命）" placeholder!
+    // - Otherwise, if a running branch confirms no active turn (live_running!==true), transition cleanly to 'waiting_answer' or 'idle'
+    const isBindOnlyAck = input.delivery_state === 'bound' && input.model_turn_executed !== true;
     const nextBranchStatus =
       input.waiting_input === true
         ? 'waiting_answer'
         : (!isStopAction && input.ok === true && input.live_running === true && openWaitsOnAck === 0 && ['idle', 'running'].includes(branch.status))
           ? 'running'
-          : branch.status === 'running' && input.live_running !== true
+          : (branch.status === 'running' && input.live_running !== true && !isBindOnlyAck)
             ? (openWaitsOnAck > 0 ? 'waiting_answer' : 'idle')
             : branch.status;
-    // I08 & J08: On stop-action ack (e.g. pause_branch), NEVER overwrite an existing paused/unconfirmed-usage summary with a generic binding string!
+    // I08 & J08: On stop-action ack (e.g. pause_branch) or bind-only ack on a running branch, NEVER overwrite existing summary!
     // Whenever persistent usage_unconfirmed is active, ALWAYS preserve the '待核对' reminder in last_summary;
     // whenever a new summary arrives, bind inline summary_meta so old structured_summary never masks fresh session text!
-    let nextSummary = isStopAction ? null : (input.summary || null);
+    let nextSummary = (isStopAction || (isBindOnlyAck && branch.status === 'running')) ? null : (input.summary || null);
     if (baseRt.usage_unconfirmed) {
       const baseText = nextSummary || String(branch.last_summary || '');
       if (!baseText.includes('待核对')) {
